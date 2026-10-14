@@ -10,6 +10,7 @@ export type Settings = {
   model_id: string;
   mic_device_id: string | null;
   language: string | null;
+  models_dir: string | null;
 };
 
 export type HistoryRecord = {
@@ -31,6 +32,7 @@ export type ModelStatus = {
   present: boolean;
   verified: boolean;
   filename: string;
+  source?: "env" | "settings" | "platform" | "xdg" | "missing";
 };
 export type UiState = {
   phase: Phase;
@@ -45,6 +47,7 @@ const fallbackSettings: Settings = {
   model_id: "whisper-base",
   mic_device_id: null,
   language: null,
+  models_dir: null,
 };
 
 async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
@@ -103,6 +106,23 @@ export async function listenState(cb: (s: UiState) => void): Promise<() => void>
     };
   } catch {
     return () => {};
+  }
+}
+
+export function sourceLabel(source?: ModelStatus["source"]): string {
+  switch (source) {
+    case "env":
+      return "SMARTVOICE_MODELS_DIR";
+    case "settings":
+      return "设置目录";
+    case "platform":
+      return "平台缓存";
+    case "xdg":
+      return "~/.cache";
+    case "missing":
+      return "未找到";
+    default:
+      return "";
   }
 }
 

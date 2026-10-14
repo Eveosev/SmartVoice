@@ -15,11 +15,16 @@ fn model_path() -> Option<PathBuf> {
             return Some(path);
         }
     }
-    let dir = smartvoice_asr::default_models_dir();
-    for name in ["ggml-tiny.bin", "ggml-base.bin"] {
-        let p = dir.join(name);
-        if p.exists() {
-            return Some(p);
+    for id in ["whisper-tiny", "whisper-base"] {
+        if let Some(spec) = smartvoice_asr::listed_asr_models()
+            .into_iter()
+            .find(|m| m.id == id)
+        {
+            if let Some((path, _)) =
+                smartvoice_asr::resolve_model(&spec, &smartvoice_asr::ModelSearch::from_env(None))
+            {
+                return Some(path);
+            }
         }
     }
     None

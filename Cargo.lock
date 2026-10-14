@@ -3707,6 +3707,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha1",
+ "sha2",
  "smartvoice-audio",
  "thiserror 2.0.21",
  "toml 0.8.23",

@@ -45,7 +45,7 @@ Linux 依赖：`libwebkit2gtk-4.1-dev` `libayatana-appindicator3-dev` `librsvg2-
 
 ```bash
 npm install
-./scripts/download-models.sh whisper-base   # 或首次听写时自动下载
+./scripts/download-models.sh whisper-base   # 默认写入 ~/.cache/smartvoice/models；macOS 应用也会搜这里
 npm run dev                                 # Tauri 2 + Vite
 
 # 只测 Rust

@@ -101,7 +101,8 @@ label.check {
 }
 
 select,
-button {
+button,
+input[type="text"] {
   font: inherit;
   appearance: none;
   -webkit-appearance: none;

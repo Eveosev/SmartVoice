@@ -20,6 +20,10 @@ pub struct ModelSpec {
     pub url: Option<String>,
     #[serde(default)]
     pub sha1: Option<String>,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub size_bytes: Option<u64>,
     #[serde(default, rename = "default")]
     pub is_default: bool,
     #[serde(default)]

@@ -42,6 +42,9 @@ pub struct AppSettings {
     pub model_id: String,
     pub mic_device_id: Option<String>,
     pub language: Option<String>,
+    /// Optional extra search directory for ggml weights (not the download dest).
+    #[serde(default)]
+    pub models_dir: Option<String>,
 }
 
 impl Default for AppSettings {
@@ -52,6 +55,7 @@ impl Default for AppSettings {
             model_id: "whisper-base".into(),
             mic_device_id: None,
             language: None,
+            models_dir: None,
         }
     }
 }
@@ -207,12 +211,14 @@ mod tests {
         let s = AppSettings {
             hotkey: "F8".into(),
             model_id: "whisper-tiny".into(),
+            models_dir: Some("/tmp/sv-models".into()),
             ..AppSettings::default()
         };
         s.save(&path).unwrap();
         let loaded = AppSettings::load(&path);
         assert_eq!(loaded.hotkey, "F8");
         assert_eq!(loaded.model_id, "whisper-tiny");
+        assert_eq!(loaded.models_dir.as_deref(), Some("/tmp/sv-models"));
         let _ = std::fs::remove_file(&path);
     }
 }

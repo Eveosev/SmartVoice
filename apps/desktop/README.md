@@ -24,7 +24,7 @@ sudo apt install libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
 
 ```bash
 npm install
-# 可选：预先下载默认模型（首次听写也会自动下载并校验 SHA-1）
+# 可选：预先下载默认模型（写入 ~/.cache/smartvoice/models；macOS 应用也会搜这里）
 ./scripts/download-models.sh whisper-base
 
 # 开发（Vite + Tauri）

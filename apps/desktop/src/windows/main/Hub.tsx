@@ -7,8 +7,10 @@ import {
   type HistoryRecord,
   type MicInfo,
   type ModelSpec,
+  type ModelStatus,
   type Phase,
   type Settings,
+  sourceLabel,
 } from "../../api";
 
 export function Hub() {
@@ -22,6 +24,7 @@ export function Hub() {
   const [tauri, setTauri] = useState(false);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
+  const [modelStatus, setModelStatus] = useState<ModelStatus | null>(null);
 
   async function refresh() {
     const [s, h, mic, mods, ks, st] = await Promise.all([
@@ -39,6 +42,11 @@ export function Hub() {
     setKeys(ks);
     setPhase(st.phase);
     setHotkeyOk(st.hotkey_ok);
+    try {
+      setModelStatus(await api.modelStatus());
+    } catch {
+      setModelStatus(null);
+    }
   }
 
   useEffect(() => {
@@ -65,6 +73,7 @@ export function Hub() {
     try {
       await api.saveSettings(settings);
       setMessage("设置已保存");
+      await refresh();
     } catch (e) {
       setMessage(String(e));
     } finally {
@@ -92,10 +101,11 @@ export function Hub() {
     setBusy(true);
     try {
       const st = await api.ensureModel();
+      setModelStatus(st);
       setMessage(
         st.verified
-          ? `模型已就绪：${st.filename}`
-          : `已下载：${st.filename}`,
+          ? `模型已就绪：${st.path}`
+          : `已下载：${st.path}`,
       );
     } catch (e) {
       setMessage(String(e));
@@ -125,8 +135,22 @@ export function Hub() {
         <div className="status">
           <span className={`dot ${phase.kind}`} />
           <strong>{phaseLabel(phase)}</strong>
+          {modelStatus && (
+            <span className="muted" title={modelStatus.path} style={{ fontSize: 12 }}>
+              {modelStatus.present
+                ? `${modelStatus.filename} · ${sourceLabel(modelStatus.source)}`
+                : "模型未就绪"}
+            </span>
+          )}
         </div>
       </header>
+      {modelStatus && (
+        <p className="muted" style={{ wordBreak: "break-all", fontSize: 12, margin: "-8px 0 16px" }}>
+          {modelStatus.present
+            ? `模型路径：${modelStatus.path}（${sourceLabel(modelStatus.source)}）`
+            : `模型将下载到：${modelStatus.path}`}
+        </p>
+      )}
 
       {!tauri && (
         <p className="banner">当前是浏览器预览，热键 / 录音 / 转写需要 Tauri 外壳。</p>
@@ -192,6 +216,29 @@ export function Hub() {
                 </option>
               ))}
             </select>
+          </label>
+          <p className="muted" style={{ wordBreak: "break-all", fontSize: 12 }}>
+            {modelStatus
+              ? modelStatus.present
+                ? `路径：${modelStatus.path}（${sourceLabel(modelStatus.source)}${
+                    modelStatus.verified ? " · 已校验" : ""
+                  }）`
+                : `将下载到：${modelStatus.path}`
+              : "模型路径待解析"}
+          </p>
+          <label>
+            模型目录（可选）
+            <input
+              type="text"
+              placeholder="留空则自动搜索平台缓存与 ~/.cache/smartvoice/models"
+              value={settings.models_dir ?? ""}
+              onChange={(e) =>
+                setSettings({
+                  ...settings,
+                  models_dir: e.target.value.trim() ? e.target.value : null,
+                })
+              }
+            />
           </label>
           <label>
             麦克风

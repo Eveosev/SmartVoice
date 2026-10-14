@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use smartvoice_asr::{
     default_models_dir, ensure_model, listed_asr_models, status_for, AsrBackend, AsrRequest,
-    ModelSpec, ModelStatus, ScriptedBackend, WhisperCppBackend,
+    ModelSearch, ModelSpec, ModelStatus, ScriptedBackend, WhisperCppBackend,
 };
 use smartvoice_audio::{list_input_devices, AudioCapture, AudioChunk, AudioDeviceInfo};
 use smartvoice_hotkey::{HotkeyWatcher, KeyBinding};
@@ -150,8 +150,18 @@ impl Engine {
         listed_asr_models()
     }
 
+    fn model_search(&self) -> ModelSearch {
+        let mut search = ModelSearch::from_env(self.settings.models_dir.as_deref());
+        // Engine paths.models_dir is the platform/download dest for this process
+        // (may be overridden by SMARTVOICE_DATA_DIR tests).
+        if search.env_dir.is_none() {
+            search.platform_dir = self.paths.models_dir.clone();
+        }
+        search
+    }
+
     pub fn model_status(&self) -> Result<ModelStatus, CoreError> {
-        Ok(status_for(&self.settings.model_id, &self.paths.models_dir)?)
+        Ok(status_for(&self.settings.model_id, &self.model_search())?)
     }
 
     pub fn ensure_model(
@@ -162,7 +172,8 @@ impl Engine {
             received: 0,
             total: None,
         };
-        let result = ensure_model(&self.settings.model_id, &self.paths.models_dir, |r, t| {
+        let search = self.model_search();
+        let result = ensure_model(&self.settings.model_id, &search, |r, t| {
             on_progress(r, t);
         });
         self.phase = DictationPhase::Idle;
@@ -205,7 +216,7 @@ impl Engine {
             scripted.transcribe(&chunk, &AsrRequest::default())?
         } else {
             let model_path =
-                ensure_model(&self.settings.model_id, &self.paths.models_dir, on_download)?;
+                ensure_model(&self.settings.model_id, &self.model_search(), on_download)?;
             let asr = WhisperCppBackend::open(&model_path)?;
             asr.transcribe(
                 &chunk,
@@ -353,5 +364,29 @@ mod tests {
         )
         .unwrap();
         assert_eq!(again.settings.hotkey, "F8");
+    }
+
+    #[test]
+    fn model_status_download_target_is_engine_models_dir() {
+        let paths = unique_paths();
+        let mut engine = Engine::open_with_paths(paths, None).unwrap();
+        // Isolate from a real ~/.cache/smartvoice/models leftover on the machine.
+        engine.settings.models_dir = None;
+        let search = engine.model_search();
+        assert!(search.env_dir.is_none());
+        assert_eq!(search.platform_dir, engine.paths.models_dir);
+        let extra = engine.paths.data_dir.join("configured-models");
+        let mut s = engine.settings.clone();
+        s.models_dir = Some(extra.to_string_lossy().into_owned());
+        engine.save_settings(s).unwrap();
+        assert_eq!(
+            engine.model_search().settings_dir.as_deref(),
+            Some(extra.as_path())
+        );
+        let st = engine.model_status().unwrap();
+        if !st.present {
+            assert_eq!(st.path, engine.paths.models_dir.join("ggml-base.bin"));
+            assert_eq!(st.source, smartvoice_asr::ModelSource::Missing);
+        }
     }
 }
