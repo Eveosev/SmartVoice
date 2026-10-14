@@ -41,7 +41,7 @@ scripts/          开发与 Linux 输入设备辅助脚本
 
 ## 开发 / Development
 
-Linux 依赖：`libwebkit2gtk-4.1-dev` `libayatana-appindicator3-dev` `librsvg2-dev` `libasound2-dev` `libxdo-dev` `cmake` `clang`。
+Linux 依赖：`libwebkit2gtk-4.1-dev` `libayatana-appindicator3-dev` `librsvg2-dev` `libasound2-dev` `libxdo-dev` `cmake` `g++` `pkg-config`。Rust 1.90+（见 `rust-toolchain.toml`）。编译 whisper.cpp 请用 gcc/g++（`CC=gcc CXX=g++`；仓库已在 `.cargo/config.toml` 把 Linux linker 设为 g++）。
 
 ```bash
 npm install

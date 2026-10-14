@@ -18,7 +18,8 @@ Linux 依赖：
 
 ```bash
 sudo apt install libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
-  librsvg2-dev libssl-dev libasound2-dev libxdo-dev cmake clang pkg-config
+  librsvg2-dev libssl-dev libasound2-dev libxdo-dev cmake g++ pkg-config
+# whisper-rs-sys 需要 gcc/g++；仓库已设置 RUSTFLAGS linker=g++
 ```
 
 ```bash

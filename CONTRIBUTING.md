@@ -31,7 +31,7 @@ If you have those products installed, do not copy from their install directories
 - Rust 1.90+（见 `rust-toolchain.toml`；Tauri 2 / whisper-rs 需要较新工具链）
 - Node.js 20+
 - Tauri 2 / 录音：
-  - Linux: `libwebkit2gtk-4.1-dev`, `libayatana-appindicator3-dev`, `librsvg2-dev`, `libasound2-dev`, `libxdo-dev`, `cmake`, `clang`
+  - Linux: `libwebkit2gtk-4.1-dev`, `libayatana-appindicator3-dev`, `librsvg2-dev`, `libasound2-dev`, `libxdo-dev`, `cmake`, `g++`, `pkg-config`（`CC=gcc CXX=g++`；勿用 clang 当 c++，链接 `-lstdc++` 会失败）
   - macOS: Xcode CLT
   - Windows: WebView2
 
