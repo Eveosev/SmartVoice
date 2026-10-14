@@ -1,7 +1,9 @@
 # smartvoice-core
 
-**职责 / Responsibility:** 编排整条听写管线，供 Tauri 外壳调用。
+**职责 / Responsibility:** 编排听写管线，供 Tauri 外壳调用。
 
-`热键按下 → 16k PCM → ASR（热词）→ KB 两阶段检索 → LLM 润色/翻译/Ask → 文本插入`
+`热键按下 → 16k PCM → 本地下载/校验 ggml → whisper.cpp → 剪贴板粘贴 → 写入 history`
 
-**里程碑 / Milestone:** **M0** 门面；**M1** 接通采集/ASR/插入；**M2+** 接通 KB 与 LLM。
+M1 **不**调用云端、不做 LLM 润色。可用 `ScriptedBackend` 做单测。
+
+**里程碑 / Milestone:** **M0** 门面 + 设置；**M1** 真实采集 / ASR / 插入。

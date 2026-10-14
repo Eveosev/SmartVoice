@@ -22,7 +22,7 @@ crates/           Rust 核心：audio / hotkey / asr / llm / kb / storage / inje
 prompts/          自写润色 / 翻译 / Ask 模板（禁止拷贝第三方专有 prompt）
 models/           模型清单（仅 manifest，不含权重）
 docs/             架构说明与设计文档
-eval/             术语准确率测试集格式与评估脚本占位
+eval/             术语准确率：espeak CI 夹具 + VoxCPM2 离线合成（可选）+ WER/CER 脚本
 scripts/          开发与 Linux 输入设备辅助脚本
 ```
 
@@ -37,23 +37,26 @@ scripts/          开发与 Linux 输入设备辅助脚本
 | **M4** | IBus/Fcitx5 直接插入、AT-SPI/AX/UIA 上下文、按应用语气 |
 | **M5** | 流式识别、自动学词、打包发布、可选 E2E 同步 |
 
-当前仓库是 **M0 骨架**：可编译的 Cargo workspace 与前端占位，尚无真实实现。
+**M0 + M1 已接通：** 真实 Tauri 2 窗口与托盘、可配置热键（默认 Right Alt）、16 kHz 录音、whisper.cpp 本地转写（首次运行按 manifest 下载并校验哈希）、剪贴板粘贴、SQLite 历史。无遥测；除模型下载外不联网。
 
 ## 开发 / Development
 
-```bash
-# Rust workspace
-cargo build --workspace
-cargo test --workspace
-cargo fmt --all
-cargo clippy --workspace --all-targets
+Linux 依赖：`libwebkit2gtk-4.1-dev` `libayatana-appindicator3-dev` `librsvg2-dev` `libasound2-dev` `libxdo-dev` `cmake` `g++` `pkg-config`。Rust 1.90+（见 `rust-toolchain.toml`）。编译 whisper.cpp 请用 gcc/g++（`CC=gcc CXX=g++`；仓库已在 `.cargo/config.toml` 把 Linux linker 设为 g++）。
 
-# Desktop UI (after `npm install`)
+```bash
 npm install
-npm run typecheck
+./scripts/download-models.sh whisper-base   # 默认写入 ~/.cache/smartvoice/models；macOS 应用也会搜这里
+npm run dev                                 # Tauri 2 + Vite
+
+# 只测 Rust
+cargo test --workspace
+# 带 tiny 模型的 WAV 集成测试
+./scripts/download-models.sh whisper-tiny
+SMARTVOICE_WHISPER_MODEL=$HOME/.cache/smartvoice/models/ggml-tiny.bin \
+  cargo test -p smartvoice-asr --test transcribe_wav
 ```
 
-系统依赖（后续接入真正的 Tauri 2 时需要）：Linux 上的 WebKitGTK / 系统托盘库；见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+按住全局热键说话。Linux 需 `input` 组（`scripts/setup-linux-input.sh`）。macOS 需在「系统设置 → 隐私与安全性」里打开 **辅助功能** 和 **输入监控**（热键只认 keycode，不走 TSM）。没有热键权限时用主窗口按钮。松开后转写并尝试粘贴到当前输入框。
 
 ## 文档 / Docs
 
@@ -62,9 +65,11 @@ npm run typecheck
 - [设计：本地模型与本地数据](docs/design/LOCAL_PLAN.md)
 - [设计：个人知识库](docs/design/KB_DESIGN.md)
 
+评估音频：CI 只用 `eval/fixtures/hello_smartvoice.wav`。完整术语集用 VoxCPM2 在 GPU 盒上离线合成，见 [eval/README.md](eval/README.md)。
+
 ## 许可 / License
 
-[MIT](LICENSE)
+[MIT](LICENSE)。第三方（含可选、Apache-2.0 的 VoxCPM2）见 [THIRD_PARTY.md](THIRD_PARTY.md)。
 
 ## 贡献 / Contributing
 

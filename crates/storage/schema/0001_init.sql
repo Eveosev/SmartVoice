@@ -1,10 +1,23 @@
--- SmartVoice schema v1 (SQLCipher). See LOCAL_PLAN.md and KB_DESIGN.md.
--- Placeholder applied by the in-memory stub; rusqlite will run this in M0/M2.
+-- SmartVoice schema v1. SQLite via rusqlite (SQLCipher planned).
+-- See LOCAL_PLAN.md and KB_DESIGN.md.
 
 CREATE TABLE IF NOT EXISTS meta (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS history (
+  id TEXT PRIMARY KEY,
+  mode TEXT NOT NULL DEFAULT 'voice_transcript',
+  transcript TEXT NOT NULL,
+  refined_text TEXT NOT NULL,
+  duration_ms INTEGER,
+  audio_path TEXT,
+  model TEXT,
+  created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_history_created ON history(created_at DESC);
 
 CREATE TABLE IF NOT EXISTS recordings (
   id TEXT PRIMARY KEY,

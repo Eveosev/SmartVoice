@@ -1,0 +1,95 @@
+{
+  "defaults": {
+    "language": "zh-en",
+    "cfg_value": 2.0,
+    "inference_timesteps": 10,
+    "normalize": true,
+    "voices": [
+      {
+        "id": "zh-female-warm",
+        "design": "A warm, gentle female voice in her 30s speaking Mandarin"
+      },
+      {
+        "id": "zh-male-sichuan",
+        "design": "A middle-aged male speaking Sichuan-accented Mandarin"
+      },
+      {
+        "id": "yue-male",
+        "design": "广东话，中年男性，语气自然"
+      },
+      {
+        "id": "en-female-neutral",
+        "design": "A clear adult female American English voice"
+      }
+    ],
+    "variants": [
+      { "id": "clean" },
+      { "id": "fast", "style": "speaking slightly faster", "speed": 1.15 },
+      { "id": "noisy", "noise": "white", "snr_db": 12 }
+    ]
+  },
+  "utterances": [
+    {
+      "id": "zh-en-001",
+      "text": "请把通富微电的研报同步到 PilotDeck",
+      "language": "zh-en",
+      "project": "research",
+      "entities": [
+        { "name": "通富微电", "aliases": ["通富", "TFME"] },
+        { "name": "PilotDeck" }
+      ],
+      "voices": ["zh-female-warm", "zh-male-sichuan"],
+      "variants": ["clean", "noisy"]
+    },
+    {
+      "id": "zh-002",
+      "text": "帮我查一下通富微电和 TFME 是不是同一家",
+      "language": "zh",
+      "project": "research",
+      "entities": [{ "name": "通富微电", "aliases": ["通富", "TFME"] }],
+      "voices": ["zh-female-warm"],
+      "variants": ["clean", "fast"]
+    },
+    {
+      "id": "yue-001",
+      "text": "唔该帮我查下通富微电今日个股价",
+      "language": "zh",
+      "notes": "Cantonese wording; keep voice yue-male",
+      "entities": [{ "name": "通富微电", "aliases": ["通富", "TFME"] }],
+      "voices": ["yue-male"],
+      "variants": ["clean"]
+    },
+    {
+      "id": "en-001",
+      "text": "Schedule a review of the SmartVoice knowledge base design",
+      "language": "en",
+      "project": "smartvoice",
+      "entities": [{ "name": "SmartVoice" }],
+      "voices": ["en-female-neutral"],
+      "variants": ["clean", "fast"]
+    },
+    {
+      "id": "zh-en-002",
+      "text": "Open the PilotDeck board and ping 张伟 about 通富微电",
+      "language": "zh-en",
+      "project": "research",
+      "entities": [
+        { "name": "PilotDeck" },
+        { "name": "张伟" },
+        { "name": "通富微电", "aliases": ["通富", "TFME"] }
+      ],
+      "voices": ["zh-female-warm"],
+      "variants": ["clean"]
+    },
+    {
+      "id": "ctrl-001",
+      "text": "今天下午三点开会，带上笔记本",
+      "language": "zh",
+      "project": "general",
+      "entities": [],
+      "notes": "no-entity control",
+      "voices": ["zh-male-sichuan"],
+      "variants": ["clean"]
+    }
+  ]
+}

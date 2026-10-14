@@ -10,3 +10,13 @@ rust-version.workspace = true
 [dependencies]
 serde.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+evdev.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10"
+core-graphics = "0.25"
+
+[target.'cfg(not(any(target_os = "linux", target_os = "macos")))'.dependencies]
+rdev.workspace = true

@@ -1,7 +1,13 @@
 //! Global hotkeys.
 //!
-//! Linux: evdev (`/dev/input`) with `input` group / udev rules, X11/Wayland
-//! portal as fallback. macOS: CGEventTap. Windows: low-level keyboard hook.
+//! Linux: evdev (`/dev/input`). macOS: listen-only `CGEventTap` on keycodes
+//! and modifier flags (no TSM / `UCKeyTranslate`). Windows: `rdev`.
+//! Hold-to-talk emits Press then Release.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -10,6 +16,8 @@ use thiserror::Error;
 pub enum HotkeyError {
     #[error("permission denied (need input group or accessibility)")]
     PermissionDenied,
+    #[error("unknown key: {0}")]
+    UnknownKey(String),
     #[error("backend unavailable: {0}")]
     Backend(String),
 }
@@ -41,6 +49,22 @@ impl KeyBinding {
     }
 }
 
+pub fn known_key_names() -> &'static [&'static str] {
+    &[
+        "RightAlt",
+        "LeftAlt",
+        "RightCtrl",
+        "LeftCtrl",
+        "RightShift",
+        "LeftShift",
+        "Super",
+        "F8",
+        "F9",
+        "CapsLock",
+        "Space",
+    ]
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum KeyEventKind {
     Press,
@@ -53,34 +77,598 @@ pub struct HotkeyEvent {
     pub kind: KeyEventKind,
 }
 
-/// Platform watcher stub.
-#[derive(Debug, Default)]
+/// Platform watcher. Bindings can be updated while the thread runs.
+#[derive(Clone)]
 pub struct HotkeyWatcher {
-    bindings: Vec<KeyBinding>,
+    bindings: Arc<Mutex<Vec<KeyBinding>>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Default for HotkeyWatcher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for HotkeyWatcher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HotkeyWatcher")
+            .field("bindings", &self.bindings())
+            .finish()
+    }
 }
 
 impl HotkeyWatcher {
     pub fn new() -> Self {
         Self {
-            bindings: vec![KeyBinding::default_dictation()],
+            bindings: Arc::new(Mutex::new(vec![KeyBinding::default_dictation()])),
+            stop: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    pub fn set_bindings(&mut self, bindings: Vec<KeyBinding>) {
-        self.bindings = bindings;
+    pub fn set_bindings(&self, bindings: Vec<KeyBinding>) {
+        if let Ok(mut guard) = self.bindings.lock() {
+            *guard = bindings;
+        }
     }
 
-    pub fn bindings(&self) -> &[KeyBinding] {
-        &self.bindings
+    pub fn bindings(&self) -> Vec<KeyBinding> {
+        self.bindings.lock().map(|g| g.clone()).unwrap_or_default()
     }
 
-    /// Start OS-specific monitoring. M1: evdev / rdev.
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+
+    /// Probe whether a backend can open. Does not start a thread.
+    pub fn probe() -> Result<(), HotkeyError> {
+        platform::probe()
+    }
+
+    /// Start OS-specific monitoring (legacy no-op if spawn is used).
     pub fn start(&self) -> Result<(), HotkeyError> {
-        Ok(())
+        platform::probe()
     }
 
     pub fn poll(&self) -> Option<HotkeyEvent> {
         None
+    }
+
+    /// Background listener. Returns `PermissionDenied` if no device/hook.
+    ///
+    /// The OS callback only enqueues; `on_event` runs on a dedicated worker
+    /// so transcription / paste never run inside a `CGEventTap`.
+    pub fn spawn<F>(&self, on_event: F) -> Result<JoinHandle<()>, HotkeyError>
+    where
+        F: Fn(HotkeyEvent) + Send + Sync + 'static,
+    {
+        platform::probe()?;
+        self.stop.store(false, Ordering::Relaxed);
+        let bindings = Arc::clone(&self.bindings);
+        let stop = Arc::clone(&self.stop);
+        let (tx, rx) = mpsc::channel::<HotkeyEvent>();
+        let stop_worker = Arc::clone(&self.stop);
+        std::thread::Builder::new()
+            .name("smartvoice-hotkey-dispatch".into())
+            .spawn(move || {
+                while !stop_worker.load(Ordering::Relaxed) {
+                    match rx.recv_timeout(Duration::from_millis(200)) {
+                        Ok(event) => on_event(event),
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            })
+            .expect("hotkey dispatch worker");
+        Ok(platform::spawn(bindings, stop, move |event| {
+            let _ = tx.send(event);
+        }))
+    }
+}
+
+fn match_binding(name: &str, bindings: &[KeyBinding]) -> Option<KeyBinding> {
+    bindings
+        .iter()
+        .find(|b| b.key.eq_ignore_ascii_case(name))
+        .cloned()
+}
+
+#[cfg(target_os = "linux")]
+mod platform {
+    use super::*;
+    use evdev::{Device, EventSummary, KeyCode};
+    use std::fs;
+    use std::os::unix::fs::FileTypeExt;
+    use std::time::Duration;
+
+    pub fn probe() -> Result<(), HotkeyError> {
+        if open_keyboards().is_empty() {
+            return Err(HotkeyError::PermissionDenied);
+        }
+        Ok(())
+    }
+
+    fn open_keyboards() -> Vec<Device> {
+        let mut out = Vec::new();
+        let Ok(entries) = fs::read_dir("/dev/input") else {
+            return out;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if !fname.starts_with("event") {
+                continue;
+            }
+            if let Ok(meta) = fs::metadata(&path) {
+                if !meta.file_type().is_char_device() {
+                    continue;
+                }
+            }
+            if let Ok(dev) = Device::open(&path) {
+                let keys = dev.supported_keys();
+                let interesting = keys
+                    .map(|k| {
+                        k.contains(KeyCode::KEY_RIGHTALT)
+                            || k.contains(KeyCode::KEY_LEFTALT)
+                            || k.contains(KeyCode::KEY_A)
+                    })
+                    .unwrap_or(false);
+                if interesting {
+                    let _ = dev.set_nonblocking(true);
+                    out.push(dev);
+                }
+            }
+        }
+        out
+    }
+
+    fn evdev_key(name: &str) -> Option<KeyCode> {
+        match name {
+            "RightAlt" | "AltGr" => Some(KeyCode::KEY_RIGHTALT),
+            "LeftAlt" => Some(KeyCode::KEY_LEFTALT),
+            "RightCtrl" | "RightControl" => Some(KeyCode::KEY_RIGHTCTRL),
+            "LeftCtrl" | "LeftControl" => Some(KeyCode::KEY_LEFTCTRL),
+            "RightShift" => Some(KeyCode::KEY_RIGHTSHIFT),
+            "LeftShift" => Some(KeyCode::KEY_LEFTSHIFT),
+            "Super" | "Meta" | "RightSuper" => Some(KeyCode::KEY_RIGHTMETA),
+            "LeftSuper" => Some(KeyCode::KEY_LEFTMETA),
+            "F8" => Some(KeyCode::KEY_F8),
+            "F9" => Some(KeyCode::KEY_F9),
+            "CapsLock" => Some(KeyCode::KEY_CAPSLOCK),
+            "Space" => Some(KeyCode::KEY_SPACE),
+            _ => None,
+        }
+    }
+
+    fn name_for_key(key: KeyCode, bindings: &[KeyBinding]) -> Option<String> {
+        for b in bindings {
+            if evdev_key(&b.key) == Some(key) {
+                return Some(b.key.clone());
+            }
+        }
+        None
+    }
+
+    pub fn spawn<F>(
+        bindings: Arc<Mutex<Vec<KeyBinding>>>,
+        stop: Arc<AtomicBool>,
+        on_event: F,
+    ) -> JoinHandle<()>
+    where
+        F: Fn(HotkeyEvent) + Send + Sync + 'static,
+    {
+        std::thread::spawn(move || {
+            let mut devices = open_keyboards();
+            while !stop.load(Ordering::Relaxed) {
+                if devices.is_empty() {
+                    devices = open_keyboards();
+                    std::thread::sleep(Duration::from_millis(500));
+                    continue;
+                }
+                for dev in &mut devices {
+                    let events = match dev.fetch_events() {
+                        Ok(ev) => ev,
+                        Err(_) => continue,
+                    };
+                    for event in events {
+                        let EventSummary::Key(_, key, value) = event.destructure() else {
+                            continue;
+                        };
+                        let kind = match value {
+                            1 => KeyEventKind::Press,
+                            0 => KeyEventKind::Release,
+                            _ => continue,
+                        };
+                        let current = bindings.lock().map(|g| g.clone()).unwrap_or_default();
+                        if let Some(name) = name_for_key(key, &current) {
+                            if let Some(binding) = match_binding(&name, &current) {
+                                on_event(HotkeyEvent {
+                                    action: binding.action,
+                                    kind,
+                                });
+                            }
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(8));
+            }
+        })
+    }
+
+    #[allow(dead_code)]
+    pub fn validate_key(name: &str) -> Result<(), HotkeyError> {
+        evdev_key(name)
+            .map(|_| ())
+            .ok_or_else(|| HotkeyError::UnknownKey(name.into()))
+    }
+}
+
+/// Carbon / HIToolbox virtual keycodes and IOHID left/right modifier bits.
+/// Built on macOS and in unit tests so CI can check the mapping without TSM.
+#[cfg(any(test, target_os = "macos"))]
+mod macos_keys {
+    use super::{KeyBinding, KeyEventKind};
+
+    pub const RIGHT_OPTION: u16 = 0x3D;
+    pub const OPTION: u16 = 0x3A;
+    pub const RIGHT_CONTROL: u16 = 0x3E;
+    pub const CONTROL: u16 = 0x3B;
+    pub const RIGHT_SHIFT: u16 = 0x3C;
+    pub const SHIFT: u16 = 0x38;
+    pub const RIGHT_COMMAND: u16 = 0x36;
+    pub const COMMAND: u16 = 0x37;
+    pub const CAPS_LOCK: u16 = 0x39;
+    pub const SPACE: u16 = 0x31;
+    pub const F8: u16 = 0x64;
+    pub const F9: u16 = 0x65;
+
+    const NX_DEVICELCTL: u64 = 0x0000_0001;
+    const NX_DEVICELSHIFT: u64 = 0x0000_0002;
+    const NX_DEVICERSHIFT: u64 = 0x0000_0004;
+    const NX_DEVICELCMD: u64 = 0x0000_0008;
+    const NX_DEVICERCMD: u64 = 0x0000_0010;
+    const NX_DEVICELALT: u64 = 0x0000_0020;
+    const NX_DEVICERALT: u64 = 0x0000_0040;
+    const NX_DEVICERCTL: u64 = 0x0000_2000;
+
+    const FLAG_ALPHA_SHIFT: u64 = 0x0001_0000;
+    const FLAG_SHIFT: u64 = 0x0002_0000;
+    const FLAG_CONTROL: u64 = 0x0004_0000;
+    const FLAG_ALTERNATE: u64 = 0x0008_0000;
+    const FLAG_COMMAND: u64 = 0x0010_0000;
+
+    pub fn virtual_keycode(name: &str) -> Option<u16> {
+        match name {
+            "RightAlt" | "AltGr" => Some(RIGHT_OPTION),
+            "LeftAlt" => Some(OPTION),
+            "RightCtrl" | "RightControl" => Some(RIGHT_CONTROL),
+            "LeftCtrl" | "LeftControl" => Some(CONTROL),
+            "RightShift" => Some(RIGHT_SHIFT),
+            "LeftShift" => Some(SHIFT),
+            "Super" | "Meta" | "RightSuper" => Some(RIGHT_COMMAND),
+            "LeftSuper" => Some(COMMAND),
+            "F8" => Some(F8),
+            "F9" => Some(F9),
+            "CapsLock" => Some(CAPS_LOCK),
+            "Space" => Some(SPACE),
+            _ => None,
+        }
+    }
+
+    pub fn name_for_code(code: u16, bindings: &[KeyBinding]) -> Option<String> {
+        bindings.iter().find_map(|b| {
+            virtual_keycode(&b.key)
+                .filter(|c| *c == code)
+                .map(|_| b.key.clone())
+        })
+    }
+
+    fn modifier_bits(code: u16) -> Option<(u64, u64)> {
+        match code {
+            RIGHT_OPTION => Some((NX_DEVICERALT, FLAG_ALTERNATE)),
+            OPTION => Some((NX_DEVICELALT, FLAG_ALTERNATE)),
+            RIGHT_CONTROL => Some((NX_DEVICERCTL, FLAG_CONTROL)),
+            CONTROL => Some((NX_DEVICELCTL, FLAG_CONTROL)),
+            RIGHT_SHIFT => Some((NX_DEVICERSHIFT, FLAG_SHIFT)),
+            SHIFT => Some((NX_DEVICELSHIFT, FLAG_SHIFT)),
+            RIGHT_COMMAND => Some((NX_DEVICERCMD, FLAG_COMMAND)),
+            COMMAND => Some((NX_DEVICELCMD, FLAG_COMMAND)),
+            CAPS_LOCK => Some((FLAG_ALPHA_SHIFT, FLAG_ALPHA_SHIFT)),
+            _ => None,
+        }
+    }
+
+    fn opposite_device_bit(code: u16) -> u64 {
+        match code {
+            RIGHT_OPTION => NX_DEVICELALT,
+            OPTION => NX_DEVICERALT,
+            RIGHT_CONTROL => NX_DEVICELCTL,
+            CONTROL => NX_DEVICERCTL,
+            RIGHT_SHIFT => NX_DEVICELSHIFT,
+            SHIFT => NX_DEVICERSHIFT,
+            RIGHT_COMMAND => NX_DEVICELCMD,
+            COMMAND => NX_DEVICERCMD,
+            _ => 0,
+        }
+    }
+
+    /// Press/release from `kCGEventFlagsChanged` using keycode + flag bits only.
+    pub fn kind_from_flags(code: u16, flags: u64) -> Option<KeyEventKind> {
+        let (device, generic) = modifier_bits(code)?;
+        let down = flags & device != 0
+            || (device == generic && flags & generic != 0)
+            || (flags & generic != 0 && flags & opposite_device_bit(code) == 0);
+        Some(if down {
+            KeyEventKind::Press
+        } else {
+            KeyEventKind::Release
+        })
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod platform {
+    use super::*;
+    use core_foundation::base::TCFType;
+    use core_foundation::runloop::{kCFRunLoopDefaultMode, CFRunLoop};
+    use core_graphics::event::{
+        CGEventTap, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CGEventType,
+        CallbackResult, EventField,
+    };
+    use std::collections::HashSet;
+    use std::time::Duration;
+
+    fn event_types() -> Vec<CGEventType> {
+        vec![
+            CGEventType::KeyDown,
+            CGEventType::KeyUp,
+            CGEventType::FlagsChanged,
+        ]
+    }
+
+    fn tap_was_disabled(etype: CGEventType) -> bool {
+        matches!(
+            etype,
+            CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput
+        )
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGEventTapEnable(tap: core_foundation::mach_port::CFMachPortRef, enable: bool);
+    }
+
+    fn tap_available() -> bool {
+        first_working_location().is_some()
+    }
+
+    pub fn probe() -> Result<(), HotkeyError> {
+        use std::sync::Mutex;
+        use std::time::Instant;
+        static CACHE: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+        let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, ok)) = *guard {
+            if at.elapsed() < Duration::from_secs(2) {
+                return if ok {
+                    Ok(())
+                } else {
+                    Err(HotkeyError::PermissionDenied)
+                };
+            }
+        }
+        let ok = tap_available();
+        *guard = Some((Instant::now(), ok));
+        if ok {
+            Ok(())
+        } else {
+            Err(HotkeyError::PermissionDenied)
+        }
+    }
+
+    fn run_loop_until(stop: &AtomicBool) {
+        while !stop.load(Ordering::Relaxed) {
+            let _ = CFRunLoop::run_in_mode(
+                unsafe { kCFRunLoopDefaultMode },
+                Duration::from_millis(250),
+                false,
+            );
+        }
+    }
+
+    fn run_tap<F>(
+        location: CGEventTapLocation,
+        bindings: Arc<Mutex<Vec<KeyBinding>>>,
+        stop: Arc<AtomicBool>,
+        on_event: F,
+    ) -> Result<(), ()>
+    where
+        F: Fn(HotkeyEvent) + Send + Sync + 'static,
+    {
+        use core_foundation::mach_port::CFMachPortRef;
+        use core_foundation::runloop::kCFRunLoopCommonModes;
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let held = std::cell::RefCell::new(HashSet::<u16>::new());
+        let stop_cb = Arc::clone(&stop);
+        let tap_port = Rc::new(Cell::new(None::<CFMachPortRef>));
+        let tap_port_cb = Rc::clone(&tap_port);
+        // Same thread as the run loop (see CGEventTap::with_enabled). The tap
+        // is dropped after `run_loop_until` returns.
+        let tap = unsafe {
+            CGEventTap::new_unchecked(
+                location,
+                CGEventTapPlacement::HeadInsertEventTap,
+                CGEventTapOptions::ListenOnly,
+                event_types(),
+                move |_proxy, etype, event| {
+                    if tap_was_disabled(etype) {
+                        if let Some(port) = tap_port_cb.get() {
+                            CGEventTapEnable(port, true);
+                        }
+                        return CallbackResult::Keep;
+                    }
+                    if stop_cb.load(Ordering::Relaxed) {
+                        return CallbackResult::Keep;
+                    }
+                    let code =
+                        event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE) as u16;
+                    let mut held = held.borrow_mut();
+                    let changed = match etype {
+                        CGEventType::KeyDown => held.insert(code),
+                        CGEventType::KeyUp => held.remove(&code),
+                        CGEventType::FlagsChanged => {
+                            let flags = event.get_flags().bits();
+                            match macos_keys::kind_from_flags(code, flags) {
+                                Some(KeyEventKind::Press) => held.insert(code),
+                                Some(KeyEventKind::Release) => held.remove(&code),
+                                None => return CallbackResult::Keep,
+                            }
+                        }
+                        _ => return CallbackResult::Keep,
+                    };
+                    if !changed {
+                        return CallbackResult::Keep;
+                    }
+                    let kind = if held.contains(&code) {
+                        KeyEventKind::Press
+                    } else {
+                        KeyEventKind::Release
+                    };
+                    drop(held);
+                    let current = bindings.lock().map(|g| g.clone()).unwrap_or_default();
+                    if let Some(name) = macos_keys::name_for_code(code, &current) {
+                        if let Some(binding) = match_binding(&name, &current) {
+                            // Channel send only — never transcribe or paste here.
+                            on_event(HotkeyEvent {
+                                action: binding.action,
+                                kind,
+                            });
+                        }
+                    }
+                    CallbackResult::Keep
+                },
+            )
+        }?;
+        tap_port.set(Some(tap.mach_port().as_concrete_TypeRef()));
+        let loop_source = tap
+            .mach_port()
+            .create_runloop_source(0)
+            .expect("hotkey runloop source");
+        CFRunLoop::get_current().add_source(&loop_source, unsafe { kCFRunLoopCommonModes });
+        tap.enable();
+        run_loop_until(&stop);
+        Ok(())
+    }
+
+    fn first_working_location() -> Option<CGEventTapLocation> {
+        if tap_available_at(CGEventTapLocation::HID) {
+            Some(CGEventTapLocation::HID)
+        } else if tap_available_at(CGEventTapLocation::Session) {
+            Some(CGEventTapLocation::Session)
+        } else {
+            None
+        }
+    }
+
+    fn tap_available_at(location: CGEventTapLocation) -> bool {
+        CGEventTap::with_enabled(
+            location,
+            CGEventTapPlacement::HeadInsertEventTap,
+            CGEventTapOptions::ListenOnly,
+            event_types(),
+            |_proxy, _ty, _event| CallbackResult::Keep,
+            || (),
+        )
+        .is_ok()
+    }
+
+    pub fn spawn<F>(
+        bindings: Arc<Mutex<Vec<KeyBinding>>>,
+        stop: Arc<AtomicBool>,
+        on_event: F,
+    ) -> JoinHandle<()>
+    where
+        F: Fn(HotkeyEvent) + Send + Sync + 'static,
+    {
+        std::thread::Builder::new()
+            .name("smartvoice-hotkey-macos".into())
+            .spawn(move || {
+                let Some(loc) = first_working_location() else {
+                    return;
+                };
+                let _ = run_tap(loc, bindings, stop, on_event);
+            })
+            .expect("spawn macOS hotkey thread")
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+mod platform {
+    use super::*;
+    use rdev::{EventType, Key};
+
+    pub fn probe() -> Result<(), HotkeyError> {
+        Ok(())
+    }
+
+    fn rdev_key(name: &str) -> Option<Key> {
+        match name {
+            "RightAlt" | "AltGr" => Some(Key::AltGr),
+            "LeftAlt" => Some(Key::Alt),
+            "RightCtrl" | "RightControl" => Some(Key::ControlRight),
+            "LeftCtrl" | "LeftControl" => Some(Key::ControlLeft),
+            "RightShift" => Some(Key::ShiftRight),
+            "LeftShift" => Some(Key::ShiftLeft),
+            "Super" | "Meta" | "RightSuper" => Some(Key::MetaRight),
+            "LeftSuper" => Some(Key::MetaLeft),
+            "F8" => Some(Key::F8),
+            "F9" => Some(Key::F9),
+            "CapsLock" => Some(Key::CapsLock),
+            "Space" => Some(Key::Space),
+            _ => None,
+        }
+    }
+
+    fn name_for_key(key: Key, bindings: &[KeyBinding]) -> Option<String> {
+        for b in bindings {
+            if rdev_key(&b.key) == Some(key) {
+                return Some(b.key.clone());
+            }
+        }
+        None
+    }
+
+    pub fn spawn<F>(
+        bindings: Arc<Mutex<Vec<KeyBinding>>>,
+        stop: Arc<AtomicBool>,
+        on_event: F,
+    ) -> JoinHandle<()>
+    where
+        F: Fn(HotkeyEvent) + Send + Sync + 'static,
+    {
+        std::thread::spawn(move || {
+            let callback_stop = Arc::clone(&stop);
+            let _ = rdev::listen(move |event| {
+                if callback_stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                let (key, kind) = match event.event_type {
+                    EventType::KeyPress(k) => (k, KeyEventKind::Press),
+                    EventType::KeyRelease(k) => (k, KeyEventKind::Release),
+                    _ => return,
+                };
+                let current = bindings.lock().map(|g| g.clone()).unwrap_or_default();
+                if let Some(name) = name_for_key(key, &current) {
+                    if let Some(binding) = match_binding(&name, &current) {
+                        on_event(HotkeyEvent {
+                            action: binding.action,
+                            kind,
+                        });
+                    }
+                }
+            });
+        })
     }
 }
 
@@ -93,5 +681,44 @@ mod tests {
         let b = KeyBinding::default_dictation();
         assert_eq!(b.key, "RightAlt");
         assert!(b.hold_to_talk);
+    }
+
+    #[test]
+    fn known_keys_include_right_alt() {
+        assert!(known_key_names().contains(&"RightAlt"));
+    }
+
+    #[test]
+    fn macos_right_option_is_keycode_61() {
+        assert_eq!(macos_keys::virtual_keycode("RightAlt"), Some(61));
+        assert_eq!(macos_keys::RIGHT_OPTION, 61);
+        assert!(macos_keys::kind_from_flags(macos_keys::RIGHT_OPTION, 0).is_some());
+        assert!(macos_keys::kind_from_flags(macos_keys::SPACE, 0).is_none());
+    }
+
+    #[test]
+    fn macos_flags_changed_uses_keycode_not_layout() {
+        const NX_DEVICERALT: u64 = 0x0000_0040;
+        const FLAG_ALTERNATE: u64 = 0x0008_0000;
+        let down = FLAG_ALTERNATE | NX_DEVICERALT;
+        assert_eq!(
+            macos_keys::kind_from_flags(macos_keys::RIGHT_OPTION, down),
+            Some(KeyEventKind::Press)
+        );
+        assert_eq!(
+            macos_keys::kind_from_flags(macos_keys::RIGHT_OPTION, 0),
+            Some(KeyEventKind::Release)
+        );
+        // Left Option down must not look like Right Option down.
+        const NX_DEVICELALT: u64 = 0x0000_0020;
+        assert_eq!(
+            macos_keys::kind_from_flags(macos_keys::RIGHT_OPTION, FLAG_ALTERNATE | NX_DEVICELALT),
+            Some(KeyEventKind::Release)
+        );
+        let bindings = vec![KeyBinding::default_dictation()];
+        assert_eq!(
+            macos_keys::name_for_code(61, &bindings).as_deref(),
+            Some("RightAlt")
+        );
     }
 }

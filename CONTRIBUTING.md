@@ -28,10 +28,10 @@ If you have those products installed, do not copy from their install directories
 
 ## 开发环境
 
-- Rust 1.83+（见 `rust-toolchain.toml`）
+- Rust 1.90+（见 `rust-toolchain.toml`；Tauri 2 / whisper-rs 需要较新工具链）
 - Node.js 20+
-- 后续接入 Tauri 2 窗口时还需要：
-  - Linux: `libwebkit2gtk-4.1-dev`, `libappindicator3-dev`, `librsvg2-dev`
+- Tauri 2 / 录音：
+  - Linux: `libwebkit2gtk-4.1-dev`, `libayatana-appindicator3-dev`, `librsvg2-dev`, `libasound2-dev`, `libxdo-dev`, `cmake`, `g++`, `pkg-config`（`CC=gcc CXX=g++`；勿用 clang 当 c++，链接 `-lstdc++` 会失败）
   - macOS: Xcode CLT
   - Windows: WebView2
 
@@ -40,15 +40,16 @@ cargo build --workspace
 cargo test --workspace
 npm install
 npm run typecheck
+npm run dev
 ```
 
-模型权重不要提交。清单在 `models/manifest.toml`，下载脚本见 `scripts/download-models.sh`。
+模型权重不要提交。清单在 `models/manifest.toml`，下载脚本见 `scripts/download-models.sh`。全局热键：Linux 需要 `input` 组；macOS 需要辅助功能 + 输入监控（实现只读 keycode，避免 TSM 主线程断言）。
 
 ## 提交约定
 
 - 一个 PR 做一件事，并标明对应里程碑（M0–M5）。
 - 新 crate / 窗口先补 README（职责 + 里程碑）。
-- 涉及听写质量的改动，尽量补 `eval/` 用例。
+- 涉及听写质量的改动，尽量补 `eval/` 用例。VoxCPM2 合成只在本地 GPU 跑，不要加进 CI。
 - 不要默认打开遥测或上下文采集。
 
 ## 行为准则

@@ -1,11 +1,21 @@
 //! Insert transcribed text into the focused field.
 //!
-//! Linux: IBus / Fcitx5 engine (`commit_text`) first; fallback clipboard +
-//! paste (`uinput` / ydotool / wtype / xdotool). Never inject into password
-//! fields. macOS: AX / Cmd+V. Windows: SendInput / UIA.
+//! Linux: IBus / Fcitx5 stub, then clipboard + simulated paste
+//! (`enigo` Ctrl+V, then `xdotool` / `wtype` / `ydotool`).
+//! macOS: clipboard + raw CGEvent Cmd+V (keycode 9, no TSM / layout lookup).
+//! Windows: clipboard + Ctrl+V.
+
+use std::process::Command;
+use std::thread;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+/// ANSI-standard physical `V` key (`kVK_ANSI_V`). Not layout-dependent.
+pub const MACOS_ANSI_V: u16 = 0x09;
+/// Left Command (`kVK_Command`).
+pub const MACOS_COMMAND: u16 = 0x37;
 
 #[derive(Debug, Error)]
 pub enum InjectError {
@@ -42,17 +52,123 @@ pub trait Injector: Send + Sync {
 #[derive(Debug, Default)]
 pub struct ClipboardPasteInjector;
 
+impl ClipboardPasteInjector {
+    fn write_clipboard(text: &str) -> Result<(), InjectError> {
+        let mut clipboard =
+            arboard::Clipboard::new().map_err(|e| InjectError::Backend(e.to_string()))?;
+        clipboard
+            .set_text(text.to_string())
+            .map_err(|e| InjectError::Backend(e.to_string()))?;
+        Ok(())
+    }
+
+    fn simulate_paste() -> Result<(), InjectError> {
+        thread::sleep(Duration::from_millis(40));
+        #[cfg(target_os = "macos")]
+        {
+            if macos_cmd_v().is_err() {
+                // Separate process; System Events runs its own main thread.
+                let _ = command_ok(
+                    "osascript",
+                    &[
+                        "-e",
+                        r#"tell application "System Events" to key code 9 using command down"#,
+                    ],
+                );
+            }
+            return Ok(());
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            if Self::enigo_paste().is_ok() {
+                return Ok(());
+            }
+            #[cfg(target_os = "linux")]
+            {
+                if command_ok("xdotool", &["key", "--clearmodifiers", "ctrl+v"]) {
+                    return Ok(());
+                }
+                if command_ok("wtype", &["-M", "ctrl", "-P", "v", "-p", "v", "-m", "ctrl"]) {
+                    return Ok(());
+                }
+                if command_ok("ydotool", &["key", "29:1", "47:1", "47:0", "29:0"]) {
+                    return Ok(());
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn enigo_paste() -> Result<(), InjectError> {
+        use enigo::{
+            Direction::{Click, Press, Release},
+            Enigo, Key, Keyboard, Settings,
+        };
+        let mut enigo =
+            Enigo::new(&Settings::default()).map_err(|e| InjectError::Backend(e.to_string()))?;
+        let modifier = Key::Control;
+        enigo
+            .key(modifier, Press)
+            .map_err(|e| InjectError::Backend(e.to_string()))?;
+        enigo
+            .key(Key::Unicode('v'), Click)
+            .map_err(|e| InjectError::Backend(e.to_string()))?;
+        enigo
+            .key(modifier, Release)
+            .map_err(|e| InjectError::Backend(e.to_string()))?;
+        Ok(())
+    }
+}
+
+/// Post Cmd+V with `kVK_ANSI_V` (9) and Command flags. No TSM / UCKeyTranslate.
+#[cfg(target_os = "macos")]
+fn macos_cmd_v() -> Result<(), InjectError> {
+    use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation, KeyCode};
+    use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
+
+    debug_assert_eq!(KeyCode::ANSI_V, MACOS_ANSI_V);
+    debug_assert_eq!(KeyCode::COMMAND, MACOS_COMMAND);
+
+    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
+        .map_err(|()| InjectError::Backend("CGEventSource HIDSystemState".into()))?;
+    let flags = CGEventFlags::CGEventFlagCommand;
+    let down = CGEvent::new_keyboard_event(source.clone(), KeyCode::ANSI_V, true)
+        .map_err(|()| InjectError::Backend("CGEvent key down".into()))?;
+    down.set_flags(flags);
+    down.post(CGEventTapLocation::HID);
+    thread::sleep(Duration::from_millis(8));
+    let up = CGEvent::new_keyboard_event(source, KeyCode::ANSI_V, false)
+        .map_err(|()| InjectError::Backend("CGEvent key up".into()))?;
+    up.set_flags(flags);
+    up.post(CGEventTapLocation::HID);
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn command_ok(bin: &str, args: &[&str]) -> bool {
+    Command::new(bin)
+        .args(args)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
 impl Injector for ClipboardPasteInjector {
     fn kind(&self) -> InjectBackendKind {
         InjectBackendKind::ClipboardPaste
     }
 
     fn probe_focus(&self) -> Result<FocusKind, InjectError> {
-        Ok(FocusKind::None)
+        Ok(FocusKind::Editable)
     }
 
-    fn insert_text(&self, _text: &str) -> Result<(), InjectError> {
-        Ok(())
+    fn insert_text(&self, text: &str) -> Result<(), InjectError> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        Self::write_clipboard(text)?;
+        Self::simulate_paste()
     }
 }
 
@@ -90,7 +206,7 @@ impl Injector for Fcitx5Injector {
     }
 }
 
-/// Prefer IME commit when available; otherwise clipboard + paste (M1).
+/// Prefer IME commit when available; M1 uses clipboard + paste.
 pub fn default_injector() -> Box<dyn Injector> {
     Box::new(ClipboardPasteInjector)
 }
@@ -111,5 +227,17 @@ mod tests {
     fn password_is_refused() {
         assert!(refuse_if_password(FocusKind::Password).is_err());
         assert!(refuse_if_password(FocusKind::Editable).is_ok());
+    }
+
+    #[test]
+    fn empty_insert_is_ok() {
+        let inj = ClipboardPasteInjector;
+        inj.insert_text("").unwrap();
+    }
+
+    #[test]
+    fn macos_cmd_v_uses_raw_ansi_keycode() {
+        assert_eq!(MACOS_ANSI_V, 9);
+        assert_eq!(MACOS_COMMAND, 0x37);
     }
 }

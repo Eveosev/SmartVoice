@@ -9,15 +9,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from pathlib import Path
 
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
-def score_example(row: dict) -> tuple[int, int]:
-    entities = row.get("entities") or []
-    expected = [e["name"] for e in entities if e.get("name")]
-    hypothesis = row.get("asr_hypothesis") or row.get("utterance") or ""
-    hit = sum(1 for name in expected if name in hypothesis)
-    return hit, len(expected)
+from metrics import entity_accuracy, entity_hits  # noqa: E402
 
 
 def main() -> int:
@@ -25,10 +24,7 @@ def main() -> int:
     parser.add_argument(
         "--dataset",
         type=Path,
-        default=Path(__file__).resolve().parents[1]
-        / "datasets"
-        / "term-accuracy"
-        / "sample.jsonl",
+        default=ROOT / "datasets" / "term-accuracy" / "sample.jsonl",
     )
     args = parser.parse_args()
 
@@ -41,13 +37,13 @@ def main() -> int:
             if not line:
                 continue
             row = json.loads(line)
-            h, t = score_example(row)
+            h, t = entity_hits(row.get("asr_hypothesis") or row.get("utterance") or "", row.get("entities"))
             hits += h
             total += t
             n += 1
             print(f"{row.get('id')}: {h}/{t}")
 
-    acc = (hits / total) if total else 1.0
+    acc = entity_accuracy(hits, total)
     print(f"examples={n} entity_accuracy={acc:.3f} ({hits}/{total})")
     print("note: stub scores the stored hypothesis, not a live ASR run")
     return 0

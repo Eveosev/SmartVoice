@@ -16,7 +16,7 @@
     "project": { "type": "string" },
     "audio": {
       "type": ["string", "null"],
-      "description": "Optional path to a wav/flac fixture. Not shipped in the skeleton."
+      "description": "Optional path to a 16 kHz mono wav. CI uses the espeak fixture; the full set is generated offline with VoxCPM2 (eval/tts)."
     },
     "asr_hypothesis": {
       "type": ["string", "null"],
