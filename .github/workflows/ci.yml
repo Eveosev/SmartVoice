@@ -5,15 +5,14 @@ on:
     branches: [main, master]
   pull_request:
 
-env:
-  CC: gcc
-  CXX: g++
-  RUSTFLAGS: "-C linker=g++"
-
 jobs:
   rust:
     name: rust lint & build
     runs-on: ubuntu-latest
+    env:
+      CC: gcc
+      CXX: g++
+      RUSTFLAGS: "-C linker=g++"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.90.0
@@ -44,9 +43,25 @@ jobs:
       - name: test
         run: cargo test --workspace
 
+  macos-hotkey:
+    name: macos hotkey check
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.90.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Check hotkey crate
+        run: cargo check -p smartvoice-hotkey --all-targets
+      - name: Test hotkey crate
+        run: cargo test -p smartvoice-hotkey
+
   whisper-integration:
     name: whisper.cpp wav fixture
     runs-on: ubuntu-latest
+    env:
+      CC: gcc
+      CXX: g++
+      RUSTFLAGS: "-C linker=g++"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.90.0

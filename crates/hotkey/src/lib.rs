@@ -136,7 +136,7 @@ impl HotkeyWatcher {
     /// Background listener. Returns `PermissionDenied` if no device/hook.
     pub fn spawn<F>(&self, on_event: F) -> Result<JoinHandle<()>, HotkeyError>
     where
-        F: Fn(HotkeyEvent) + Send + 'static,
+        F: Fn(HotkeyEvent) + Send + Sync + 'static,
     {
         platform::probe()?;
         self.stop.store(false, Ordering::Relaxed);
@@ -235,7 +235,7 @@ mod platform {
         on_event: F,
     ) -> JoinHandle<()>
     where
-        F: Fn(HotkeyEvent) + Send + 'static,
+        F: Fn(HotkeyEvent) + Send + Sync + 'static,
     {
         std::thread::spawn(move || {
             let mut devices = open_keyboards();
@@ -358,10 +358,6 @@ mod macos_keys {
         }
     }
 
-    pub fn is_modifier(code: u16) -> bool {
-        modifier_bits(code).is_some()
-    }
-
     fn opposite_device_bit(code: u16) -> u64 {
         match code {
             RIGHT_OPTION => NX_DEVICELALT,
@@ -401,10 +397,6 @@ mod platform {
     use std::collections::HashSet;
     use std::time::Duration;
 
-    fn tap_locations() -> [CGEventTapLocation; 2] {
-        [CGEventTapLocation::HID, CGEventTapLocation::Session]
-    }
-
     fn event_types() -> Vec<CGEventType> {
         vec![
             CGEventType::KeyDown,
@@ -414,21 +406,7 @@ mod platform {
     }
 
     fn tap_available() -> bool {
-        for loc in tap_locations() {
-            let ok = CGEventTap::with_enabled(
-                loc,
-                CGEventTapPlacement::HeadInsertEventTap,
-                CGEventTapOptions::ListenOnly,
-                event_types(),
-                |_proxy, _ty, _event| CallbackResult::Keep,
-                || (),
-            )
-            .is_ok();
-            if ok {
-                return true;
-            }
-        }
-        false
+        first_working_location().is_some()
     }
 
     pub fn probe() -> Result<(), HotkeyError> {
@@ -471,7 +449,7 @@ mod platform {
         on_event: F,
     ) -> Result<(), ()>
     where
-        F: Fn(HotkeyEvent) + Send + 'static,
+        F: Fn(HotkeyEvent) + Send + Sync + 'static,
     {
         let held = std::cell::RefCell::new(HashSet::<u16>::new());
         let stop_cb = Arc::clone(&stop);
@@ -524,26 +502,43 @@ mod platform {
         .map(|_| ())
     }
 
+    fn first_working_location() -> Option<CGEventTapLocation> {
+        if tap_available_at(CGEventTapLocation::HID) {
+            Some(CGEventTapLocation::HID)
+        } else if tap_available_at(CGEventTapLocation::Session) {
+            Some(CGEventTapLocation::Session)
+        } else {
+            None
+        }
+    }
+
+    fn tap_available_at(location: CGEventTapLocation) -> bool {
+        CGEventTap::with_enabled(
+            location,
+            CGEventTapPlacement::HeadInsertEventTap,
+            CGEventTapOptions::ListenOnly,
+            event_types(),
+            |_proxy, _ty, _event| CallbackResult::Keep,
+            || (),
+        )
+        .is_ok()
+    }
+
     pub fn spawn<F>(
         bindings: Arc<Mutex<Vec<KeyBinding>>>,
         stop: Arc<AtomicBool>,
         on_event: F,
     ) -> JoinHandle<()>
     where
-        F: Fn(HotkeyEvent) + Send + 'static,
+        F: Fn(HotkeyEvent) + Send + Sync + 'static,
     {
         std::thread::Builder::new()
             .name("smartvoice-hotkey-macos".into())
             .spawn(move || {
-                let on_event = std::sync::Arc::new(on_event);
-                for loc in tap_locations() {
-                    let bindings = Arc::clone(&bindings);
-                    let stop = Arc::clone(&stop);
-                    let on_event = Arc::clone(&on_event);
-                    if run_tap(loc, bindings, stop, move |e| on_event(e)).is_ok() {
-                        return;
-                    }
-                }
+                let Some(loc) = first_working_location() else {
+                    return;
+                };
+                let _ = run_tap(loc, bindings, stop, on_event);
             })
             .expect("spawn macOS hotkey thread")
     }
@@ -591,7 +586,7 @@ mod platform {
         on_event: F,
     ) -> JoinHandle<()>
     where
-        F: Fn(HotkeyEvent) + Send + 'static,
+        F: Fn(HotkeyEvent) + Send + Sync + 'static,
     {
         std::thread::spawn(move || {
             let callback_stop = Arc::clone(&stop);
@@ -638,8 +633,8 @@ mod tests {
     fn macos_right_option_is_keycode_61() {
         assert_eq!(macos_keys::virtual_keycode("RightAlt"), Some(61));
         assert_eq!(macos_keys::RIGHT_OPTION, 61);
-        assert!(macos_keys::is_modifier(macos_keys::RIGHT_OPTION));
-        assert!(!macos_keys::is_modifier(macos_keys::SPACE));
+        assert!(macos_keys::kind_from_flags(macos_keys::RIGHT_OPTION, 0).is_some());
+        assert!(macos_keys::kind_from_flags(macos_keys::SPACE, 0).is_none());
     }
 
     #[test]
