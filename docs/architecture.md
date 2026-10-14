@@ -1,0 +1,64 @@
+# SmartVoice 架构总览
+
+本文是对 `docs/design/` 三份设计文档的工程落地说明。实现以本仓库代码为准；设计文档描述目标行为，不绑定任何专有实现。
+
+## 定位
+
+本地优先的桌面听写：热键按住说话 → 16 kHz PCM → 本地 ASR →（可选）知识库实体检索 → 本地/兼容接口 LLM 润色 → 插入当前输入框。默认不上传音频、上下文或遥测。
+
+## 进程与窗口
+
+```
+Tauri 2 shell (apps/desktop)
+  - Hub (main window)
+  - Recording overlay
+  - Ask card
+  - System tray
+        |
+       IPC
+        v
+smartvoice-core Session pipeline
+```
+
+Rust 侧按 crate 拆分，全部在同一进程（后续 sidecar 仅用于常驻模型服务）。
+
+## 模块
+
+| Crate | 职责 | 里程碑 |
+|---|---|---|
+| `smartvoice-audio` | 16 kHz 单声道 PCM、VAD | M1 |
+| `smartvoice-hotkey` | 全局热键；Linux evdev | M1 |
+| `smartvoice-asr` | ASR trait：whisper.cpp / SenseVoice / OmniServer | M1 / M5 |
+| `smartvoice-llm` | OpenAI 兼容 + Ollama；自写 prompt | M2 / M3 |
+| `smartvoice-kb` | 实体卡片、匹配、两阶段检索、自动学习 | M2 |
+| `smartvoice-storage` | SQLCipher、迁移 | M0–M2 |
+| `smartvoice-inject` | IBus/Fcitx5 / 剪贴板粘贴 / AX / SendInput | M1 / M4 |
+| `smartvoice-context` | 按应用、默认关的上下文 | M4 |
+| `smartvoice-sync` | E2E 同步 stub | M5 |
+| `smartvoice-core` | 管线编排 | M0+ |
+
+## 模型档位
+
+- **默认 (a)**：whisper.cpp 或 SenseVoice + 小型文本 LLM（Ollama / llama.cpp）。CPU 笔记本可用。
+- **可选 (b)**：本机已运行的全模态服务（如 MiniCPM-o），经 OpenAI 兼容接口接入。Tauri 日后可做 sidecar 启停与空闲卸载。
+
+权重不进仓库，见 `models/manifest.toml`。
+
+## 知识库（两阶段）
+
+1. 流式稳定片段：精确 + 拼音匹配 → 会话候选池 → 更新 ASR 热词；**不改文本**。
+2. 松手后：全量再匹配、丢弃失效命中、消歧、Top-N 卡片注入润色 prompt。
+3. 低端设备降级为结束时单阶段检索。
+
+数据用 SQLCipher；学习闭环只写本地 `misrecognitions`。
+
+## 数据与隐私
+
+- 库表见 `crates/storage/schema/0001_init.sql`。
+- 上下文、截图、同步、遥测默认关闭。
+- 密码框不采集、不插入。
+- 首次下载模型、检查更新、用户自带云端 API Key 是仅有的可选联网点。
+
+## 当前状态
+
+本仓库是 **M0 骨架**：Cargo workspace 可编译，前端与 Tauri 配置就位，各模块为占位 API。尚未实现真实采集、推理或插入。

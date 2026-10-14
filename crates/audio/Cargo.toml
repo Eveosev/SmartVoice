@@ -1,0 +1,12 @@
+[package]
+name = "smartvoice-audio"
+description = "16 kHz mono PCM capture, VAD, optional encoding"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true

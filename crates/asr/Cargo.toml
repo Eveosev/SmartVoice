@@ -1,0 +1,13 @@
+[package]
+name = "smartvoice-asr"
+description = "ASR backend trait: whisper.cpp, SenseVoice, optional omni server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+smartvoice-audio.workspace = true

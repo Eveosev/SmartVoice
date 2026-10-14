@@ -1,0 +1,12 @@
+[package]
+name = "smartvoice-hotkey"
+description = "Global hotkeys per OS, including Linux evdev"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true

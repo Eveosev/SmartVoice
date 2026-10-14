@@ -1,0 +1,63 @@
+# Rust
+/target/
+**/*.rs.bk
+Cargo.lock.bak
+
+# Node
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+.pnpm-store/
+
+# Frontend build
+apps/desktop/dist/
+apps/desktop/.vite/
+*.tsbuildinfo
+
+# Tauri
+apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/gen/
+apps/desktop/src-tauri/WixTools/
+
+# Models — weights must never be committed (manifest only)
+models/**/*.bin
+models/**/*.ggml
+models/**/*.gguf
+models/**/*.onnx
+models/**/*.pt
+models/**/*.safetensors
+models/**/*.pth
+models/weights/
+!models/manifest.toml
+!models/README.md
+
+# Local data / secrets
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Eval artifacts
+eval/output/
+eval/.cache/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/

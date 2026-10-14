@@ -1,1 +1,71 @@
 # SmartVoice
+
+本地优先、开源的 AI 语音听写桌面应用。按住热键说话，松开后把带标点的文本插入当前输入框。默认全程可离线。
+
+Local-first, open-source AI voice dictation for the desktop. Hold a hotkey, speak, release — punctuated text is inserted into the focused field. Offline by default.
+
+SmartVoice is a **clean-room** alternative to commercial voice-typing products. The design is original; we do not use any proprietary code, assets, or prompts.
+
+## 原则 / Principles
+
+- **本地优先**：录音、转写、润色、知识库、修改学习默认都在本机完成。
+- **可插拔后端**：默认 ASR（whisper.cpp / SenseVoice）+ 小型文本 LLM；可选全模态本地服务（如 MiniCPM-o）。
+- **个人知识库**：实体卡片 + 拼音/别名匹配 + ASR 热词偏置 + 两阶段流式检索。
+- **隐私**：SQLCipher 加密本地库；上下文采集默认关闭、按应用授权；端到端同步为后续里程碑。
+- **无遥测默认**：崩溃上报需用户确认。
+
+## 仓库结构 / Layout
+
+```
+apps/desktop/     Tauri 2 外壳 + React/TS 窗口（录音悬浮条、主界面、Ask 卡片）
+crates/           Rust 核心：audio / hotkey / asr / llm / kb / storage / inject / context / sync / core
+prompts/          自写润色 / 翻译 / Ask 模板（禁止拷贝第三方专有 prompt）
+models/           模型清单（仅 manifest，不含权重）
+docs/             架构说明与设计文档
+eval/             术语准确率测试集格式与评估脚本占位
+scripts/          开发与 Linux 输入设备辅助脚本
+```
+
+## 里程碑 / Milestones
+
+| 阶段 | 目标 |
+|---|---|
+| **M0** | 仓库 / CI、Tauri 外壳、设置存储、托盘 |
+| **M1** | MVP：热键录音 → 本地 ASR → 剪贴板粘贴；悬浮条；历史 |
+| **M2** | 个人词典 + 知识库 + 两阶段实体检索；LLM 润色 |
+| **M3** | 翻译模式；Ask anything 结果卡片 |
+| **M4** | IBus/Fcitx5 直接插入、AT-SPI/AX/UIA 上下文、按应用语气 |
+| **M5** | 流式识别、自动学词、打包发布、可选 E2E 同步 |
+
+当前仓库是 **M0 骨架**：可编译的 Cargo workspace 与前端占位，尚无真实实现。
+
+## 开发 / Development
+
+```bash
+# Rust workspace
+cargo build --workspace
+cargo test --workspace
+cargo fmt --all
+cargo clippy --workspace --all-targets
+
+# Desktop UI (after `npm install`)
+npm install
+npm run typecheck
+```
+
+系统依赖（后续接入真正的 Tauri 2 时需要）：Linux 上的 WebKitGTK / 系统托盘库；见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
+## 文档 / Docs
+
+- [架构总览](docs/architecture.md)
+- [设计：架构与 clean-room 计划](docs/design/REPORT.md)
+- [设计：本地模型与本地数据](docs/design/LOCAL_PLAN.md)
+- [设计：个人知识库](docs/design/KB_DESIGN.md)
+
+## 许可 / License
+
+[MIT](LICENSE)
+
+## 贡献 / Contributing
+
+请阅读 [CONTRIBUTING.md](CONTRIBUTING.md)。**禁止**引入任何专有产品的代码、资源、prompt 或二进制。

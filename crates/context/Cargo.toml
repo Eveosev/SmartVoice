@@ -1,0 +1,12 @@
+[package]
+name = "smartvoice-context"
+description = "Opt-in, per-app foreground context (AT-SPI / AX / UIA)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true

@@ -1,0 +1,21 @@
+[package]
+name = "smartvoice-core"
+description = "Orchestrates capture → ASR → KB retrieval → polish → inject"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+smartvoice-audio.workspace = true
+smartvoice-hotkey.workspace = true
+smartvoice-asr.workspace = true
+smartvoice-llm.workspace = true
+smartvoice-kb.workspace = true
+smartvoice-storage.workspace = true
+smartvoice-inject.workspace = true
+smartvoice-context.workspace = true
+smartvoice-sync.workspace = true

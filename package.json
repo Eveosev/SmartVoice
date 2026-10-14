@@ -1,0 +1,19 @@
+{
+  "name": "smartvoice",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local-first open-source AI voice dictation (Tauri 2 monorepo)",
+  "license": "MIT",
+  "workspaces": [
+    "apps/desktop"
+  ],
+  "scripts": {
+    "dev": "npm run dev -w @smartvoice/desktop",
+    "build": "npm run build -w @smartvoice/desktop",
+    "typecheck": "npm run typecheck -w @smartvoice/desktop",
+    "lint": "npm run lint -w @smartvoice/desktop"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

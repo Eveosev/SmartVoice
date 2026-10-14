@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SmartVoice term-accuracy example",
+  "type": "object",
+  "required": ["id", "utterance", "entities", "language"],
+  "properties": {
+    "id": { "type": "string" },
+    "utterance": {
+      "type": "string",
+      "description": "Ground-truth spoken sentence with canonical entity spellings."
+    },
+    "language": {
+      "type": "string",
+      "enum": ["zh", "en", "zh-en"]
+    },
+    "project": { "type": "string" },
+    "audio": {
+      "type": ["string", "null"],
+      "description": "Optional path to a wav/flac fixture. Not shipped in the skeleton."
+    },
+    "asr_hypothesis": {
+      "type": ["string", "null"],
+      "description": "Optional simulated ASR output with typical confusions."
+    },
+    "entities": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name"],
+        "properties": {
+          "name": { "type": "string" },
+          "aliases": {
+            "type": "array",
+            "items": { "type": "string" }
+          }
+        }
+      }
+    },
+    "notes": { "type": "string" }
+  }
+}

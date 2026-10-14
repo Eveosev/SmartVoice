@@ -1,0 +1,3 @@
+{"id":"zh-001","utterance":"请把通富微电的研报同步到 PilotDeck","language":"zh-en","project":"research","asr_hypothesis":"请把通付微电的研报同步到 pilot deck","entities":[{"name":"通富微电","aliases":["通富","TFME"]},{"name":"PilotDeck"}]}
+{"id":"en-001","utterance":"Schedule a review of the SmartVoice knowledge base design","language":"en","project":"smartvoice","asr_hypothesis":"Schedule a review of the smart voice knowledge base design","entities":[{"name":"SmartVoice"}]}
+{"id":"ctrl-001","utterance":"今天下午三点开会，带上笔记本","language":"zh","project":"general","asr_hypothesis":"今天下午三点开会带上笔记本","entities":[],"notes":"no-entity control"}
