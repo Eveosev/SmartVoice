@@ -37,23 +37,26 @@ scripts/          开发与 Linux 输入设备辅助脚本
 | **M4** | IBus/Fcitx5 直接插入、AT-SPI/AX/UIA 上下文、按应用语气 |
 | **M5** | 流式识别、自动学词、打包发布、可选 E2E 同步 |
 
-当前仓库是 **M0 骨架**：可编译的 Cargo workspace 与前端占位，尚无真实实现。
+**M0 + M1 已接通：** 真实 Tauri 2 窗口与托盘、可配置热键（默认 Right Alt）、16 kHz 录音、whisper.cpp 本地转写（首次运行按 manifest 下载并校验哈希）、剪贴板粘贴、SQLite 历史。无遥测；除模型下载外不联网。
 
 ## 开发 / Development
 
-```bash
-# Rust workspace
-cargo build --workspace
-cargo test --workspace
-cargo fmt --all
-cargo clippy --workspace --all-targets
+Linux 依赖：`libwebkit2gtk-4.1-dev` `libayatana-appindicator3-dev` `librsvg2-dev` `libasound2-dev` `libxdo-dev` `cmake` `clang`。
 
-# Desktop UI (after `npm install`)
+```bash
 npm install
-npm run typecheck
+./scripts/download-models.sh whisper-base   # 或首次听写时自动下载
+npm run dev                                 # Tauri 2 + Vite
+
+# 只测 Rust
+cargo test --workspace
+# 带 tiny 模型的 WAV 集成测试
+./scripts/download-models.sh whisper-tiny
+SMARTVOICE_WHISPER_MODEL=$HOME/.cache/smartvoice/models/ggml-tiny.bin \
+  cargo test -p smartvoice-asr --test transcribe_wav
 ```
 
-系统依赖（后续接入真正的 Tauri 2 时需要）：Linux 上的 WebKitGTK / 系统托盘库；见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+按住全局热键说话（Linux 需 `input` 组，见 `scripts/setup-linux-input.sh`）；没有热键权限时用主窗口按钮。松开后转写并尝试粘贴到当前输入框。
 
 ## 文档 / Docs
 

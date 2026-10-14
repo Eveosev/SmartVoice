@@ -1,7 +1,15 @@
 //! Speech recognition backends.
 //!
-//! Default path (LOCAL_PLAN): whisper.cpp or SenseVoice + a small text LLM.
-//! Optional path: omni model (e.g. MiniCPM-o) via a local OpenAI-compatible server.
+//! Default path (LOCAL_PLAN): whisper.cpp via whisper-rs.
+//! Optional path: omni model via a local OpenAI-compatible server.
+
+mod download;
+mod manifest;
+mod whisper;
+
+pub use download::{default_models_dir, ensure_model, status_for, ModelStatus};
+pub use manifest::{default_model_id, listed_asr_models, ModelSpec, MANIFEST_TOML};
+pub use whisper::WhisperCppBackend;
 
 use serde::{Deserialize, Serialize};
 use smartvoice_audio::AudioChunk;
@@ -13,6 +21,10 @@ pub enum AsrError {
     NotConfigured,
     #[error("model missing: {0}")]
     ModelMissing(String),
+    #[error("hash mismatch for {0}: expected {1}, got {2}")]
+    HashMismatch(String, String, String),
+    #[error("download failed: {0}")]
+    Download(String),
     #[error("inference failed: {0}")]
     Inference(String),
 }
@@ -23,6 +35,7 @@ pub enum AsrBackendKind {
     SenseVoice,
     /// Local OpenAI-compatible / realtime server (MiniCPM-o, vLLM-Omni, llama-server).
     OmniServer,
+    Scripted,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -55,16 +68,23 @@ pub trait AsrBackend: Send + Sync {
     fn feed_stable_hotwords(&self, _hotwords: &[String]) {}
 }
 
-#[derive(Debug, Default)]
-pub struct WhisperCppBackend;
+/// Returns a fixed transcript. Used in unit tests (no model).
+#[derive(Debug, Clone)]
+pub struct ScriptedBackend {
+    pub text: String,
+}
 
-impl AsrBackend for WhisperCppBackend {
+impl AsrBackend for ScriptedBackend {
     fn kind(&self) -> AsrBackendKind {
-        AsrBackendKind::WhisperCpp
+        AsrBackendKind::Scripted
     }
 
     fn transcribe(&self, _audio: &AudioChunk, _req: &AsrRequest) -> Result<Transcript, AsrError> {
-        Ok(Transcript::default())
+        Ok(Transcript {
+            text: self.text.clone(),
+            detected_language: Some("en".into()),
+            segments: vec![],
+        })
     }
 }
 
@@ -77,7 +97,7 @@ impl AsrBackend for SenseVoiceBackend {
     }
 
     fn transcribe(&self, _audio: &AudioChunk, _req: &AsrRequest) -> Result<Transcript, AsrError> {
-        Ok(Transcript::default())
+        Err(AsrError::NotConfigured)
     }
 }
 
@@ -104,9 +124,9 @@ impl AsrBackend for OmniServerBackend {
     }
 }
 
-/// Pick a backend from settings. Default is whisper.cpp (tier a).
+/// Pick a backend from settings. Default is an unconfigured whisper handle.
 pub fn default_backend() -> Box<dyn AsrBackend> {
-    Box::new(WhisperCppBackend)
+    Box::new(WhisperCppBackend::unconfigured())
 }
 
 #[cfg(test)]
@@ -114,11 +134,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn whisper_returns_empty_transcript() {
-        let asr = WhisperCppBackend;
+    fn scripted_returns_text() {
+        let asr = ScriptedBackend {
+            text: "hello".into(),
+        };
         let t = asr
             .transcribe(&AudioChunk::empty(), &AsrRequest::default())
             .unwrap();
-        assert!(t.text.is_empty());
+        assert_eq!(t.text, "hello");
+    }
+
+    #[test]
+    fn unconfigured_whisper_errors() {
+        let asr = WhisperCppBackend::unconfigured();
+        let err = asr
+            .transcribe(&AudioChunk::empty(), &AsrRequest::default())
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            AsrError::NotConfigured | AsrError::ModelMissing(_)
+        ));
+    }
+
+    #[test]
+    fn manifest_lists_default_base() {
+        assert_eq!(default_model_id(), "whisper-base");
+        let ids: Vec<_> = listed_asr_models().into_iter().map(|m| m.id).collect();
+        assert!(ids.contains(&"whisper-tiny".into()));
+        assert!(ids.contains(&"whisper-base".into()));
+        assert!(ids.contains(&"whisper-small".into()));
     }
 }

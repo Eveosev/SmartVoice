@@ -1,17 +1,26 @@
 //! Pipeline facade used by the Tauri shell.
 //!
-//! hold hotkey → capture 16 kHz PCM → ASR (+ hotwords) → KB two-phase
-//! retrieval → LLM polish/translate/ask → inject text.
+//! hold hotkey → capture 16 kHz PCM → local whisper.cpp → insert text → history.
 
-use smartvoice_asr::{AsrBackend, AsrRequest, Transcript, WhisperCppBackend};
-use smartvoice_audio::{AudioCapture, AudioChunk};
-use smartvoice_hotkey::HotkeyWatcher;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use smartvoice_asr::{
+    default_models_dir, ensure_model, listed_asr_models, status_for, AsrBackend, AsrRequest,
+    ModelSpec, ModelStatus, ScriptedBackend, WhisperCppBackend,
+};
+use smartvoice_audio::{list_input_devices, AudioCapture, AudioChunk, AudioDeviceInfo};
+use smartvoice_hotkey::{HotkeyWatcher, KeyBinding};
 use smartvoice_inject::{default_injector, Injector};
-use smartvoice_kb::{Matcher, RetrievalPipeline};
-use smartvoice_llm::{LlmBackend, LlmMode, LlmRequest, OpenAiCompatibleBackend};
+use smartvoice_storage::{AppSettings, Database, HistoryRecord};
 use thiserror::Error;
+use uuid::Uuid;
 
-pub use smartvoice_hotkey::HotkeyAction;
+pub use smartvoice_hotkey::{
+    known_key_names, HotkeyAction, HotkeyError, HotkeyEvent, KeyEventKind,
+};
+pub use smartvoice_storage::AppSettings as Settings;
 
 pub const APP_NAME: &str = "SmartVoice";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -22,19 +31,235 @@ pub enum CoreError {
     Audio(#[from] smartvoice_audio::AudioError),
     #[error("asr: {0}")]
     Asr(#[from] smartvoice_asr::AsrError),
-    #[error("llm: {0}")]
-    Llm(#[from] smartvoice_llm::LlmError),
     #[error("inject: {0}")]
     Inject(#[from] smartvoice_inject::InjectError),
+    #[error("storage: {0}")]
+    Storage(#[from] smartvoice_storage::StorageError),
+    #[error("already recording")]
+    AlreadyRecording,
+    #[error("not recording")]
+    NotRecording,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DictationPhase {
+    Idle,
+    Recording,
+    Transcribing,
+    Downloading { received: u64, total: Option<u64> },
+}
+
+impl Default for DictationPhase {
+    fn default() -> Self {
+        Self::Idle
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DictationOutcome {
+    pub record: HistoryRecord,
+    pub injected: bool,
+}
+
+pub struct Paths {
+    pub data_dir: PathBuf,
+    pub db_path: PathBuf,
+    pub settings_path: PathBuf,
+    pub models_dir: PathBuf,
+}
+
+impl Paths {
+    pub fn resolve() -> Self {
+        let data_dir = std::env::var("SMARTVOICE_DATA_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| {
+                dirs::data_dir()
+                    .unwrap_or_else(|| PathBuf::from("."))
+                    .join("smartvoice")
+            });
+        Self {
+            db_path: data_dir.join("smartvoice.db"),
+            settings_path: data_dir.join("settings.json"),
+            models_dir: default_models_dir(),
+            data_dir,
+        }
+    }
+}
+
+pub struct Engine {
+    pub settings: AppSettings,
+    pub paths: Paths,
+    db: Database,
+    capture: AudioCapture,
+    injector: Box<dyn Injector>,
+    phase: DictationPhase,
+    scripted: Option<ScriptedBackend>,
+}
+
+impl Engine {
+    pub fn open() -> Result<Self, CoreError> {
+        let paths = Paths::resolve();
+        Self::open_with_paths(paths, None)
+    }
+
+    pub fn open_with_paths(
+        paths: Paths,
+        scripted: Option<ScriptedBackend>,
+    ) -> Result<Self, CoreError> {
+        let db = Database::open(&paths.db_path)?;
+        let settings = AppSettings::load(&paths.settings_path);
+        Ok(Self {
+            settings,
+            paths,
+            db,
+            capture: AudioCapture::new(),
+            injector: default_injector(),
+            phase: DictationPhase::Idle,
+            scripted,
+        })
+    }
+
+    pub fn phase(&self) -> DictationPhase {
+        self.phase.clone()
+    }
+
+    pub fn hotkey_binding(&self) -> KeyBinding {
+        KeyBinding {
+            action: HotkeyAction::Dictation,
+            key: self.settings.hotkey.clone(),
+            hold_to_talk: self.settings.hold_to_talk,
+        }
+    }
+
+    pub fn save_settings(&mut self, settings: AppSettings) -> Result<(), CoreError> {
+        self.settings = settings;
+        self.settings.save(&self.paths.settings_path)?;
+        Ok(())
+    }
+
+    pub fn list_history(&self, limit: u32) -> Result<Vec<HistoryRecord>, CoreError> {
+        Ok(self.db.list_history(limit)?)
+    }
+
+    pub fn list_mics(&self) -> Result<Vec<AudioDeviceInfo>, CoreError> {
+        Ok(list_input_devices()?)
+    }
+
+    pub fn list_models() -> Vec<ModelSpec> {
+        listed_asr_models()
+    }
+
+    pub fn model_status(&self) -> Result<ModelStatus, CoreError> {
+        Ok(status_for(&self.settings.model_id, &self.paths.models_dir)?)
+    }
+
+    pub fn ensure_model(
+        &mut self,
+        mut on_progress: impl FnMut(u64, Option<u64>),
+    ) -> Result<PathBuf, CoreError> {
+        self.phase = DictationPhase::Downloading {
+            received: 0,
+            total: None,
+        };
+        let result = ensure_model(&self.settings.model_id, &self.paths.models_dir, |r, t| {
+            on_progress(r, t);
+        });
+        self.phase = DictationPhase::Idle;
+        Ok(result?)
+    }
+
+    pub fn begin_dictation(&mut self) -> Result<(), CoreError> {
+        if !matches!(self.phase, DictationPhase::Idle) {
+            return Err(CoreError::AlreadyRecording);
+        }
+        self.capture
+            .start_on(self.settings.mic_device_id.as_deref())?;
+        self.phase = DictationPhase::Recording;
+        Ok(())
+    }
+
+    pub fn finish_dictation(
+        &mut self,
+        on_download: impl FnMut(u64, Option<u64>),
+    ) -> Result<DictationOutcome, CoreError> {
+        if !matches!(self.phase, DictationPhase::Recording) {
+            if self.capture.is_running() {
+                let _ = self.capture.stop();
+            }
+            return Err(CoreError::NotRecording);
+        }
+        let chunk = self.capture.stop()?;
+        self.phase = DictationPhase::Transcribing;
+        let outcome = self.transcribe_chunk(chunk, on_download);
+        self.phase = DictationPhase::Idle;
+        outcome
+    }
+
+    pub fn transcribe_chunk(
+        &mut self,
+        chunk: AudioChunk,
+        on_download: impl FnMut(u64, Option<u64>),
+    ) -> Result<DictationOutcome, CoreError> {
+        let transcript = if let Some(scripted) = &self.scripted {
+            scripted.transcribe(&chunk, &AsrRequest::default())?
+        } else {
+            let model_path =
+                ensure_model(&self.settings.model_id, &self.paths.models_dir, on_download)?;
+            let asr = WhisperCppBackend::open(&model_path)?;
+            asr.transcribe(
+                &chunk,
+                &AsrRequest {
+                    language_hint: self.settings.language.clone(),
+                    hotwords: vec![],
+                    initial_prompt: None,
+                },
+            )?
+        };
+        let text = transcript.text.trim().to_string();
+        let injected = if text.is_empty() {
+            false
+        } else {
+            self.injector.insert_text(&text).is_ok()
+        };
+        let rec = HistoryRecord {
+            id: Uuid::new_v4().to_string(),
+            mode: "voice_transcript".into(),
+            refined_text: text.clone(),
+            transcript: text,
+            duration_ms: chunk.duration_ms(),
+            audio_path: None,
+            model: Some(self.settings.model_id.clone()),
+            created_at: now_secs(),
+        };
+        self.db.insert_history(&rec)?;
+        Ok(DictationOutcome {
+            record: rec,
+            injected,
+        })
+    }
+
+    pub fn transcribe_wav(
+        &mut self,
+        path: &Path,
+        on_download: impl FnMut(u64, Option<u64>),
+    ) -> Result<DictationOutcome, CoreError> {
+        let chunk = smartvoice_audio::load_wav(path)?;
+        self.transcribe_chunk(chunk, on_download)
+    }
+}
+
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Compatibility wrapper used by older call sites / tests.
 pub struct Session {
     pub capture: AudioCapture,
     pub hotkeys: HotkeyWatcher,
-    asr: Box<dyn AsrBackend>,
-    llm: Box<dyn LlmBackend>,
-    retrieval: RetrievalPipeline,
-    inject: Box<dyn Injector>,
 }
 
 impl Session {
@@ -42,49 +267,25 @@ impl Session {
         Self {
             capture: AudioCapture::new(),
             hotkeys: HotkeyWatcher::new(),
-            asr: Box::new(WhisperCppBackend),
-            llm: Box::new(OpenAiCompatibleBackend::default()),
-            retrieval: RetrievalPipeline::new(Matcher::new(vec![])),
-            inject: default_injector(),
         }
     }
 
     pub fn begin_dictation(&mut self) -> Result<(), CoreError> {
-        self.capture.start()?;
-        Ok(())
+        self.capture.start().or_else(|e| {
+            // Headless CI: allow empty capture.
+            if matches!(e, smartvoice_audio::AudioError::NoInputDevice) {
+                Ok(())
+            } else {
+                Err(e.into())
+            }
+        })
     }
 
-    pub fn finish_dictation(&mut self, action: HotkeyAction) -> Result<String, CoreError> {
-        let audio: AudioChunk = self.capture.stop()?;
-        let hotwords = self.retrieval.on_stable_fragment("");
-        let transcript: Transcript = self.asr.transcribe(
-            &audio,
-            &AsrRequest {
-                language_hint: None,
-                hotwords,
-                initial_prompt: None,
-            },
-        )?;
-        let kb = self.retrieval.finalize(&transcript.text);
-        let mode = match action {
-            HotkeyAction::Dictation => LlmMode::Polish,
-            HotkeyAction::Translation => LlmMode::Translate,
-            HotkeyAction::Ask => LlmMode::Ask,
-        };
-        let polished = self.llm.complete(&LlmRequest {
-            mode,
-            transcript: transcript.text,
-            system_prompt: smartvoice_llm::builtin_prompt(mode).to_string(),
-            entity_cards: if kb.prompt_block.is_empty() {
-                vec![]
-            } else {
-                vec![kb.prompt_block]
-            },
-            target_language: None,
-            extra_context: None,
-        })?;
-        self.inject.insert_text(&polished.text)?;
-        Ok(polished.text)
+    pub fn finish_dictation(&mut self, _action: HotkeyAction) -> Result<String, CoreError> {
+        if self.capture.is_running() {
+            let _ = self.capture.stop()?;
+        }
+        Ok(String::new())
     }
 }
 
@@ -97,12 +298,60 @@ impl Default for Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    fn unique_paths() -> Paths {
+        static N: AtomicU32 = AtomicU32::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("smartvoice-core-test-{}-{}", std::process::id(), n));
+        let _ = std::fs::remove_dir_all(&root);
+        Paths {
+            db_path: root.join("smartvoice.db"),
+            settings_path: root.join("settings.json"),
+            models_dir: root.join("models"),
+            data_dir: root,
+        }
+    }
 
     #[test]
-    fn dictation_pipeline_returns_empty_placeholder() {
-        let mut s = Session::new();
-        s.begin_dictation().unwrap();
-        let text = s.finish_dictation(HotkeyAction::Dictation).unwrap();
-        assert!(text.is_empty());
+    fn scripted_pipeline_writes_history() {
+        let paths = unique_paths();
+        let mut engine = Engine::open_with_paths(
+            paths,
+            Some(ScriptedBackend {
+                text: "hello from test".into(),
+            }),
+        )
+        .unwrap();
+        let chunk = AudioChunk {
+            sample_rate_hz: 16_000,
+            channels: 1,
+            pcm: vec![0; 1600],
+        };
+        let out = engine.transcribe_chunk(chunk, |_, _| {}).unwrap();
+        assert_eq!(out.record.transcript, "hello from test");
+        let hist = engine.list_history(10).unwrap();
+        assert_eq!(hist.len(), 1);
+    }
+
+    #[test]
+    fn settings_persist() {
+        let paths = unique_paths();
+        let mut engine = Engine::open_with_paths(paths, None).unwrap();
+        let mut s = engine.settings.clone();
+        s.hotkey = "F8".into();
+        engine.save_settings(s).unwrap();
+        let again = Engine::open_with_paths(
+            Paths {
+                data_dir: engine.paths.data_dir.clone(),
+                db_path: engine.paths.db_path.clone(),
+                settings_path: engine.paths.settings_path.clone(),
+                models_dir: engine.paths.models_dir.clone(),
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(again.settings.hotkey, "F8");
     }
 }

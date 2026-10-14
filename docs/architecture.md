@@ -61,4 +61,4 @@ Rust 侧按 crate 拆分，全部在同一进程（后续 sidecar 仅用于常�
 
 ## 当前状态
 
-本仓库是 **M0 骨架**：Cargo workspace 可编译，前端与 Tauri 配置就位，各模块为占位 API。尚未实现真实采集、推理或插入。
+**M0 + M1：** Tauri 2 主窗口 / 录音悬浮条 / 托盘已接通。听写路径为本地 16 kHz PCM → whisper.cpp（`whisper-rs`）→ 剪贴板 + 模拟粘贴 → SQLite `history`。模型按 `models/manifest.toml` 首次下载并用官方 SHA-1 校验。默认模型 `whisper-base`。无遥测；除模型下载外不发起网络请求。LLM 润色、知识库、IBus 直接插入仍为后续里程碑。

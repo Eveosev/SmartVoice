@@ -10,3 +10,9 @@ rust-version.workspace = true
 [dependencies]
 serde.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+evdev.workspace = true
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+rdev.workspace = true

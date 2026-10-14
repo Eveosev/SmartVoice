@@ -1,13 +1,15 @@
 # smartvoice-asr
 
-**职责 / Responsibility:** ASR 后端 trait 与实现占位。
+**职责 / Responsibility:** ASR 后端。M1 实现 **whisper.cpp**（`whisper-rs`）。
 
-| 后端 | 说明 | 默认 |
-|---|---|---|
-| `WhisperCpp` | whisper.cpp / whisper-rs（CUDA/Metal/Vulkan） | **是**（档位 a） |
-| `SenseVoice` | sherpa-onnx SenseVoice / Paraformer，中文更好 | 可选 |
-| `OmniServer` | 本地 OpenAI 兼容 / realtime 服务（MiniCPM-o、vLLM-Omni、llama-server） | 可选档位 b |
+- 模型按 `models/manifest.toml` 首次运行下载，并用官方 **SHA-1** 校验
+- 默认 `whisper-base`；CI 用 `whisper-tiny`
+- `SenseVoice` / `OmniServer` 仍为占位
 
-请求带知识库 **hotwords** / `initial_prompt`。流式热词更新在 **M5**。
+```bash
+./scripts/download-models.sh whisper-tiny
+SMARTVOICE_WHISPER_MODEL=$HOME/.cache/smartvoice/models/ggml-tiny.bin \
+  cargo test -p smartvoice-asr --test transcribe_wav
+```
 
-**里程碑 / Milestone:** **M1** 本地转写；**M5** 流式。
+**里程碑 / Milestone:** **M1**

@@ -1,8 +1,31 @@
 # SmartVoice model manifest — no weights in this repository.
 # Users download from Hugging Face / mirrors, or import offline files.
-# Verify sha256 before first use.
+# Hashes are official whisper.cpp SHA-1 values (40 hex chars).
 
 schema_version = 1
+
+[[models]]
+id = "whisper-tiny"
+family = "whisper.cpp"
+role = "asr"
+tier = "ci"
+format = "ggml"
+filename = "ggml-tiny.bin"
+url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin"
+sha1 = "bd577a113a864445d4c299885e0cb97d4ba92b5f"
+notes = "Smallest multilingual model. Used in CI. ~75 MiB."
+
+[[models]]
+id = "whisper-base"
+family = "whisper.cpp"
+role = "asr"
+tier = "cpu"
+format = "ggml"
+filename = "ggml-base.bin"
+url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin"
+sha1 = "465707469ff3a37a2b9b8d8f89f2f99de7299dac"
+default = true
+notes = "Default CPU-friendly ASR (M1). ~142 MiB."
 
 [[models]]
 id = "whisper-small"
@@ -10,10 +33,10 @@ family = "whisper.cpp"
 role = "asr"
 tier = "cpu"
 format = "ggml"
-# filename example: ggml-small.bin — not shipped
-source = "https://huggingface.co/ggerganov/whisper.cpp"
-sha256 = ""
-notes = "Default CPU-friendly ASR. Upgrade to large-v3-turbo on Apple Silicon / GPU."
+filename = "ggml-small.bin"
+url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin"
+sha1 = "55356645c2b361a969dfd0ef2c5a50d530afd8d5"
+notes = "Better quality than base, heavier. ~466 MiB."
 
 [[models]]
 id = "whisper-large-v3-turbo"
@@ -21,9 +44,10 @@ family = "whisper.cpp"
 role = "asr"
 tier = "gpu-or-apple"
 format = "ggml"
-source = "https://huggingface.co/ggerganov/whisper.cpp"
-sha256 = ""
-notes = "Recommended default on Mac M-series 16GB and NVIDIA 8GB+ (tier a)."
+filename = "ggml-large-v3-turbo.bin"
+url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin"
+sha1 = ""
+notes = "Optional upgrade on Apple Silicon / GPU."
 
 [[models]]
 id = "sensevoice-small"
@@ -32,8 +56,8 @@ role = "asr"
 tier = "cpu"
 format = "onnx"
 source = "https://github.com/k2-fsa/sherpa-onnx"
-sha256 = ""
-notes = "Optional Chinese-strong ASR via sherpa-onnx."
+sha1 = ""
+notes = "Optional Chinese-strong ASR via sherpa-onnx (M2+)."
 
 [[models]]
 id = "qwen2.5-3b"
@@ -42,8 +66,8 @@ role = "polish"
 tier = "cpu-gpu"
 format = "gguf"
 source = "https://huggingface.co/Qwen"
-sha256 = ""
-notes = "Default small text model for polish/translate/ask. Served by Ollama or llama.cpp."
+sha1 = ""
+notes = "Default small text model for polish/translate/ask (M2)."
 
 [[models]]
 id = "minicpm-o-4.5"
@@ -52,9 +76,8 @@ role = "asr+polish"
 tier = "optional-omni"
 format = "gguf-or-awq"
 source = "https://huggingface.co/openbmb/MiniCPM-o-4.5"
-sha256 = ""
+sha1 = ""
 notes = """
 Optional backend (tier b). SmartVoice does not embed weights.
-Talk to a local server (llama-server / Ollama / vLLM-Omni) via OpenAI-compatible API.
-Half-duplex speech: official min ~ M3/16GB or NVIDIA 12GB.
+Talk to a local server via OpenAI-compatible API.
 """

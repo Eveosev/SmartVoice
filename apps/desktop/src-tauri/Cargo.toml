@@ -8,17 +8,23 @@ repository.workspace = true
 rust-version.workspace = true
 default-run = "smartvoice-desktop"
 
+[lib]
+name = "smartvoice_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
 [[bin]]
 name = "smartvoice-desktop"
 path = "src/main.rs"
 
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
 [dependencies]
 smartvoice-core.workspace = true
-
-# Tauri 2 will be added in M0 once WebKitGTK / WebView2 / WKWebView
-# are available on the build image:
-# tauri = { version = "2", features = ["tray-icon"] }
-# tauri-plugin-shell = "2"
-
-[build-dependencies]
-# tauri-build = "2"
+smartvoice-asr.workspace = true
+smartvoice-audio.workspace = true
+smartvoice-hotkey.workspace = true
+smartvoice-storage.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2", features = ["tray-icon", "image-png"] }

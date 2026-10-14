@@ -1,12 +1,15 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default capabilities for SmartVoice windows (M0).",
+  "description": "Default capabilities for SmartVoice windows (M0/M1).",
   "windows": ["main", "overlay", "ask-card"],
   "permissions": [
     "core:default",
+    "core:event:default",
+    "core:window:default",
     "core:window:allow-show",
     "core:window:allow-hide",
-    "core:window:allow-set-focus"
+    "core:window:allow-set-focus",
+    "core:tray:default"
   ]
 }

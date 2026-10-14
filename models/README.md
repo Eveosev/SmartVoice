@@ -1,6 +1,10 @@
 # models
 
-**只提交清单，不提交权重。** 哈希在 `manifest.toml`。下载见 `scripts/download-models.sh`。
+**只提交清单，不提交权重。** 哈希在 `manifest.toml`（whisper.cpp 官方 SHA-1）。
 
-默认档位（a）：whisper.cpp 或 SenseVoice + 可选小文本 LLM。  
-可选档位（b）：本机已启动的全模态服务（MiniCPM-o 等），应用只连 `base_url`。
+```bash
+./scripts/download-models.sh whisper-base
+# 文件默认在 ~/.cache/smartvoice/models/
+```
+
+默认档位（a）：whisper.cpp `whisper-base`。CI 用 `whisper-tiny`。可选 `whisper-small`。

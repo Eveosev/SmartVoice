@@ -9,6 +9,7 @@
   --accent: #7cb342;
   --card: #1b2118;
   --border: #2c3528;
+  --danger: #e85d4c;
 }
 
 * {
@@ -34,6 +35,10 @@ h2 {
   letter-spacing: -0.02em;
 }
 
+h1 {
+  margin: 8px 0 4px;
+}
+
 .card {
   background: var(--card);
   border: 1px solid var(--border);
@@ -52,4 +57,150 @@ h2 {
   padding: 2px 10px;
   font-size: 12px;
   color: var(--accent);
+}
+
+.hub {
+  padding: 24px 28px 40px;
+  max-width: 960px;
+}
+
+.hub-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 16px;
+  margin-bottom: 16px;
+}
+
+.grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px;
+  margin-bottom: 16px;
+}
+
+@media (max-width: 800px) {
+  .grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 10px 0;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+label.check {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+}
+
+select,
+button {
+  font: inherit;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: #151a13;
+  color: var(--fg);
+  padding: 8px 10px;
+}
+
+button {
+  cursor: pointer;
+}
+
+button.primary {
+  background: #2a3b1f;
+  border-color: #3d5a2a;
+  color: #d6f0c2;
+}
+
+button.danger {
+  background: #3b1d1a;
+  border-color: #6b2e28;
+  color: #ffcfc8;
+}
+
+button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 12px 0;
+}
+
+.status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+}
+
+.dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: #6b7464;
+}
+
+.dot.recording {
+  background: var(--danger);
+}
+
+.dot.transcribing,
+.dot.downloading {
+  background: #e0b44e;
+}
+
+.dot.idle {
+  background: var(--accent);
+}
+
+.banner,
+.result {
+  background: #1a2216;
+  border: 1px dashed var(--border);
+  border-radius: 8px;
+  padding: 8px 12px;
+}
+
+.history {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+
+.history li {
+  border-top: 1px solid var(--border);
+  padding: 10px 0;
+}
+
+.history .meta {
+  display: flex;
+  gap: 12px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.overlay-bar {
+  margin: 8px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  user-select: none;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 12px 16px;
 }

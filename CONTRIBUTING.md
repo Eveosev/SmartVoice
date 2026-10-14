@@ -28,10 +28,10 @@ If you have those products installed, do not copy from their install directories
 
 ## 开发环境
 
-- Rust 1.83+（见 `rust-toolchain.toml`）
+- Rust 1.90+（见 `rust-toolchain.toml`；Tauri 2 / whisper-rs 需要较新工具链）
 - Node.js 20+
-- 后续接入 Tauri 2 窗口时还需要：
-  - Linux: `libwebkit2gtk-4.1-dev`, `libappindicator3-dev`, `librsvg2-dev`
+- Tauri 2 / 录音：
+  - Linux: `libwebkit2gtk-4.1-dev`, `libayatana-appindicator3-dev`, `librsvg2-dev`, `libasound2-dev`, `libxdo-dev`, `cmake`, `clang`
   - macOS: Xcode CLT
   - Windows: WebView2
 
@@ -40,9 +40,10 @@ cargo build --workspace
 cargo test --workspace
 npm install
 npm run typecheck
+npm run dev
 ```
 
-模型权重不要提交。清单在 `models/manifest.toml`，下载脚本见 `scripts/download-models.sh`。
+模型权重不要提交。清单在 `models/manifest.toml`，下载脚本见 `scripts/download-models.sh`。全局热键在 Linux 上需要 `input` 组。
 
 ## 提交约定
 

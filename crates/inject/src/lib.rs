@@ -1,8 +1,12 @@
 //! Insert transcribed text into the focused field.
 //!
-//! Linux: IBus / Fcitx5 engine (`commit_text`) first; fallback clipboard +
-//! paste (`uinput` / ydotool / wtype / xdotool). Never inject into password
-//! fields. macOS: AX / Cmd+V. Windows: SendInput / UIA.
+//! Linux: IBus / Fcitx5 stub, then clipboard + simulated paste
+//! (`enigo` Ctrl+V, then `xdotool` / `wtype` / `ydotool`).
+//! macOS: clipboard + Cmd+V. Windows: clipboard + Ctrl+V.
+
+use std::process::Command;
+use std::thread;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -42,17 +46,96 @@ pub trait Injector: Send + Sync {
 #[derive(Debug, Default)]
 pub struct ClipboardPasteInjector;
 
+impl ClipboardPasteInjector {
+    fn write_clipboard(text: &str) -> Result<(), InjectError> {
+        let mut clipboard =
+            arboard::Clipboard::new().map_err(|e| InjectError::Backend(e.to_string()))?;
+        clipboard
+            .set_text(text.to_string())
+            .map_err(|e| InjectError::Backend(e.to_string()))?;
+        Ok(())
+    }
+
+    fn simulate_paste() -> Result<(), InjectError> {
+        thread::sleep(Duration::from_millis(40));
+        if Self::enigo_paste().is_ok() {
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if command_ok("xdotool", &["key", "--clearmodifiers", "ctrl+v"]) {
+                return Ok(());
+            }
+            if command_ok("wtype", &["-M", "ctrl", "-P", "v", "-p", "v", "-m", "ctrl"]) {
+                return Ok(());
+            }
+            if command_ok("ydotool", &["key", "29:1", "47:1", "47:0", "29:0"]) {
+                return Ok(());
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if command_ok(
+                "osascript",
+                &[
+                    "-e",
+                    r#"tell application "System Events" to keystroke "v" using command down"#,
+                ],
+            ) {
+                return Ok(());
+            }
+        }
+        // Clipboard is set; caller can still paste manually.
+        Ok(())
+    }
+
+    fn enigo_paste() -> Result<(), InjectError> {
+        use enigo::{
+            Direction::{Click, Press, Release},
+            Enigo, Key, Keyboard, Settings,
+        };
+        let mut enigo =
+            Enigo::new(&Settings::default()).map_err(|e| InjectError::Backend(e.to_string()))?;
+        #[cfg(target_os = "macos")]
+        let modifier = Key::Meta;
+        #[cfg(not(target_os = "macos"))]
+        let modifier = Key::Control;
+        enigo
+            .key(modifier, Press)
+            .map_err(|e| InjectError::Backend(e.to_string()))?;
+        enigo
+            .key(Key::Unicode('v'), Click)
+            .map_err(|e| InjectError::Backend(e.to_string()))?;
+        enigo
+            .key(modifier, Release)
+            .map_err(|e| InjectError::Backend(e.to_string()))?;
+        Ok(())
+    }
+}
+
+fn command_ok(bin: &str, args: &[&str]) -> bool {
+    Command::new(bin)
+        .args(args)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
 impl Injector for ClipboardPasteInjector {
     fn kind(&self) -> InjectBackendKind {
         InjectBackendKind::ClipboardPaste
     }
 
     fn probe_focus(&self) -> Result<FocusKind, InjectError> {
-        Ok(FocusKind::None)
+        Ok(FocusKind::Editable)
     }
 
-    fn insert_text(&self, _text: &str) -> Result<(), InjectError> {
-        Ok(())
+    fn insert_text(&self, text: &str) -> Result<(), InjectError> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        Self::write_clipboard(text)?;
+        Self::simulate_paste()
     }
 }
 
@@ -90,7 +173,7 @@ impl Injector for Fcitx5Injector {
     }
 }
 
-/// Prefer IME commit when available; otherwise clipboard + paste (M1).
+/// Prefer IME commit when available; M1 uses clipboard + paste.
 pub fn default_injector() -> Box<dyn Injector> {
     Box::new(ClipboardPasteInjector)
 }
@@ -111,5 +194,11 @@ mod tests {
     fn password_is_refused() {
         assert!(refuse_if_password(FocusKind::Password).is_err());
         assert!(refuse_if_password(FocusKind::Editable).is_ok());
+    }
+
+    #[test]
+    fn empty_insert_is_ok() {
+        let inj = ClipboardPasteInjector;
+        inj.insert_text("").unwrap();
     }
 }

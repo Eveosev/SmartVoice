@@ -5,15 +5,36 @@ on:
     branches: [main, master]
   pull_request:
 
+env:
+  CC: gcc
+  CXX: g++
+  RUSTFLAGS: "-C linker=g++"
+
 jobs:
   rust:
     name: rust lint & build
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.83.0
+      - uses: dtolnay/rust-toolchain@1.90.0
         with:
           components: rustfmt, clippy
+      - name: Install system deps
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libssl-dev \
+            libasound2-dev \
+            libxdo-dev \
+            libgtk-3-dev \
+            patchelf \
+            cmake \
+            g++ \
+            pkg-config
+      - uses: Swatinem/rust-cache@v2
       - name: fmt
         run: cargo fmt --all -- --check
       - name: clippy
@@ -22,6 +43,31 @@ jobs:
         run: cargo build --workspace
       - name: test
         run: cargo test --workspace
+
+  whisper-integration:
+    name: whisper.cpp wav fixture
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.90.0
+      - name: Install system deps
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            libasound2-dev cmake g++ pkg-config
+      - uses: Swatinem/rust-cache@v2
+      - name: Cache ggml models
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/smartvoice/models
+          key: whisper-tiny-bd577a113a864445d4c299885e0cb97d4ba92b5f
+      - name: Download whisper-tiny
+        run: ./scripts/download-models.sh whisper-tiny
+      - name: Transcribe fixture
+        env:
+          SMARTVOICE_WHISPER_MODEL: /home/runner/.cache/smartvoice/models/ggml-tiny.bin
+          SMARTVOICE_REQUIRE_WHISPER: "1"
+        run: cargo test -p smartvoice-asr --test transcribe_wav -- --nocapture
 
   frontend:
     name: frontend typecheck

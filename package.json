@@ -8,7 +8,8 @@
     "apps/desktop"
   ],
   "scripts": {
-    "dev": "npm run dev -w @smartvoice/desktop",
+    "dev": "npm run tauri -w @smartvoice/desktop -- dev",
+    "ui": "npm run dev -w @smartvoice/desktop",
     "build": "npm run build -w @smartvoice/desktop",
     "typecheck": "npm run typecheck -w @smartvoice/desktop",
     "lint": "npm run lint -w @smartvoice/desktop"

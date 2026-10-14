@@ -4,19 +4,33 @@
 
 | 窗口 | 路径 | 用途 |
 |---|---|---|
-| 主界面 Hub | `src/windows/main` | 历史、词典/知识库、设置 |
-| 录音悬浮条 | `src/windows/recording-overlay` | 按住说话时的状态条 |
-| Ask 卡片 | `src/windows/ask-card` | Ask anything 结果，可一键替换 |
+| 主界面 Hub | `src/windows/main` | 设置（热键 / 模型 / 麦克风）、历史、录音按钮 |
+| 录音悬浮条 | `src/windows/recording-overlay` | idle / recording / transcribing |
+| Ask 卡片 | `src/windows/ask-card` | M3 占位 |
 
-Rust 入口在 `src-tauri/`，调用 `smartvoice-core`。当前环境未装 WebKitGTK，因此 **未把 `tauri` crate 加进依赖**，`src-tauri` 是可编译的占位二进制；`tauri.conf.json` 与 capabilities 已按 Tauri 2 写好，M0 在具备系统 WebView 后接入。
+系统托盘：打开主窗口、开始/结束听写、退出。
 
-**里程碑 / Milestone:** **M0** 外壳、托盘、设置窗；**M1** 悬浮条与历史。
+**里程碑 / Milestone:** **M0** 外壳、托盘、设置；**M1** 热键、录音、转写、粘贴、历史。
+
+## 运行
+
+Linux 依赖：
 
 ```bash
-# UI only
-npm install
-npm run typecheck -w @smartvoice/desktop
+sudo apt install libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
+  librsvg2-dev libssl-dev libasound2-dev libxdo-dev cmake clang pkg-config
+```
 
-# Rust shell placeholder
+```bash
+npm install
+# 可选：预先下载默认模型（首次听写也会自动下载并校验 SHA-1）
+./scripts/download-models.sh whisper-base
+
+# 开发（Vite + Tauri）
+npm run tauri -w @smartvoice/desktop -- dev
+
+# 只编 Rust 外壳
 cargo build -p smartvoice-desktop
 ```
+
+Linux 全局热键需要用户在 `input` 组，见 `scripts/setup-linux-input.sh`。没有权限时用主窗口按钮录音。
