@@ -56,7 +56,7 @@ SMARTVOICE_WHISPER_MODEL=$HOME/.cache/smartvoice/models/ggml-tiny.bin \
   cargo test -p smartvoice-asr --test transcribe_wav
 ```
 
-按住全局热键说话（Linux 需 `input` 组，见 `scripts/setup-linux-input.sh`）；没有热键权限时用主窗口按钮。松开后转写并尝试粘贴到当前输入框。
+按住全局热键说话。Linux 需 `input` 组（`scripts/setup-linux-input.sh`）。macOS 需在「系统设置 → 隐私与安全性」里打开 **辅助功能** 和 **输入监控**（热键只认 keycode，不走 TSM）。没有热键权限时用主窗口按钮。松开后转写并尝试粘贴到当前输入框。
 
 ## 文档 / Docs
 

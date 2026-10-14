@@ -34,4 +34,4 @@ npm run tauri -w @smartvoice/desktop -- dev
 cargo build -p smartvoice-desktop
 ```
 
-Linux 全局热键需要用户在 `input` 组，见 `scripts/setup-linux-input.sh`。没有权限时用主窗口按钮录音。
+Linux 全局热键需要用户在 `input` 组，见 `scripts/setup-linux-input.sh`。macOS 需要「辅助功能」和「输入监控」权限（Right Option = keycode 61；不调用 TSM）。没有权限时用主窗口按钮录音。

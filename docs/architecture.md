@@ -27,7 +27,7 @@ Rust 侧按 crate 拆分，全部在同一进程（后续 sidecar 仅用于常�
 | Crate | 职责 | 里程碑 |
 |---|---|---|
 | `smartvoice-audio` | 16 kHz 单声道 PCM、VAD | M1 |
-| `smartvoice-hotkey` | 全局热键；Linux evdev | M1 |
+| `smartvoice-hotkey` | 全局热键；Linux evdev；macOS CGEventTap（keycode only） | M1 |
 | `smartvoice-asr` | ASR trait：whisper.cpp / SenseVoice / OmniServer | M1 / M5 |
 | `smartvoice-llm` | OpenAI 兼容 + Ollama；自写 prompt | M2 / M3 |
 | `smartvoice-kb` | 实体卡片、匹配、两阶段检索、自动学习 | M2 |

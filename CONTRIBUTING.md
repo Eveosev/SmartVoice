@@ -43,7 +43,7 @@ npm run typecheck
 npm run dev
 ```
 
-模型权重不要提交。清单在 `models/manifest.toml`，下载脚本见 `scripts/download-models.sh`。全局热键在 Linux 上需要 `input` 组。
+模型权重不要提交。清单在 `models/manifest.toml`，下载脚本见 `scripts/download-models.sh`。全局热键：Linux 需要 `input` 组；macOS 需要辅助功能 + 输入监控（实现只读 keycode，避免 TSM 主线程断言）。
 
 ## 提交约定
 
