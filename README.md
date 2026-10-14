@@ -64,6 +64,7 @@ SMARTVOICE_WHISPER_MODEL=$HOME/.cache/smartvoice/models/ggml-tiny.bin \
 - [设计：架构与 clean-room 计划](docs/design/REPORT.md)
 - [设计：本地模型与本地数据](docs/design/LOCAL_PLAN.md)
 - [设计：个人知识库](docs/design/KB_DESIGN.md)
+- [M2 个人词典 / 知识库 / 实体检索设计](docs/KB_DESIGN.md)
 
 评估音频：CI 只用 `eval/fixtures/hello_smartvoice.wav`。完整术语集用 VoxCPM2 在 GPU 盒上离线合成，见 [eval/README.md](eval/README.md)。
 
