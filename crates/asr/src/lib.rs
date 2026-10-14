@@ -14,6 +14,27 @@ pub use download::{
 pub use manifest::{default_model_id, listed_asr_models, ModelSpec, MANIFEST_TOML};
 pub use whisper::WhisperCppBackend;
 
+/// Default whisper language when settings omit a value.
+pub const DEFAULT_LANGUAGE: &str = "zh";
+/// Biases whisper toward Simplified Chinese when `language=zh`.
+pub const ZH_INITIAL_PROMPT: &str = "以下是简体中文的句子。";
+
+/// `None` / empty → `zh`. `"auto"` → `None` (whisper auto-detect).
+pub fn resolve_language_hint(language: Option<&str>) -> Option<String> {
+    match language.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Some(DEFAULT_LANGUAGE.into()),
+        Some("auto") => None,
+        Some(lang) => Some(lang.to_ascii_lowercase()),
+    }
+}
+
+pub fn resolve_initial_prompt(language: Option<&str>) -> Option<String> {
+    match resolve_language_hint(language).as_deref() {
+        Some("zh") | Some("zh-cn") | Some("chinese") => Some(ZH_INITIAL_PROMPT.into()),
+        _ => None,
+    }
+}
+
 use serde::{Deserialize, Serialize};
 use smartvoice_audio::AudioChunk;
 use thiserror::Error;
@@ -166,5 +187,19 @@ mod tests {
         assert!(ids.contains(&"whisper-tiny".into()));
         assert!(ids.contains(&"whisper-base".into()));
         assert!(ids.contains(&"whisper-small".into()));
+    }
+
+    #[test]
+    fn language_defaults_to_zh_not_auto() {
+        assert_eq!(resolve_language_hint(None).as_deref(), Some("zh"));
+        assert_eq!(resolve_language_hint(Some("")).as_deref(), Some("zh"));
+        assert_eq!(resolve_language_hint(Some("auto")), None);
+        assert_eq!(resolve_language_hint(Some("en")).as_deref(), Some("en"));
+        assert_eq!(
+            resolve_initial_prompt(None).as_deref(),
+            Some(ZH_INITIAL_PROMPT)
+        );
+        assert!(resolve_initial_prompt(Some("en")).is_none());
+        assert!(resolve_initial_prompt(Some("auto")).is_none());
     }
 }

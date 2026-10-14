@@ -205,6 +205,17 @@ export function Hub() {
             按住说话（松开结束）
           </label>
           <label>
+            识别语言
+            <select
+              value={settings.language ?? "zh"}
+              onChange={(e) => setSettings({ ...settings, language: e.target.value })}
+            >
+              <option value="zh">中文</option>
+              <option value="en">English</option>
+              <option value="auto">自动检测</option>
+            </select>
+          </label>
+          <label>
             模型
             <select
               value={settings.model_id}

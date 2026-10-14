@@ -3784,6 +3784,7 @@ name = "smartvoice-inject"
 version = "0.1.0"
 dependencies = [
  "arboard",
+ "core-graphics 0.25.0",
  "enigo",
  "serde",
  "thiserror 2.0.21",

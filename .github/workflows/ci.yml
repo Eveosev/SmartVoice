@@ -52,8 +52,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Check hotkey crate
         run: cargo check -p smartvoice-hotkey --all-targets
+      - name: Check inject crate
+        run: cargo check -p smartvoice-inject --all-targets
+      - name: Check desktop lib
+        run: cargo check -p smartvoice-desktop --lib
       - name: Test hotkey crate
         run: cargo test -p smartvoice-hotkey
+      - name: Test inject crate
+        run: cargo test -p smartvoice-inject
 
   whisper-integration:
     name: whisper.cpp wav fixture

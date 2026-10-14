@@ -1,3 +1,4 @@
+use std::sync::mpsc;
 use std::sync::Mutex;
 
 use smartvoice_core::{
@@ -259,19 +260,28 @@ fn setup_hotkeys(app: &AppHandle) {
         .map(|e| e.hotkey_binding())
         .unwrap_or_else(|_| KeyBinding::default_dictation());
     state.hotkeys.set_bindings(vec![binding]);
+    let (tx, rx) = mpsc::channel::<HotkeyEvent>();
     let handle = app.clone();
+    std::thread::Builder::new()
+        .name("smartvoice-dictation".into())
+        .spawn(move || {
+            for event in rx {
+                if event.action != HotkeyAction::Dictation {
+                    continue;
+                }
+                match event.kind {
+                    KeyEventKind::Press => {
+                        let _ = begin_locked(&handle);
+                    }
+                    KeyEventKind::Release => {
+                        let _ = finish_locked(&handle);
+                    }
+                }
+            }
+        })
+        .expect("dictation worker");
     match state.hotkeys.spawn(move |event: HotkeyEvent| {
-        if event.action != HotkeyAction::Dictation {
-            return;
-        }
-        match event.kind {
-            KeyEventKind::Press => {
-                let _ = begin_locked(&handle);
-            }
-            KeyEventKind::Release => {
-                let _ = finish_locked(&handle);
-            }
-        }
+        let _ = tx.send(event);
     }) {
         Ok(_) => {}
         Err(err) => {

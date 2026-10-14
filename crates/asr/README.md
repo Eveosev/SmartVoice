@@ -6,6 +6,7 @@
 - 查找顺序：`SMARTVOICE_MODELS_DIR` → 设置里的目录 → 平台缓存（macOS 为 `~/Library/Caches/smartvoice/models`）→ `~/.cache/smartvoice/models`
 - 已有合法文件直接用，不重复下载；缺失时写入平台缓存（先 `.part` 再原子 rename）
 - 默认 `whisper-base`；CI 用 `whisper-tiny`
+- 识别语言默认 **zh**（可设 `en` / `auto`）；中文会带简体初始 prompt，避免被自动检成英语
 - `SenseVoice` / `OmniServer` 仍为占位
 
 ```bash

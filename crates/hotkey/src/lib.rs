@@ -5,8 +5,9 @@
 //! Hold-to-talk emits Press then Release.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -134,6 +135,9 @@ impl HotkeyWatcher {
     }
 
     /// Background listener. Returns `PermissionDenied` if no device/hook.
+    ///
+    /// The OS callback only enqueues; `on_event` runs on a dedicated worker
+    /// so transcription / paste never run inside a `CGEventTap`.
     pub fn spawn<F>(&self, on_event: F) -> Result<JoinHandle<()>, HotkeyError>
     where
         F: Fn(HotkeyEvent) + Send + Sync + 'static,
@@ -142,7 +146,23 @@ impl HotkeyWatcher {
         self.stop.store(false, Ordering::Relaxed);
         let bindings = Arc::clone(&self.bindings);
         let stop = Arc::clone(&self.stop);
-        Ok(platform::spawn(bindings, stop, on_event))
+        let (tx, rx) = mpsc::channel::<HotkeyEvent>();
+        let stop_worker = Arc::clone(&self.stop);
+        std::thread::Builder::new()
+            .name("smartvoice-hotkey-dispatch".into())
+            .spawn(move || {
+                while !stop_worker.load(Ordering::Relaxed) {
+                    match rx.recv_timeout(Duration::from_millis(200)) {
+                        Ok(event) => on_event(event),
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            })
+            .expect("hotkey dispatch worker");
+        Ok(platform::spawn(bindings, stop, move |event| {
+            let _ = tx.send(event);
+        }))
     }
 }
 
@@ -389,6 +409,7 @@ mod macos_keys {
 #[cfg(target_os = "macos")]
 mod platform {
     use super::*;
+    use core_foundation::base::TCFType;
     use core_foundation::runloop::{kCFRunLoopDefaultMode, CFRunLoop};
     use core_graphics::event::{
         CGEventTap, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CGEventType,
@@ -403,6 +424,18 @@ mod platform {
             CGEventType::KeyUp,
             CGEventType::FlagsChanged,
         ]
+    }
+
+    fn tap_was_disabled(etype: CGEventType) -> bool {
+        matches!(
+            etype,
+            CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput
+        )
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGEventTapEnable(tap: core_foundation::mach_port::CFMachPortRef, enable: bool);
     }
 
     fn tap_available() -> bool {
@@ -451,55 +484,81 @@ mod platform {
     where
         F: Fn(HotkeyEvent) + Send + Sync + 'static,
     {
+        use core_foundation::mach_port::CFMachPortRef;
+        use core_foundation::runloop::kCFRunLoopCommonModes;
+        use std::cell::Cell;
+        use std::rc::Rc;
+
         let held = std::cell::RefCell::new(HashSet::<u16>::new());
         let stop_cb = Arc::clone(&stop);
-        CGEventTap::with_enabled(
-            location,
-            CGEventTapPlacement::HeadInsertEventTap,
-            CGEventTapOptions::ListenOnly,
-            event_types(),
-            move |_proxy, etype, event| {
-                if stop_cb.load(Ordering::Relaxed) {
-                    return CallbackResult::Keep;
-                }
-                let code = event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE) as u16;
-                let mut held = held.borrow_mut();
-                let changed = match etype {
-                    CGEventType::KeyDown => held.insert(code),
-                    CGEventType::KeyUp => held.remove(&code),
-                    CGEventType::FlagsChanged => {
-                        let flags = event.get_flags().bits();
-                        match macos_keys::kind_from_flags(code, flags) {
-                            Some(KeyEventKind::Press) => held.insert(code),
-                            Some(KeyEventKind::Release) => held.remove(&code),
-                            None => return CallbackResult::Keep,
+        let tap_port = Rc::new(Cell::new(None::<CFMachPortRef>));
+        let tap_port_cb = Rc::clone(&tap_port);
+        // Same thread as the run loop (see CGEventTap::with_enabled). The tap
+        // is dropped after `run_loop_until` returns.
+        let tap = unsafe {
+            CGEventTap::new_unchecked(
+                location,
+                CGEventTapPlacement::HeadInsertEventTap,
+                CGEventTapOptions::ListenOnly,
+                event_types(),
+                move |_proxy, etype, event| {
+                    if tap_was_disabled(etype) {
+                        if let Some(port) = tap_port_cb.get() {
+                            CGEventTapEnable(port, true);
+                        }
+                        return CallbackResult::Keep;
+                    }
+                    if stop_cb.load(Ordering::Relaxed) {
+                        return CallbackResult::Keep;
+                    }
+                    let code =
+                        event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE) as u16;
+                    let mut held = held.borrow_mut();
+                    let changed = match etype {
+                        CGEventType::KeyDown => held.insert(code),
+                        CGEventType::KeyUp => held.remove(&code),
+                        CGEventType::FlagsChanged => {
+                            let flags = event.get_flags().bits();
+                            match macos_keys::kind_from_flags(code, flags) {
+                                Some(KeyEventKind::Press) => held.insert(code),
+                                Some(KeyEventKind::Release) => held.remove(&code),
+                                None => return CallbackResult::Keep,
+                            }
+                        }
+                        _ => return CallbackResult::Keep,
+                    };
+                    if !changed {
+                        return CallbackResult::Keep;
+                    }
+                    let kind = if held.contains(&code) {
+                        KeyEventKind::Press
+                    } else {
+                        KeyEventKind::Release
+                    };
+                    drop(held);
+                    let current = bindings.lock().map(|g| g.clone()).unwrap_or_default();
+                    if let Some(name) = macos_keys::name_for_code(code, &current) {
+                        if let Some(binding) = match_binding(&name, &current) {
+                            // Channel send only — never transcribe or paste here.
+                            on_event(HotkeyEvent {
+                                action: binding.action,
+                                kind,
+                            });
                         }
                     }
-                    _ => return CallbackResult::Keep,
-                };
-                if !changed {
-                    return CallbackResult::Keep;
-                }
-                let kind = if held.contains(&code) {
-                    KeyEventKind::Press
-                } else {
-                    KeyEventKind::Release
-                };
-                drop(held);
-                let current = bindings.lock().map(|g| g.clone()).unwrap_or_default();
-                if let Some(name) = macos_keys::name_for_code(code, &current) {
-                    if let Some(binding) = match_binding(&name, &current) {
-                        on_event(HotkeyEvent {
-                            action: binding.action,
-                            kind,
-                        });
-                    }
-                }
-                CallbackResult::Keep
-            },
-            || run_loop_until(&stop),
-        )
-        .map(|_| ())
+                    CallbackResult::Keep
+                },
+            )
+        }?;
+        tap_port.set(Some(tap.mach_port().as_concrete_TypeRef()));
+        let loop_source = tap
+            .mach_port()
+            .create_runloop_source(0)
+            .expect("hotkey runloop source");
+        CFRunLoop::get_current().add_source(&loop_source, unsafe { kCFRunLoopCommonModes });
+        tap.enable();
+        run_loop_until(&stop);
+        Ok(())
     }
 
     fn first_working_location() -> Option<CGEventTapLocation> {

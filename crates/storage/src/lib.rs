@@ -54,7 +54,7 @@ impl Default for AppSettings {
             hold_to_talk: true,
             model_id: "whisper-base".into(),
             mic_device_id: None,
-            language: None,
+            language: Some("zh".into()),
             models_dir: None,
         }
     }
@@ -218,6 +218,7 @@ mod tests {
         let loaded = AppSettings::load(&path);
         assert_eq!(loaded.hotkey, "F8");
         assert_eq!(loaded.model_id, "whisper-tiny");
+        assert_eq!(loaded.language.as_deref(), Some("zh"));
         assert_eq!(loaded.models_dir.as_deref(), Some("/tmp/sv-models"));
         let _ = std::fs::remove_file(&path);
     }

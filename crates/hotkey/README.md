@@ -4,7 +4,7 @@
 
 **平台:**
 - Linux：**evdev**（`/dev/input`，需要 `input` 组，见 `scripts/setup-linux-input.sh`）
-- macOS：listen-only **CGEventTap**（`kCGEventKeyDown` / `keyUp` / `kCGEventFlagsChanged`）。只读虚拟 keycode 与修饰键 flags（Right Option = **61**），**不**调用 TSM / `UCKeyTranslate` / 键盘布局转字符。CFRunLoop 跑在热键后台线程上。
+- macOS：listen-only **CGEventTap**（`kCGEventKeyDown` / `keyUp` / `kCGEventFlagsChanged`）。只读虚拟 keycode 与修饰键 flags（Right Option = **61**），**不**调用 TSM / `UCKeyTranslate` / 键盘布局转字符。回调只往通道里塞事件；听写 / 粘贴在独立 worker 上跑。`kCGEventTapDisabledByTimeout` 会重新 enable tap。
 - Windows：`rdev`（低级钩子）
 
 没有权限时应用仍可通过主窗口 / 悬浮条按钮录音。

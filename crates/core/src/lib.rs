@@ -7,8 +7,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use smartvoice_asr::{
-    default_models_dir, ensure_model, listed_asr_models, status_for, AsrBackend, AsrRequest,
-    ModelSearch, ModelSpec, ModelStatus, ScriptedBackend, WhisperCppBackend,
+    default_models_dir, ensure_model, listed_asr_models, resolve_initial_prompt,
+    resolve_language_hint, status_for, AsrBackend, AsrRequest, ModelSearch, ModelSpec, ModelStatus,
+    ScriptedBackend, WhisperCppBackend,
 };
 use smartvoice_audio::{list_input_devices, AudioCapture, AudioChunk, AudioDeviceInfo};
 use smartvoice_hotkey::{HotkeyWatcher, KeyBinding};
@@ -221,9 +222,9 @@ impl Engine {
             asr.transcribe(
                 &chunk,
                 &AsrRequest {
-                    language_hint: self.settings.language.clone(),
+                    language_hint: resolve_language_hint(self.settings.language.as_deref()),
                     hotwords: vec![],
-                    initial_prompt: None,
+                    initial_prompt: resolve_initial_prompt(self.settings.language.as_deref()),
                 },
             )?
         };
@@ -364,6 +365,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(again.settings.hotkey, "F8");
+        assert_eq!(again.settings.language.as_deref(), Some("zh"));
+    }
+
+    #[test]
+    fn default_language_is_zh_with_chinese_prompt() {
+        assert_eq!(Settings::default().language.as_deref(), Some("zh"));
+        assert_eq!(resolve_language_hint(None).as_deref(), Some("zh"));
+        assert!(resolve_initial_prompt(Some("zh")).unwrap().contains("中文"));
     }
 
     #[test]

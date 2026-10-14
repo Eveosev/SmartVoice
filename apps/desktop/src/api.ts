@@ -46,7 +46,7 @@ const fallbackSettings: Settings = {
   hold_to_talk: true,
   model_id: "whisper-base",
   mic_device_id: null,
-  language: null,
+  language: "zh",
   models_dir: null,
 };
 

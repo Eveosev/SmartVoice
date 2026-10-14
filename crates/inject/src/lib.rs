@@ -2,7 +2,8 @@
 //!
 //! Linux: IBus / Fcitx5 stub, then clipboard + simulated paste
 //! (`enigo` Ctrl+V, then `xdotool` / `wtype` / `ydotool`).
-//! macOS: clipboard + Cmd+V. Windows: clipboard + Ctrl+V.
+//! macOS: clipboard + raw CGEvent Cmd+V (keycode 9, no TSM / layout lookup).
+//! Windows: clipboard + Ctrl+V.
 
 use std::process::Command;
 use std::thread;
@@ -10,6 +11,11 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+/// ANSI-standard physical `V` key (`kVK_ANSI_V`). Not layout-dependent.
+pub const MACOS_ANSI_V: u16 = 0x09;
+/// Left Command (`kVK_Command`).
+pub const MACOS_COMMAND: u16 = 0x37;
 
 #[derive(Debug, Error)]
 pub enum InjectError {
@@ -58,37 +64,42 @@ impl ClipboardPasteInjector {
 
     fn simulate_paste() -> Result<(), InjectError> {
         thread::sleep(Duration::from_millis(40));
-        if Self::enigo_paste().is_ok() {
-            return Ok(());
-        }
-        #[cfg(target_os = "linux")]
-        {
-            if command_ok("xdotool", &["key", "--clearmodifiers", "ctrl+v"]) {
-                return Ok(());
-            }
-            if command_ok("wtype", &["-M", "ctrl", "-P", "v", "-p", "v", "-m", "ctrl"]) {
-                return Ok(());
-            }
-            if command_ok("ydotool", &["key", "29:1", "47:1", "47:0", "29:0"]) {
-                return Ok(());
-            }
-        }
         #[cfg(target_os = "macos")]
         {
-            if command_ok(
-                "osascript",
-                &[
-                    "-e",
-                    r#"tell application "System Events" to keystroke "v" using command down"#,
-                ],
-            ) {
+            if macos_cmd_v().is_err() {
+                // Separate process; System Events runs its own main thread.
+                let _ = command_ok(
+                    "osascript",
+                    &[
+                        "-e",
+                        r#"tell application "System Events" to key code 9 using command down"#,
+                    ],
+                );
+            }
+            return Ok(());
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            if Self::enigo_paste().is_ok() {
                 return Ok(());
             }
+            #[cfg(target_os = "linux")]
+            {
+                if command_ok("xdotool", &["key", "--clearmodifiers", "ctrl+v"]) {
+                    return Ok(());
+                }
+                if command_ok("wtype", &["-M", "ctrl", "-P", "v", "-p", "v", "-m", "ctrl"]) {
+                    return Ok(());
+                }
+                if command_ok("ydotool", &["key", "29:1", "47:1", "47:0", "29:0"]) {
+                    return Ok(());
+                }
+            }
+            Ok(())
         }
-        // Clipboard is set; caller can still paste manually.
-        Ok(())
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn enigo_paste() -> Result<(), InjectError> {
         use enigo::{
             Direction::{Click, Press, Release},
@@ -96,9 +107,6 @@ impl ClipboardPasteInjector {
         };
         let mut enigo =
             Enigo::new(&Settings::default()).map_err(|e| InjectError::Backend(e.to_string()))?;
-        #[cfg(target_os = "macos")]
-        let modifier = Key::Meta;
-        #[cfg(not(target_os = "macos"))]
         let modifier = Key::Control;
         enigo
             .key(modifier, Press)
@@ -113,6 +121,31 @@ impl ClipboardPasteInjector {
     }
 }
 
+/// Post Cmd+V with `kVK_ANSI_V` (9) and Command flags. No TSM / UCKeyTranslate.
+#[cfg(target_os = "macos")]
+fn macos_cmd_v() -> Result<(), InjectError> {
+    use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation, KeyCode};
+    use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
+
+    debug_assert_eq!(KeyCode::ANSI_V, MACOS_ANSI_V);
+    debug_assert_eq!(KeyCode::COMMAND, MACOS_COMMAND);
+
+    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
+        .map_err(|()| InjectError::Backend("CGEventSource HIDSystemState".into()))?;
+    let flags = CGEventFlags::CGEventFlagCommand;
+    let down = CGEvent::new_keyboard_event(source.clone(), KeyCode::ANSI_V, true)
+        .map_err(|()| InjectError::Backend("CGEvent key down".into()))?;
+    down.set_flags(flags);
+    down.post(CGEventTapLocation::HID);
+    thread::sleep(Duration::from_millis(8));
+    let up = CGEvent::new_keyboard_event(source, KeyCode::ANSI_V, false)
+        .map_err(|()| InjectError::Backend("CGEvent key up".into()))?;
+    up.set_flags(flags);
+    up.post(CGEventTapLocation::HID);
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn command_ok(bin: &str, args: &[&str]) -> bool {
     Command::new(bin)
         .args(args)
@@ -200,5 +233,11 @@ mod tests {
     fn empty_insert_is_ok() {
         let inj = ClipboardPasteInjector;
         inj.insert_text("").unwrap();
+    }
+
+    #[test]
+    fn macos_cmd_v_uses_raw_ansi_keycode() {
+        assert_eq!(MACOS_ANSI_V, 9);
+        assert_eq!(MACOS_COMMAND, 0x37);
     }
 }
