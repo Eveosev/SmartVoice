@@ -22,7 +22,7 @@ crates/           Rust 核心：audio / hotkey / asr / llm / kb / storage / inje
 prompts/          自写润色 / 翻译 / Ask 模板（禁止拷贝第三方专有 prompt）
 models/           模型清单（仅 manifest，不含权重）
 docs/             架构说明与设计文档
-eval/             术语准确率测试集格式与评估脚本占位
+eval/             术语准确率：espeak CI 夹具 + VoxCPM2 离线合成（可选）+ WER/CER 脚本
 scripts/          开发与 Linux 输入设备辅助脚本
 ```
 
@@ -65,9 +65,11 @@ SMARTVOICE_WHISPER_MODEL=$HOME/.cache/smartvoice/models/ggml-tiny.bin \
 - [设计：本地模型与本地数据](docs/design/LOCAL_PLAN.md)
 - [设计：个人知识库](docs/design/KB_DESIGN.md)
 
+评估音频：CI 只用 `eval/fixtures/hello_smartvoice.wav`。完整术语集用 VoxCPM2 在 GPU 盒上离线合成，见 [eval/README.md](eval/README.md)。
+
 ## 许可 / License
 
-[MIT](LICENSE)
+[MIT](LICENSE)。第三方（含可选、Apache-2.0 的 VoxCPM2）见 [THIRD_PARTY.md](THIRD_PARTY.md)。
 
 ## 贡献 / Contributing
 

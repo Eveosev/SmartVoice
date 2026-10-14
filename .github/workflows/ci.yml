@@ -91,3 +91,8 @@ jobs:
         with:
           python-version: "3.12"
       - run: python3 eval/scripts/eval_term_accuracy.py
+      - run: python3 eval/scripts/eval_asr.py --self-test
+      - run: python3 eval/scripts/eval_asr.py --manifest eval/datasets/term-accuracy/sample.jsonl
+      - run: python3 eval/tts/generate.py --self-test
+      - run: python3 eval/tts/generate.py --spec eval/tts/sample_spec.json --dry-run --out /tmp/sv-tts-dry
+      # Do not install voxcpm or synthesize audio in CI.

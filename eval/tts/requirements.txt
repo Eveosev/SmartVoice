@@ -1,0 +1,13 @@
+# Optional. Not required for the desktop app, Cargo/npm build, or CI.
+# Install only on the NVIDIA GPU box that synthesizes eval audio.
+#
+#   pip install -r eval/tts/requirements.txt
+#
+# voxcpm pulls torch; use a CUDA wheel that matches the machine.
+# Serving alternative (not installed here): vLLM-Omni / Nano-vLLM exposing
+# OpenAI-compatible POST /v1/audio/speech.
+
+voxcpm>=2.0
+soundfile>=0.12
+numpy>=1.26
+PyYAML>=6.0

@@ -192,13 +192,19 @@ CREATE VIRTUAL TABLE kb_chunk_fts USING fts5(text, content='kb_chunk', content_r
 ## 11. 评估方案
 **测试集**：
 - 100–300 条真实/合成口述句（中文、英文、中英混合），覆盖 200+ 个个人实体；包含同音误识、歧义名、无实体对照组；
-- 多发音人与 TTS 合成音频，含噪声、语速变化；按项目划分上下文。
+- 多发音人与 TTS 合成音频，含噪声、语速变化、中英混说与方言口音；按项目划分上下文。
+
+**合成管线（VoxCPM2，离线 GPU）**：
+- 用 [OpenBMB VoxCPM2](https://github.com/OpenBMB/VoxCPM)（约 2B、Apache-2.0、30 语 + 中文方言、音色设计/克隆、48 kHz）按 `eval/tts` 的 yaml/jsonl spec 批量合成，再降采样为 SmartVoice 所需的 **16 kHz mono PCM**。
+- 后端二选一：本机 `voxcpm` 包，或 vLLM-Omni / Nano-vLLM 的 OpenAI 兼容 `/v1/audio/speech`。
+- **在带 NVIDIA GPU 的机器上跑**（例如 RTX 3090 / 24 GB 档），不要放进 CI。CI 只保留 `espeak-ng` 短夹具与 stdlib 指标自测。
+- 输出 `manifest.jsonl`：ground-truth 文本、目标实体（如「通富微电」「PilotDeck」）、音色/变体、wav 路径。工程说明见 [eval/README.md](../../eval/README.md)。
 
 **指标**：
 - 术语准确率（Entity Accuracy）= 规范写法正确的实体数 / 应出现实体数；
 - 实体召回 / 精确率（检索层）；误注入率（无关卡片进入 prompt 的比例）；
 - 幻觉率：润色结果中出现原话没有的事实性内容的比例（目标≈0）；
-- 整体 WER/CER 变化（不应变差）；
+- 整体 WER/CER 变化（不应变差）；由 `eval/scripts/eval_asr.py` 对 ASR 假设打分；
 - 端到端延迟增量（对照 §5.5 目标）；
 - 自动学习收敛：同一误识第 N 次出现时的纠正率。
 

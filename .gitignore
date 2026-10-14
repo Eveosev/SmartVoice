@@ -52,9 +52,10 @@ Thumbs.db
 *.swp
 *.swo
 
-# Eval artifacts
+# Eval artifacts (VoxCPM2 output stays off-repo)
 eval/output/
 eval/.cache/
+eval/generated/
 
 # Python
 __pycache__/
