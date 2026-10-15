@@ -7,11 +7,17 @@ pub mod card;
 pub mod learn;
 pub mod matcher;
 pub mod retrieval;
+pub mod score;
 
 pub use card::{EntityAlias, EntityCard, PrivacyScope};
 pub use learn::{AutoLearn, Correction};
 pub use matcher::{MatchHit, Matcher};
 pub use retrieval::{RetrievalPipeline, RetrievalResult, SessionPool};
+pub use score::{
+    apply_confidence_corrections, char_similarity, effective_fuzzy_threshold, fused_score,
+    span_confidence, AsrSpan, CorrectionConfig, CorrectionOutcome, RewriteOp, ScoreWeights,
+    SurfaceEntry,
+};
 
 use thiserror::Error;
 

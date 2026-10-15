@@ -4,6 +4,8 @@ export type Phase =
   | { kind: "transcribing" }
   | { kind: "downloading"; received: number; total: number | null };
 
+export type PolishMode = "light_polish" | "entity_spelling";
+
 export type Settings = {
   hotkey: string;
   hold_to_talk: boolean;
@@ -11,6 +13,34 @@ export type Settings = {
   mic_device_id: string | null;
   language: string | null;
   models_dir: string | null;
+  encrypt_local_data: boolean;
+  asr_confidence_weighting: boolean;
+  asr_fuzzy_threshold: number;
+  asr_low_conf_below: number;
+  asr_low_conf_fuzzy_delta: number;
+  polish_enabled: boolean;
+  polish_endpoint: string;
+  polish_model: string;
+  polish_timeout_secs: number;
+  polish_temperature: number;
+  polish_mode: PolishMode;
+};
+
+export type DictationDebug = {
+  history_id: string;
+  original_transcript: string;
+  rewrite_plan: unknown;
+  prompt_sent: string;
+  cards_injected: string[];
+  llm_output: string;
+  validation: string;
+  latency_ms: {
+    asr: number;
+    retrieve: number;
+    polish: number;
+    validate: number;
+    total: number;
+  };
 };
 
 export type HistoryRecord = {
@@ -48,6 +78,17 @@ const fallbackSettings: Settings = {
   mic_device_id: null,
   language: "zh",
   models_dir: null,
+  encrypt_local_data: false,
+  asr_confidence_weighting: false,
+  asr_fuzzy_threshold: 0.75,
+  asr_low_conf_below: 0.6,
+  asr_low_conf_fuzzy_delta: 0.1,
+  polish_enabled: false,
+  polish_endpoint: "http://127.0.0.1:11434/v1",
+  polish_model: "qwen2.5:3b",
+  polish_timeout_secs: 3,
+  polish_temperature: 0.2,
+  polish_mode: "light_polish",
 };
 
 async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
@@ -95,6 +136,12 @@ export const api = {
   begin: () => invoke<void>("begin_dictation"),
   finish: () => invoke<unknown>("finish_dictation"),
   ensureModel: () => invoke<ModelStatus>("ensure_model"),
+  dictationDebug: (historyId: string) =>
+    invoke<DictationDebug | null>("dictation_debug", { historyId }),
+  listPolishModels: (endpoint: string, timeoutSecs: number) =>
+    invoke<string[]>("list_polish_models", { endpoint, timeoutSecs }),
+  testPolishConnection: (endpoint: string, timeoutSecs: number) =>
+    invoke<string>("test_polish_connection", { endpoint, timeoutSecs }),
 };
 
 export async function listenState(cb: (s: UiState) => void): Promise<() => void> {

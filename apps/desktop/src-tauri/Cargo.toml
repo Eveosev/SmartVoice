@@ -22,6 +22,7 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 smartvoice-core.workspace = true
 smartvoice-asr.workspace = true
+smartvoice-llm.workspace = true
 smartvoice-audio.workspace = true
 smartvoice-hotkey.workspace = true
 smartvoice-storage.workspace = true

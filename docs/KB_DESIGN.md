@@ -953,4 +953,51 @@ CREATE TABLE IF NOT EXISTS kb_chunk (
 
 ---
 
-*文档版本：M2-algorithm-2026-10-14。旧两阶段流式设计仍可作为未来扩展保留在检索日志 `phase` 字段语义中。*
+*文档版本：M2-algorithm-2026-10-15。旧两阶段流式设计仍可作为未来扩展保留在检索日志 `phase` 字段语义中。*
+
+---
+
+## 附录 C. 实验开关（M2 收尾）
+
+三项功能都在 Hub「高级 / 实验」里单独开关，写入 `settings.json`。**全部关闭时，听写、粘贴和历史文本与 M1 相同**（明文 SQLite、不按置信度改写、不调用润色接口）。
+
+| 设置 | JSON 字段 | 默认 |
+|---|---|---|
+| 加密本地数据 | `encrypt_local_data` | `false` |
+| 按识别置信度加权纠错 | `asr_confidence_weighting` | `false` |
+| 启用润色 | `polish_enabled` | `false` |
+
+相关但默认不影响结果的参数：模糊阈值 `asr_fuzzy_threshold=0.75`，低置信上限 `asr_low_conf_below=0.6`，放宽量 `asr_low_conf_fuzzy_delta=0.10`，润色地址 `http://127.0.0.1:11434/v1`，模型 `qwen2.5:3b`，超时 `3` 秒（范围 1–10），温度 `0.2`，模式 `light_polish`（另一档 `entity_spelling` = 只修正专名写法）。
+
+### C.1 数据库加密
+
+- 实现：`rusqlite` 的 `bundled-sqlcipher-vendored-openssl`（macOS arm64 与 CI 不依赖系统 libcrypto）。
+- 关闭时不执行 `PRAGMA key`，文件头仍是 `SQLite format 3`。
+- 打开：随机 32 字节密钥，十六进制后只写入系统钥匙串（`keyring`：macOS Keychain / Linux secret-service / Windows 凭据管理器）。服务名 `SmartVoice`，账户 `local-db-key`。密钥不进日志、不进错误字符串。
+- 迁移：`sqlcipher_export` 到 `smartvoice.db.migrating` → 校验表数量与 `history` 行数、密文文件头 → 原文件改为 `smartvoice.db.bak` → 原子替换 → 再校验 → 删除 `.bak`。任一步失败则还原 `.bak`，库保持原样。
+- 关闭加密：同样导出到明文、校验、替换。
+- 钥匙串不可用：设置保存失败，界面显示错误，文件保持明文。已加密的文件打不开时不另建明文库覆盖它。
+
+### C.2 按识别置信度加权纠错
+
+- whisper-rs 的 `token_probability()` 对齐到 `Transcript.tokens` 的字符区间（跳过 `[…]` / `<…>`）。
+- 打分沿用 §9：`w_a·(1-α)`。开关关闭时 α 视为 1，该项为 0，且不改写文本。
+- 开关打开时，区间平均置信度 `< asr_low_conf_below` 的模糊命中，阈值降为 `asr_fuzzy_threshold - asr_low_conf_fuzzy_delta`。精确命中仍替换；模糊命中还要融合分 ≥ 0.75。没有词条时文本不变。
+
+### C.3 润色
+
+- 开关关闭：不访问网络。
+- 打开后：`GET {endpoint}/models` 供模型列表与「测试连接」；听写结束 `POST {endpoint}/chat/completions`。
+- 模式：`light_polish` 使用 `prompts/polish.md`；`entity_spelling` 只改专名。参考词条块最多 5 条。
+- 校验失败、超时或连接失败：回退到润色前文本，听写本身不失败。
+- 每条新历史可在 Hub 展开调试：原始转写、改写计划、发出的提示（含注入词条）、模型输出、校验结果、耗时（识别 / 检索 / 润色 / 校验 / 合计）。
+
+### C.4 macOS 手动验证
+
+热键回调仍只上报 keycode，不调用 TSM / `UCKeyTranslate`；转写和粘贴不在 `CGEventTap` 回调里执行。
+
+1. `cargo test -p smartvoice-storage --lib`（会编译 vendored OpenSSL + SQLCipher）。
+2. 启动应用，确认「高级 / 实验」三项默认关闭，听写一条，历史与粘贴文本就是转写原文。
+3. 打开「加密本地数据」并保存。钥匙串应出现 `SmartVoice` / `local-db-key`。`smartvoice.db` 文件头不再是 `SQLite format 3`，历史仍能读。再关闭开关，文件头恢复明文。若拒绝钥匙串权限，应看到错误且文件仍是明文。
+4. 打开「按识别置信度加权纠错」后，调试面板的改写计划 `enabled` 为 true；没有词条时正文不变。
+5. 本机起 Ollama 后，填接口，点「测试连接」「获取模型」，再打开「启用润色」。一条历史的调试面板应有提示、模型输出、校验和耗时。把接口改成不可达地址，正文应回退为原文。

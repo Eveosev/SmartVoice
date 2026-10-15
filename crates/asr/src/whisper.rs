@@ -2,7 +2,11 @@ use std::path::{Path, PathBuf};
 
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
 
-use crate::{AsrBackend, AsrBackendKind, AsrError, AsrRequest, Transcript, TranscriptSegment};
+use crate::tokens::align_token_confidences;
+use crate::{
+    is_special_token, AsrBackend, AsrBackendKind, AsrError, AsrRequest, Transcript,
+    TranscriptSegment,
+};
 use smartvoice_audio::AudioChunk;
 
 /// whisper.cpp backend. The ggml file is loaded on first transcribe.
@@ -83,7 +87,21 @@ impl WhisperCppBackend {
 
         let mut segments = Vec::new();
         let mut text = String::new();
+        let mut raw_tokens = Vec::new();
         for segment in state.as_iter() {
+            let n = segment.n_tokens();
+            for i in 0..n {
+                if let Some(token) = segment.get_token(i) {
+                    let piece = token
+                        .to_str_lossy()
+                        .map(|s| s.into_owned())
+                        .unwrap_or_default();
+                    if is_special_token(&piece) {
+                        continue;
+                    }
+                    raw_tokens.push((piece, token.token_probability()));
+                }
+            }
             let piece = segment.to_string();
             let trimmed = piece.trim();
             if trimmed.is_empty() {
@@ -102,10 +120,12 @@ impl WhisperCppBackend {
                 end_ms,
             });
         }
+        let tokens = align_token_confidences(&text, &raw_tokens);
         Ok(Transcript {
             text,
             detected_language: req.language_hint.clone(),
             segments,
+            tokens,
         })
     }
 }

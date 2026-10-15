@@ -11,7 +11,7 @@ SmartVoice is a **clean-room** alternative to commercial voice-typing products. 
 - **本地优先**：录音、转写、润色、知识库、修改学习默认都在本机完成。
 - **可插拔后端**：默认 ASR（whisper.cpp / SenseVoice）+ 小型文本 LLM；可选全模态本地服务（如 MiniCPM-o）。
 - **个人知识库**：实体卡片 + 拼音/别名匹配 + ASR 热词偏置 + 两阶段流式检索。
-- **隐私**：SQLCipher 加密本地库；上下文采集默认关闭、按应用授权；端到端同步为后续里程碑。
+- **隐私**：本地库默认明文，可在「高级 / 实验」打开 SQLCipher（密钥在系统钥匙串）；上下文采集默认关闭；端到端同步为后续里程碑。
 - **无遥测默认**：崩溃上报需用户确认。
 
 ## 仓库结构 / Layout

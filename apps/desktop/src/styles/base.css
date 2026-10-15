@@ -102,7 +102,8 @@ label.check {
 
 select,
 button,
-input[type="text"] {
+input[type="text"],
+input[type="range"] {
   font: inherit;
   appearance: none;
   -webkit-appearance: none;
@@ -205,6 +206,40 @@ button:disabled {
   gap: 12px;
   font-size: 12px;
   color: var(--muted);
+}
+
+h3,
+h4 {
+  margin: 16px 0 6px;
+  font-size: 14px;
+  font-weight: 560;
+}
+
+.hint {
+  margin: -2px 0 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.debug {
+  margin-top: 8px;
+  padding-top: 4px;
+}
+
+.debug pre {
+  margin: 0 0 8px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 12px;
+  background: #12160f;
+  border-radius: 8px;
+  padding: 8px 10px;
+}
+
+.debug ul {
+  margin: 0 0 8px;
+  padding-left: 18px;
+  font-size: 12px;
 }
 
 .overlay-bar {

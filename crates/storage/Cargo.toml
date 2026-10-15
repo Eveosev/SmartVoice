@@ -1,6 +1,6 @@
 [package]
 name = "smartvoice-storage"
-description = "Local SQLite history and JSON settings (SQLCipher later)"
+description = "Local history and JSON settings; optional SQLCipher at rest"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -12,3 +12,12 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 rusqlite.workspace = true
+# Platform stores are optional features. Without them keyring falls back to an
+# in-process mock and the database key would not survive a restart.
+keyring = { version = "3.6", features = [
+    "apple-native",
+    "windows-native",
+    "linux-native-sync-persistent",
+    "crypto-rust",
+] }
+getrandom = "0.2"

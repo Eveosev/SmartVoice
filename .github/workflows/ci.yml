@@ -26,6 +26,9 @@ jobs:
             libayatana-appindicator3-dev \
             librsvg2-dev \
             libssl-dev \
+            libdbus-1-dev \
+            perl \
+            make \
             libasound2-dev \
             libxdo-dev \
             libgtk-3-dev \
@@ -50,6 +53,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.90.0
       - uses: Swatinem/rust-cache@v2
+      - name: Test SQLCipher storage
+        run: cargo test -p smartvoice-storage --lib
       - name: Check hotkey crate
         run: cargo check -p smartvoice-hotkey --all-targets
       - name: Check inject crate

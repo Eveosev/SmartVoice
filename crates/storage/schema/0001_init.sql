@@ -1,5 +1,5 @@
--- SmartVoice schema v1. SQLite via rusqlite (SQLCipher planned).
--- See LOCAL_PLAN.md and KB_DESIGN.md.
+-- SmartVoice schema. Plain SQLite until the user turns on SQLCipher.
+-- See docs/KB_DESIGN.md appendix C.
 
 CREATE TABLE IF NOT EXISTS meta (
   key TEXT PRIMARY KEY,
@@ -151,4 +151,10 @@ CREATE TABLE IF NOT EXISTS kb_chunk (
   doc_id TEXT,
   text TEXT,
   vec BLOB
+);
+
+-- Per-history retrieval / polish debug. Absent when a row predates the panel.
+CREATE TABLE IF NOT EXISTS dictation_debug (
+  history_id TEXT PRIMARY KEY,
+  payload TEXT NOT NULL
 );

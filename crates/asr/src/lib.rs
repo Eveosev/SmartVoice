@@ -5,7 +5,10 @@
 
 mod download;
 mod manifest;
+mod tokens;
 mod whisper;
+
+pub use tokens::{align_token_confidences, is_special_token, span_confidence};
 
 pub use download::{
     check_existing, default_models_dir, ensure_model, platform_cache_models_dir, resolve_model,
@@ -78,11 +81,25 @@ pub struct TranscriptSegment {
     pub end_ms: u64,
 }
 
+/// One whisper token projected onto `Transcript.text` (character offsets).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TokenConf {
+    pub text: String,
+    pub prob: f32,
+    /// Inclusive start, exclusive end, in Unicode scalars of `Transcript.text`.
+    pub start: usize,
+    pub end: usize,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Transcript {
     pub text: String,
     pub detected_language: Option<String>,
     pub segments: Vec<TranscriptSegment>,
+    /// Empty when the backend has no token probabilities (scripted, or the
+    /// confidence-weighting path is not reading them).
+    #[serde(default)]
+    pub tokens: Vec<TokenConf>,
 }
 
 pub trait AsrBackend: Send + Sync {
@@ -96,6 +113,16 @@ pub trait AsrBackend: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct ScriptedBackend {
     pub text: String,
+    pub tokens: Vec<TokenConf>,
+}
+
+impl ScriptedBackend {
+    pub fn new(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            tokens: Vec::new(),
+        }
+    }
 }
 
 impl AsrBackend for ScriptedBackend {
@@ -108,6 +135,7 @@ impl AsrBackend for ScriptedBackend {
             text: self.text.clone(),
             detected_language: Some("en".into()),
             segments: vec![],
+            tokens: self.tokens.clone(),
         })
     }
 }
@@ -159,9 +187,7 @@ mod tests {
 
     #[test]
     fn scripted_returns_text() {
-        let asr = ScriptedBackend {
-            text: "hello".into(),
-        };
+        let asr = ScriptedBackend::new("hello");
         let t = asr
             .transcribe(&AudioChunk::empty(), &AsrRequest::default())
             .unwrap();

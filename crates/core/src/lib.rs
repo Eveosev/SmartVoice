@@ -3,7 +3,7 @@
 //! hold hotkey → capture 16 kHz PCM → local whisper.cpp → insert text → history.
 
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use smartvoice_asr::{
@@ -14,7 +14,14 @@ use smartvoice_asr::{
 use smartvoice_audio::{list_input_devices, AudioCapture, AudioChunk, AudioDeviceInfo};
 use smartvoice_hotkey::{HotkeyWatcher, KeyBinding};
 use smartvoice_inject::{default_injector, Injector};
-use smartvoice_storage::{AppSettings, Database, HistoryRecord};
+use smartvoice_kb::{apply_confidence_corrections, AsrSpan, CorrectionConfig, SurfaceEntry};
+use smartvoice_llm::{
+    builtin_prompt, compose_system_prompt, polish_chat, validate_polish, LlmMode, PolishCall,
+    PolishMode,
+};
+use smartvoice_storage::{
+    is_plaintext_sqlite, AppSettings, Database, HistoryRecord, KeyStore, OsKeyStore,
+};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -96,6 +103,9 @@ pub struct Engine {
     injector: Box<dyn Injector>,
     phase: DictationPhase,
     scripted: Option<ScriptedBackend>,
+    /// Set when the on-disk database could not be opened (missing key).
+    /// Dictation still runs, but history is not written to the encrypted file.
+    pub startup_notice: Option<String>,
 }
 
 impl Engine {
@@ -108,8 +118,8 @@ impl Engine {
         paths: Paths,
         scripted: Option<ScriptedBackend>,
     ) -> Result<Self, CoreError> {
-        let db = Database::open(&paths.db_path)?;
         let settings = AppSettings::load(&paths.settings_path);
+        let (db, startup_notice) = open_database(&paths.db_path)?;
         Ok(Self {
             settings,
             paths,
@@ -118,6 +128,7 @@ impl Engine {
             injector: default_injector(),
             phase: DictationPhase::Idle,
             scripted,
+            startup_notice,
         })
     }
 
@@ -134,13 +145,54 @@ impl Engine {
     }
 
     pub fn save_settings(&mut self, settings: AppSettings) -> Result<(), CoreError> {
+        let settings = settings.normalized();
+        if !self.db.is_persistent()
+            && settings.encrypt_local_data != self.settings.encrypt_local_data
+        {
+            return Err(CoreError::Storage(
+                smartvoice_storage::StorageError::Keychain(
+                    "本地数据库没有打开（钥匙串里没有密钥）。加密开关未改变，文件保持原样。".into(),
+                ),
+            ));
+        }
+        let prev = self.settings.clone();
+        let want = settings.encrypt_local_data;
+        let have = self.db.is_encrypted();
+        if want && !have {
+            self.db.enable_encryption(&OsKeyStore)?;
+        } else if !want && have {
+            self.db.disable_encryption(&OsKeyStore)?;
+        }
         self.settings = settings;
-        self.settings.save(&self.paths.settings_path)?;
+        if let Err(err) = self.settings.save(&self.paths.settings_path) {
+            if want && !have {
+                let _ = self.db.disable_encryption(&OsKeyStore);
+            } else if !want && have {
+                let _ = self.db.enable_encryption(&OsKeyStore);
+            }
+            self.settings = prev;
+            return Err(err.into());
+        }
         Ok(())
     }
 
     pub fn list_history(&self, limit: u32) -> Result<Vec<HistoryRecord>, CoreError> {
         Ok(self.db.list_history(limit)?)
+    }
+
+    pub fn dictation_debug(
+        &self,
+        history_id: &str,
+    ) -> Result<Option<serde_json::Value>, CoreError> {
+        let Some(payload) = self.db.get_debug(history_id)? else {
+            return Ok(None);
+        };
+        let mut value: serde_json::Value = serde_json::from_str(&payload)
+            .unwrap_or_else(|_| serde_json::json!({ "validation": "调试记录无法解析" }));
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert("history_id".into(), serde_json::json!(history_id));
+        }
+        Ok(Some(value))
     }
 
     pub fn list_mics(&self) -> Result<Vec<AudioDeviceInfo>, CoreError> {
@@ -191,6 +243,8 @@ impl Engine {
         Ok(())
     }
 
+    /// Hotkey events are delivered off the CGEventTap thread. Do not call TSM
+    /// or `UCKeyTranslate` from here — macOS asserts if that leaves the main thread.
     pub fn finish_dictation(
         &mut self,
         on_download: impl FnMut(u64, Option<u64>),
@@ -213,6 +267,8 @@ impl Engine {
         chunk: AudioChunk,
         on_download: impl FnMut(u64, Option<u64>),
     ) -> Result<DictationOutcome, CoreError> {
+        let started = Instant::now();
+        let asr_started = Instant::now();
         let transcript = if let Some(scripted) = &self.scripted {
             scripted.transcribe(&chunk, &AsrRequest::default())?
         } else {
@@ -228,7 +284,81 @@ impl Engine {
                 },
             )?
         };
-        let text = transcript.text.trim().to_string();
+        let asr_ms = elapsed_ms(asr_started);
+        let original = transcript.text.trim().to_string();
+        let mut text = original.clone();
+
+        let retrieve_started = Instant::now();
+        let mut rewrite_plan = serde_json::json!({ "enabled": false, "ops": [] });
+        if self.settings.asr_confidence_weighting {
+            let entries = correction_entries(&self.db);
+            let spans: Vec<AsrSpan> = transcript
+                .tokens
+                .iter()
+                .map(|token| AsrSpan {
+                    start: token.start,
+                    end: token.end,
+                    prob: token.prob,
+                })
+                .collect();
+            let cfg = CorrectionConfig {
+                enabled: true,
+                fuzzy_threshold: self.settings.asr_fuzzy_threshold,
+                low_conf_below: self.settings.asr_low_conf_below,
+                low_conf_delta: self.settings.asr_low_conf_fuzzy_delta,
+                min_fuzzy_score: 0.75,
+                ..CorrectionConfig::default()
+            };
+            let outcome = apply_confidence_corrections(&text, &spans, &entries, &cfg);
+            rewrite_plan = serde_json::json!({
+                "enabled": true,
+                "ops": outcome.plan,
+            });
+            text = outcome.text;
+        }
+        let retrieve_ms = elapsed_ms(retrieve_started);
+
+        let mut prompt_sent = String::new();
+        let mut cards_injected = Vec::new();
+        let mut llm_output = String::new();
+        let mut validation = "未启用润色".to_string();
+        let mut polish_ms = 0u64;
+        let mut validate_ms = 0u64;
+        if self.settings.polish_enabled {
+            let entries = correction_entries(&self.db);
+            let (lines, descriptions) = cards_for_prompt(&text, &entries);
+            cards_injected = lines.clone();
+            let mode = PolishMode::parse(&self.settings.polish_mode);
+            prompt_sent = compose_system_prompt(mode, builtin_prompt(LlmMode::Polish), &lines);
+            let polish_started = Instant::now();
+            match polish_chat(&PolishCall {
+                endpoint: self.settings.polish_endpoint.clone(),
+                model: self.settings.polish_model.clone(),
+                timeout_secs: u64::from(self.settings.polish_timeout_secs),
+                temperature: self.settings.polish_temperature,
+                system_prompt: prompt_sent.clone(),
+                transcript: text.clone(),
+            }) {
+                Ok(out) => {
+                    polish_ms = elapsed_ms(polish_started);
+                    llm_output = out.text;
+                    let validate_started = Instant::now();
+                    let verdict = validate_polish(&text, &llm_output, &descriptions);
+                    validate_ms = elapsed_ms(validate_started);
+                    if verdict.accepted {
+                        text = llm_output.trim().to_string();
+                        validation = format!("通过：{}", verdict.reason);
+                    } else {
+                        validation = verdict.reason;
+                    }
+                }
+                Err(err) => {
+                    polish_ms = elapsed_ms(polish_started);
+                    validation = format!("失败并回退原文：{err}");
+                }
+            }
+        }
+
         let injected = if text.is_empty() {
             false
         } else {
@@ -238,13 +368,31 @@ impl Engine {
             id: Uuid::new_v4().to_string(),
             mode: "voice_transcript".into(),
             refined_text: text.clone(),
-            transcript: text,
+            transcript: original.clone(),
             duration_ms: chunk.duration_ms(),
             audio_path: None,
             model: Some(self.settings.model_id.clone()),
             created_at: now_secs(),
         };
         self.db.insert_history(&rec)?;
+        let payload = serde_json::json!({
+            "original_transcript": original,
+            "rewrite_plan": rewrite_plan,
+            "prompt_sent": prompt_sent,
+            "cards_injected": cards_injected,
+            "llm_output": llm_output,
+            "validation": validation,
+            "latency_ms": {
+                "asr": asr_ms,
+                "retrieve": retrieve_ms,
+                "polish": polish_ms,
+                "validate": validate_ms,
+                "total": elapsed_ms(started),
+            }
+        });
+        if let Ok(json) = serde_json::to_string(&payload) {
+            let _ = self.db.put_debug(&rec.id, &json);
+        }
         Ok(DictationOutcome {
             record: rec,
             injected,
@@ -259,6 +407,83 @@ impl Engine {
         let chunk = smartvoice_audio::load_wav(path)?;
         self.transcribe_chunk(chunk, on_download)
     }
+}
+
+fn open_database(path: &Path) -> Result<(Database, Option<String>), CoreError> {
+    if !path.exists() || is_plaintext_sqlite(path) {
+        return Ok((Database::open(path)?, None));
+    }
+    let keys = OsKeyStore;
+    match keys.load_key() {
+        Ok(Some(key)) => match Database::open_encrypted(path, &key) {
+            Ok(db) => Ok((db, None)),
+            Err(err) => Ok((
+                Database::open_in_memory()?,
+                Some(format!(
+                    "无法用钥匙串密钥打开已加密的数据库（{err}）。文件未改动，本次历史不会写入该文件。"
+                )),
+            )),
+        },
+        Ok(None) => Ok((
+            Database::open_in_memory()?,
+            Some(
+                "数据库已加密，但系统钥匙串里没有密钥。文件保持加密，本次历史不会写入该文件。"
+                    .into(),
+            ),
+        )),
+        Err(err) => Ok((
+            Database::open_in_memory()?,
+            Some(format!(
+                "{err}。数据库保持加密，本次未打开本地库。"
+            )),
+        )),
+    }
+}
+
+fn elapsed_ms(start: Instant) -> u64 {
+    u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+fn correction_entries(db: &Database) -> Vec<SurfaceEntry> {
+    db.list_correction_surfaces()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|surface| SurfaceEntry {
+            card_id: surface.card_id,
+            canonical: surface.canonical,
+            surface: surface.surface,
+            description: surface.description,
+            recent_hits: 0,
+        })
+        .collect()
+}
+
+fn cards_for_prompt(text: &str, entries: &[SurfaceEntry]) -> (Vec<String>, Vec<String>) {
+    let mut lines = Vec::new();
+    let mut descriptions = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for entry in entries {
+        let hit = |needle: &str| needle.chars().count() >= 2 && text.contains(needle);
+        if !hit(&entry.surface) && !hit(&entry.canonical) {
+            continue;
+        }
+        if !seen.insert(entry.card_id.clone()) {
+            continue;
+        }
+        if lines.len() >= 5 {
+            break;
+        }
+        let line = if entry.description.is_empty() {
+            format!("- {}", entry.canonical)
+        } else {
+            format!("- {}：{}", entry.canonical, entry.description)
+        };
+        lines.push(line);
+        if entry.description.chars().count() >= 8 {
+            descriptions.push(entry.description.clone());
+        }
+    }
+    (lines, descriptions)
 }
 
 fn now_secs() -> i64 {
@@ -329,13 +554,8 @@ mod tests {
     #[test]
     fn scripted_pipeline_writes_history() {
         let paths = unique_paths();
-        let mut engine = Engine::open_with_paths(
-            paths,
-            Some(ScriptedBackend {
-                text: "hello from test".into(),
-            }),
-        )
-        .unwrap();
+        let mut engine =
+            Engine::open_with_paths(paths, Some(ScriptedBackend::new("hello from test"))).unwrap();
         let chunk = AudioChunk {
             sample_rate_hz: 16_000,
             channels: 1,
@@ -343,8 +563,52 @@ mod tests {
         };
         let out = engine.transcribe_chunk(chunk, |_, _| {}).unwrap();
         assert_eq!(out.record.transcript, "hello from test");
+        assert_eq!(out.record.refined_text, "hello from test");
         let hist = engine.list_history(10).unwrap();
         assert_eq!(hist.len(), 1);
+        let debug = engine.dictation_debug(&out.record.id).unwrap().unwrap();
+        assert_eq!(debug["validation"], "未启用润色");
+        assert_eq!(debug["rewrite_plan"]["enabled"], false);
+        assert_eq!(debug["prompt_sent"], "");
+    }
+
+    #[test]
+    fn experimental_defaults_are_off() {
+        let settings = Settings::default();
+        assert!(!settings.encrypt_local_data);
+        assert!(!settings.asr_confidence_weighting);
+        assert!(!settings.polish_enabled);
+        assert_eq!(settings.polish_timeout_secs, 3);
+        assert!((settings.polish_temperature - 0.2).abs() < 1e-6);
+        assert_eq!(settings.polish_mode, "light_polish");
+        assert!((settings.asr_fuzzy_threshold - 0.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn polish_failure_keeps_transcript() {
+        let paths = unique_paths();
+        let mut engine =
+            Engine::open_with_paths(paths, Some(ScriptedBackend::new("原文不动"))).unwrap();
+        let mut settings = engine.settings.clone();
+        settings.polish_enabled = true;
+        settings.polish_endpoint = "http://127.0.0.1:9".into();
+        settings.polish_timeout_secs = 1;
+        settings.polish_model = "missing".into();
+        engine.save_settings(settings).unwrap();
+        let chunk = AudioChunk {
+            sample_rate_hz: 16_000,
+            channels: 1,
+            pcm: vec![0; 160],
+        };
+        let out = engine.transcribe_chunk(chunk, |_, _| {}).unwrap();
+        assert_eq!(out.record.transcript, "原文不动");
+        assert_eq!(out.record.refined_text, "原文不动");
+        let debug = engine.dictation_debug(&out.record.id).unwrap().unwrap();
+        let validation = debug["validation"].as_str().unwrap_or("");
+        assert!(
+            validation.contains("回退") || validation.contains("失败"),
+            "{validation}"
+        );
     }
 
     #[test]

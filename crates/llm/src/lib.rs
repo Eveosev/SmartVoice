@@ -3,8 +3,15 @@
 //! Prompts live in `/prompts` and are authored by this project (clean-room).
 //! Compatible with OpenAI `/v1/chat/completions` and Ollama.
 
+mod polish;
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+pub use polish::{
+    compose_system_prompt, list_models, parse_model_ids, polish_chat, test_connection,
+    validate_polish, PolishCall, PolishMode, PolishText, PolishValidation,
+};
 
 #[derive(Debug, Error)]
 pub enum LlmError {

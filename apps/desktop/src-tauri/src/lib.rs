@@ -6,6 +6,7 @@ use smartvoice_core::{
     KeyEventKind, Settings, APP_NAME,
 };
 use smartvoice_hotkey::{HotkeyWatcher, KeyBinding};
+use smartvoice_llm::{list_models as list_polish_model_ids, test_connection};
 use smartvoice_storage::HistoryRecord;
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem};
@@ -32,7 +33,7 @@ fn emit_state(app: &AppHandle, extra: Option<UiState>) {
         UiState {
             phase: engine.phase(),
             last_text: None,
-            error: None,
+            error: engine.startup_notice.clone(),
             hotkey_ok: HotkeyWatcher::probe().is_ok(),
         }
     });
@@ -156,7 +157,7 @@ fn get_phase(state: State<AppState>) -> Result<UiState, String> {
     Ok(UiState {
         phase: engine.phase(),
         last_text: None,
-        error: None,
+        error: engine.startup_notice.clone(),
         hotkey_ok: HotkeyWatcher::probe().is_ok(),
     })
 }
@@ -202,6 +203,31 @@ fn ensure_model(
         })
         .map_err(|e| e.to_string())?;
     engine.model_status().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn dictation_debug(
+    state: State<AppState>,
+    history_id: String,
+) -> Result<Option<serde_json::Value>, String> {
+    state
+        .engine
+        .lock()
+        .map_err(|e| e.to_string())?
+        .dictation_debug(&history_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_polish_models(endpoint: String, timeout_secs: u32) -> Result<Vec<String>, String> {
+    let timeout = u64::from(timeout_secs.clamp(1, 10));
+    list_polish_model_ids(&endpoint, timeout).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn test_polish_connection(endpoint: String, timeout_secs: u32) -> Result<String, String> {
+    let timeout = u64::from(timeout_secs.clamp(1, 10));
+    test_connection(&endpoint, timeout).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -327,6 +353,9 @@ pub fn run() {
             begin_dictation,
             finish_dictation,
             ensure_model,
+            dictation_debug,
+            list_polish_models,
+            test_polish_connection,
             app_info
         ])
         .run(tauri::generate_context!())
