@@ -178,6 +178,18 @@ impl Engine {
         Ok(self.kb.upsert_card(card)?)
     }
 
+    pub fn find_duplicate_card(
+        &self,
+        name: &str,
+        aliases: &[String],
+        misrecognitions: &[String],
+        exclude_id: Option<&str>,
+    ) -> Result<Option<smartvoice_kb::DuplicateHit>, CoreError> {
+        Ok(self
+            .kb
+            .find_duplicate(name, aliases, misrecognitions, exclude_id)?)
+    }
+
     pub fn delete_card(&mut self, id: &str) -> Result<(), CoreError> {
         Ok(self.kb.delete_card(id)?)
     }

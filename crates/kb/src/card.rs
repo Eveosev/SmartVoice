@@ -154,7 +154,15 @@ impl CardQuery {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportReport {
+    /// Newly created cards.
     pub inserted: u32,
+    /// Same count as `inserted`, for callers that say "created".
+    #[serde(default)]
+    pub created: u32,
+    /// Rows merged into an existing card with the same normalized name.
+    #[serde(default)]
+    pub merged: u32,
+    /// Kept equal to `merged` so older clients still see an update count.
     pub updated: u32,
     pub skipped: u32,
     pub errors: Vec<String>,

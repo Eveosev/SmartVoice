@@ -1,4 +1,6 @@
-//! Toneless pinyin keys, confusable-syllable folding, and English metaphone.
+//! Toneless pinyin keys, confusable-syllable folding, English metaphone, and card identity keys.
+
+use unicode_normalization::UnicodeNormalization;
 
 /// Toneless pinyin, syllables separated by spaces. Latin-only surfaces return empty.
 pub fn pinyin_key(surface: &str) -> String {
@@ -95,6 +97,39 @@ pub fn metaphone_key(surface: &str) -> Option<String> {
     } else {
         Some(code)
     }
+}
+
+/// Identity key for card names and surfaces.
+///
+/// NFKC, trim, collapse whitespace, Unicode lowercase (so Latin is case-insensitive),
+/// then traditional-to-simplified when zhconv can convert the string.
+pub fn normalize_card_key(raw: &str) -> String {
+    let nfkc: String = raw.nfkc().collect();
+    let simplified = zhconv::zhconv(&nfkc, zhconv::Variant::ZhHans);
+    collapse_whitespace(&simplified.to_lowercase())
+}
+
+/// Trim and collapse whitespace after NFKC, keeping case and script for display.
+pub fn tidy_surface(raw: &str) -> String {
+    let nfkc: String = raw.nfkc().collect();
+    collapse_whitespace(nfkc.trim())
+}
+
+fn collapse_whitespace(raw: &str) -> String {
+    let mut out = String::new();
+    let mut pending_space = false;
+    for ch in raw.trim().chars() {
+        if ch.is_whitespace() {
+            pending_space = !out.is_empty();
+            continue;
+        }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        out.push(ch);
+    }
+    out
 }
 
 pub fn is_han(c: char) -> bool {
@@ -319,6 +354,29 @@ mod tests {
             normalize_confused_with("ni", off),
             normalize_confused_with("li", off)
         );
+    }
+
+    #[test]
+    fn card_key_folds_case_width_space_and_traditional() {
+        assert_eq!(
+            normalize_card_key("  PilotDeck "),
+            normalize_card_key("pilotdeck")
+        );
+        assert_eq!(
+            normalize_card_key("PILOTDECK"),
+            normalize_card_key("PilotDeck")
+        );
+        assert_eq!(
+            normalize_card_key("通富  微电"),
+            normalize_card_key("  通富 微电  ")
+        );
+        assert_eq!(
+            normalize_card_key("ＰilotDeck"),
+            normalize_card_key("pilotdeck")
+        );
+        assert_eq!(normalize_card_key("電腦"), normalize_card_key("电脑"));
+        assert_eq!(tidy_surface("  PilotDeck  "), "PilotDeck");
+        assert!(normalize_card_key("   ").is_empty());
     }
 
     #[test]

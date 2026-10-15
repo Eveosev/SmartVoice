@@ -1,5 +1,13 @@
 import { useEffect, useState } from "react";
-import { api, listenKb, type EntityCard, type ImportReport } from "../../api";
+import {
+  api,
+  duplicateMessage,
+  listenKb,
+  readCardError,
+  type DuplicateHit,
+  type EntityCard,
+  type ImportReport,
+} from "../../api";
 
 const emptyCard = (): EntityCard => ({
   id: "",
@@ -27,6 +35,7 @@ export function Dictionary() {
   const [mis, setMis] = useState("");
   const [tags, setTags] = useState("");
   const [message, setMessage] = useState<string | null>(null);
+  const [dup, setDup] = useState<DuplicateHit | null>(null);
   const [busy, setBusy] = useState(false);
 
   async function load(q = search) {
@@ -43,6 +52,41 @@ export function Dictionary() {
     });
     return () => stop();
   }, []);
+
+  useEffect(() => {
+    const name = draft.name.trim();
+    if (!name && !aliases.trim() && !mis.trim()) {
+      setDup(null);
+      return;
+    }
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      void api
+        .findDuplicateCard(draft.name, splitList(aliases), splitList(mis), draft.id || null)
+        .then((hit) => {
+          if (!cancelled) setDup(hit);
+        })
+        .catch(() => {
+          if (!cancelled) setDup(null);
+        });
+    }, 150);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [draft.name, draft.id, aliases, mis]);
+
+  async function openExisting(id: string) {
+    const known = cards.find((card) => card.id === id);
+    if (known) {
+      edit(known);
+      return;
+    }
+    const all = await api.cards("");
+    setCards(all);
+    const found = all.find((card) => card.id === id);
+    if (found) edit(found);
+  }
 
   function edit(card: EntityCard) {
     setDraft(card);
@@ -85,13 +129,23 @@ export function Dictionary() {
       };
       await api.upsertCard(card);
       setMessage(`已保存「${card.name}」`);
+      setDup(null);
       setDraft(emptyCard());
       setAliases("");
       setMis("");
       setTags("");
       await load();
     } catch (e) {
-      setMessage(String(e));
+      const parsed = readCardError(e);
+      if (parsed?.kind === "duplicate_card" || parsed?.kind === "duplicate_surface") {
+        setDup({
+          existing_id: parsed.existing_id ?? "",
+          name: parsed.name ?? "",
+          surface: parsed.surface,
+        });
+      } else {
+        setMessage(parsed?.message ?? String(e));
+      }
     } finally {
       setBusy(false);
     }
@@ -116,7 +170,7 @@ export function Dictionary() {
       const csv = await file.text();
       const report: ImportReport = await api.importCardsCsv(csv);
       setMessage(
-        `导入 新增 ${report.inserted} · 更新 ${report.updated} · 跳过 ${report.skipped}${
+        `导入 新增 ${report.created ?? report.inserted} · 合并 ${report.merged ?? report.updated} · 跳过 ${report.skipped}${
           report.errors.length ? ` · ${report.errors[0]}` : ""
         }`,
       );
@@ -158,6 +212,14 @@ export function Dictionary() {
             onChange={(e) => setDraft({ ...draft, name: e.target.value })}
           />
         </label>
+        {dup && (
+          <p className="dup" role="status">
+            {duplicateMessage(dup)}
+            <button type="button" onClick={() => void openExisting(dup.existing_id)}>
+              打开编辑
+            </button>
+          </p>
+        )}
         <label>
           别名（| 分隔）
           <input type="text" value={aliases} onChange={(e) => setAliases(e.target.value)} />
@@ -205,7 +267,11 @@ export function Dictionary() {
           </select>
         </label>
         <div className="row">
-          <button className="primary" disabled={busy || !draft.name.trim()} onClick={() => void save()}>
+          <button
+            className="primary"
+            disabled={busy || !draft.name.trim() || dup !== null}
+            onClick={() => void save()}
+          >
             保存
           </button>
           <button

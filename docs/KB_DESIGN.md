@@ -968,6 +968,7 @@ CREATE TABLE IF NOT EXISTS kb_chunk (
 | 同卡重叠 | 未写 | 同一张卡的 name/alias 重叠不记 ambiguous，只留更具体的 exact 命中。不同卡且分差 `< 0.1` 才标 ambiguous。 |
 | 表面形式最短长度 | 未写 | 索引忽略短于 2 个字符的表面形式，避免单字别名全局替换。 |
 | `rejects` | 降权 | `entity_card.rejects` 从命中次数里扣掉后再取 `ln(1+h)`。 |
-| 迁移 | retrieval_log 新列 | `schema/0002_m2.sql`：`tier/action/surface/start_off/end_off`，以及 `entity_card.project_tags/hits/rejects`。 |
+| 迁移 | retrieval_log 新列 | `schema/0002_m2.sql`：`tier/action/surface/start_off/end_off`，以及 `entity_card.project_tags/hits/rejects`。`0003_card_name_key.sql` 增加 `name_key`；打开词库时先合并同名卡，再建立 `deleted = 0` 的部分唯一索引。 |
+| 重名 | 未写 | `normalize_card_key`：NFKC、去空白、合并空白、拉丁小写、繁转简。同键拒绝 `DuplicateCard { existing_id, name }`。别名/误识撞到其他卡则 `DuplicateSurface`。CSV 同名合并别名。一键加词命中已有表面时累加 hits，不新建卡。 |
 | Hub 反馈 | 未单列 command | 额外 command：`reject_retrieval`、`undo_rewrite`。 |
 | 润色 | 可选 | `settings.llm_enabled` 默认 false。失败或超时（3s）回退到本地替换文本，不阻断粘贴。 |

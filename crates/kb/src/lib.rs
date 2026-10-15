@@ -18,13 +18,13 @@ pub use matcher::{
     CardStats, MatchHit, MatchKind, Matcher, MatcherIndex, RetrievalAction, ScoreWeights,
     ScoredHit, Tier, TierConfig, TokenConf, Window, AMB_EPS,
 };
-pub use pinyin::{metaphone_key, normalize_confused, pinyin_key};
+pub use pinyin::{metaphone_key, normalize_card_key, normalize_confused, pinyin_key, tidy_surface};
 pub use retrieval::{
     prompt_block, HotwordSet, RetrievalLogEntry, RetrievalOutcome, RetrievalPipeline,
     RetrievalResult, SessionPool, Transcript,
 };
 pub use snapshot::ContextSnapshot;
-pub use store::KbStore;
+pub use store::{DuplicateHit, KbStore};
 pub use text::{apply_rewrite, normalize_text, AlignMap, NormalizedText, RewriteOp, RewritePlan};
 
 use thiserror::Error;
@@ -39,6 +39,63 @@ pub enum KbError {
     Storage(String),
     #[error("csv: {0}")]
     Csv(String),
+    /// Another non-deleted card already uses this normalized name.
+    #[error("duplicate card {name}")]
+    DuplicateCard { existing_id: String, name: String },
+    /// A name, alias, or misrecognition already belongs to another card.
+    #[error("surface {surface} belongs to {name}")]
+    DuplicateSurface {
+        existing_id: String,
+        name: String,
+        surface: String,
+    },
+}
+
+/// Wire shape for Tauri `upsert_card` / `add_term_to_dictionary`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CardCommandError {
+    DuplicateCard {
+        existing_id: String,
+        name: String,
+    },
+    DuplicateSurface {
+        existing_id: String,
+        name: String,
+        surface: String,
+    },
+    Other {
+        message: String,
+    },
+}
+
+impl From<&KbError> for CardCommandError {
+    fn from(err: &KbError) -> Self {
+        match err {
+            KbError::DuplicateCard { existing_id, name } => Self::DuplicateCard {
+                existing_id: existing_id.clone(),
+                name: name.clone(),
+            },
+            KbError::DuplicateSurface {
+                existing_id,
+                name,
+                surface,
+            } => Self::DuplicateSurface {
+                existing_id: existing_id.clone(),
+                name: name.clone(),
+                surface: surface.clone(),
+            },
+            other => Self::Other {
+                message: other.to_string(),
+            },
+        }
+    }
+}
+
+impl From<KbError> for CardCommandError {
+    fn from(err: KbError) -> Self {
+        Self::from(&err)
+    }
 }
 
 #[cfg(test)]

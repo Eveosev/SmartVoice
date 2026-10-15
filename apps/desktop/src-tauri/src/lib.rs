@@ -6,7 +6,10 @@ use smartvoice_core::{
     KeyEventKind, Settings, APP_NAME,
 };
 use smartvoice_hotkey::{HotkeyWatcher, KeyBinding};
-use smartvoice_kb::{CardQuery, CorrectionEvent, EntityCard, ImportReport, RetrievalLogEntry};
+use smartvoice_kb::{
+    CardCommandError, CardQuery, CorrectionEvent, DuplicateHit, EntityCard, ImportReport,
+    RetrievalLogEntry,
+};
 use smartvoice_storage::HistoryRecord;
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem};
@@ -259,15 +262,41 @@ fn upsert_card(
     app: AppHandle,
     state: State<AppState>,
     card: EntityCard,
-) -> Result<EntityCard, String> {
-    let saved = state
+) -> Result<EntityCard, CardCommandError> {
+    let saved = match state.engine.lock() {
+        Ok(mut engine) => match engine.upsert_card(card) {
+            Ok(saved) => saved,
+            Err(smartvoice_core::CoreError::Kb(err)) => return Err(CardCommandError::from(err)),
+            Err(err) => {
+                return Err(CardCommandError::Other {
+                    message: err.to_string(),
+                })
+            }
+        },
+        Err(err) => {
+            return Err(CardCommandError::Other {
+                message: err.to_string(),
+            })
+        }
+    };
+    emit_kb(&app, "upsert");
+    Ok(saved)
+}
+
+#[tauri::command]
+fn find_duplicate_card(
+    state: State<AppState>,
+    name: String,
+    aliases: Vec<String>,
+    misrecognitions: Vec<String>,
+    exclude_id: Option<String>,
+) -> Result<Option<DuplicateHit>, String> {
+    state
         .engine
         .lock()
         .map_err(|e| e.to_string())?
-        .upsert_card(card)
-        .map_err(|e| e.to_string())?;
-    emit_kb(&app, "upsert");
-    Ok(saved)
+        .find_duplicate_card(&name, &aliases, &misrecognitions, exclude_id.as_deref())
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -513,6 +542,7 @@ pub fn run() {
             ensure_model,
             list_cards,
             upsert_card,
+            find_duplicate_card,
             delete_card,
             import_cards_csv,
             export_cards_csv,

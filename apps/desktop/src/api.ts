@@ -68,9 +68,25 @@ export type EntityCard = {
 
 export type ImportReport = {
   inserted: number;
+  created?: number;
+  merged?: number;
   updated: number;
   skipped: number;
   errors: string[];
+};
+
+export type DuplicateHit = {
+  existing_id: string;
+  name: string;
+  surface?: string | null;
+};
+
+export type CardCommandError = {
+  kind: "duplicate_card" | "duplicate_surface" | "other";
+  existing_id?: string;
+  name?: string;
+  surface?: string;
+  message?: string;
 };
 
 export type RetrievalLogEntry = {
@@ -164,6 +180,18 @@ export const api = {
       () => [],
     ),
   upsertCard: (card: EntityCard) => invoke<EntityCard>("upsert_card", { card }),
+  findDuplicateCard: (
+    name: string,
+    aliases: string[],
+    misrecognitions: string[],
+    excludeId?: string | null,
+  ) =>
+    invoke<DuplicateHit | null>("find_duplicate_card", {
+      name,
+      aliases,
+      misrecognitions,
+      exclude_id: excludeId ?? null,
+    }),
   deleteCard: (id: string) => invoke<void>("delete_card", { id }),
   importCardsCsv: (csv: string) => invoke<ImportReport>("import_cards_csv", { csv }),
   exportCardsCsv: () => invoke<string>("export_cards_csv"),
@@ -209,6 +237,27 @@ export async function listenState(cb: (s: UiState) => void): Promise<() => void>
   } catch {
     return () => {};
   }
+}
+
+export function readCardError(err: unknown): CardCommandError | null {
+  const value = typeof err === "string" ? tryParse(err) : err;
+  if (!value || typeof value !== "object" || !("kind" in value)) return null;
+  const kind = (value as { kind?: string }).kind;
+  if (kind !== "duplicate_card" && kind !== "duplicate_surface" && kind !== "other") return null;
+  return value as CardCommandError;
+}
+
+function tryParse(raw: string): unknown {
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+export function duplicateMessage(hit: { name: string; surface?: string | null }): string {
+  if (hit.surface) return `“${hit.surface}”已属于词条“${hit.name}”`;
+  return `已存在词条“${hit.name}”`;
 }
 
 export function sourceLabel(source?: ModelStatus["source"]): string {

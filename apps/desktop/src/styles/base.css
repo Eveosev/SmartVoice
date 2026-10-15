@@ -261,6 +261,15 @@ textarea {
   resize: vertical;
 }
 
+.dup {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 8px;
+  color: #ffcfc8;
+}
+
 .overlay-bar {
   margin: 8px;
   display: flex;

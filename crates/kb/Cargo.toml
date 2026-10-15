@@ -18,3 +18,4 @@ rusqlite.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
 zhconv = "0.4.2"
+unicode-normalization = "0.1.25"

@@ -9,7 +9,7 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 fn default_llm_base_url() -> String {
     "http://127.0.0.1:11434/v1".into()
@@ -132,6 +132,11 @@ impl Database {
                 .execute_batch(Self::schema_v2_sql())
                 .map_err(|e| StorageError::Migration(e.to_string()))?;
         }
+        if current < 3 {
+            self.conn
+                .execute_batch(Self::schema_v3_sql())
+                .map_err(|e| StorageError::Migration(e.to_string()))?;
+        }
         self.conn
             .execute(
                 "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?1)",
@@ -157,6 +162,10 @@ impl Database {
 
     pub fn schema_v2_sql() -> &'static str {
         include_str!("../schema/0002_m2.sql")
+    }
+
+    pub fn schema_v3_sql() -> &'static str {
+        include_str!("../schema/0003_card_name_key.sql")
     }
 
     pub fn insert_history(&self, rec: &HistoryRecord) -> Result<(), StorageError> {
@@ -372,7 +381,7 @@ mod tests {
             .unwrap();
         }
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version(), 2);
+        assert_eq!(db.schema_version(), 3);
         let cols: Vec<String> = {
             let mut stmt = db
                 .conn()
@@ -392,6 +401,7 @@ mod tests {
         assert!(card_cols.iter().any(|c| c == "project_tags"));
         assert!(card_cols.iter().any(|c| c == "hits"));
         assert!(card_cols.iter().any(|c| c == "rejects"));
+        assert!(card_cols.iter().any(|c| c == "name_key"));
         let _ = std::fs::remove_file(&path);
     }
 }
