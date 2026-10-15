@@ -9,9 +9,11 @@ import {
   type ModelSpec,
   type ModelStatus,
   type Phase,
+  type RetrievalLogEntry,
   type Settings,
   sourceLabel,
 } from "../../api";
+import { Dictionary } from "./Dictionary";
 
 export function Hub() {
   const [settings, setSettings] = useState<Settings | null>(null);
@@ -25,6 +27,9 @@ export function Hub() {
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [modelStatus, setModelStatus] = useState<ModelStatus | null>(null);
+  const [tab, setTab] = useState<"dictation" | "dictionary">("dictation");
+  const [logs, setLogs] = useState<Record<string, RetrievalLogEntry[]>>({});
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
 
   async function refresh() {
     const [s, h, mic, mods, ks, st] = await Promise.all([
@@ -37,6 +42,17 @@ export function Hub() {
     ]);
     setSettings(s);
     setHistory(h);
+    const pairs = await Promise.all(
+      h.slice(0, 20).map(async (item) => [item.id, await api.retrievalDebug(item.id)] as const),
+    );
+    setLogs(Object.fromEntries(pairs));
+    setDrafts((prev) => {
+      const next = { ...prev };
+      for (const item of h) {
+        if (next[item.id] === undefined) next[item.id] = item.refined_text;
+      }
+      return next;
+    });
     setMics(mic);
     setModels(mods);
     setKeys(ks);
@@ -126,7 +142,7 @@ export function Hub() {
     <main className="hub">
       <header className="hub-head">
         <div>
-          <p className="pill">M0 + M1</p>
+          <p className="pill">M2 词典</p>
           <h1>SmartVoice</h1>
           <p className="muted">
             本地听写 · 无遥测 · 仅在首次下载模型时联网
@@ -151,6 +167,26 @@ export function Hub() {
             : `模型将下载到：${modelStatus.path}`}
         </p>
       )}
+
+      <div className="tabs">
+        <button
+          className={tab === "dictation" ? "active" : ""}
+          onClick={() => setTab("dictation")}
+        >
+          听写
+        </button>
+        <button
+          className={tab === "dictionary" ? "active" : ""}
+          onClick={() => setTab("dictionary")}
+        >
+          词典
+        </button>
+      </div>
+
+      {tab === "dictionary" ? (
+        <Dictionary />
+      ) : (
+        <>
 
       {!tauri && (
         <p className="banner">当前是浏览器预览，热键 / 录音 / 转写需要 Tauri 外壳。</p>
@@ -251,6 +287,32 @@ export function Hub() {
               }
             />
           </label>
+          <label className="check">
+            <input
+              type="checkbox"
+              checked={settings.llm_enabled}
+              onChange={(e) =>
+                setSettings({ ...settings, llm_enabled: e.target.checked })
+              }
+            />
+            启用本地润色（默认关闭，失败则粘贴已替换文本）
+          </label>
+          <label>
+            润色接口（OpenAI 兼容 / Ollama）
+            <input
+              type="text"
+              value={settings.llm_base_url}
+              onChange={(e) => setSettings({ ...settings, llm_base_url: e.target.value })}
+            />
+          </label>
+          <label>
+            润色模型
+            <input
+              type="text"
+              value={settings.llm_model}
+              onChange={(e) => setSettings({ ...settings, llm_model: e.target.value })}
+            />
+          </label>
           <label>
             麦克风
             <select
@@ -283,19 +345,99 @@ export function Hub() {
           <p className="muted">还没有听写记录。转写结果只存在本机 SQLite。</p>
         ) : (
           <ul className="history">
-            {history.map((h) => (
-              <li key={h.id}>
-                <div className="meta">
-                  <span>{new Date(h.created_at * 1000).toLocaleString()}</span>
-                  <span>{h.duration_ms} ms</span>
-                  <span>{h.model ?? ""}</span>
-                </div>
-                <p>{h.transcript || "（空）"}</p>
-              </li>
-            ))}
+            {history.map((h) => {
+              const hits = (logs[h.id] ?? []).filter((row) => row.kept);
+              return (
+                <li key={h.id}>
+                  <div className="meta">
+                    <span>{new Date(h.created_at * 1000).toLocaleString()}</span>
+                    <span>{h.duration_ms} ms</span>
+                    <span>{h.model ?? ""}</span>
+                  </div>
+                  {h.transcript !== h.refined_text && (
+                    <p className="muted">原文：{h.transcript}</p>
+                  )}
+                  <textarea
+                    id={`hist-${h.id}`}
+                    value={drafts[h.id] ?? h.refined_text}
+                    onChange={(e) =>
+                      setDrafts((prev) => ({ ...prev, [h.id]: e.target.value }))
+                    }
+                  />
+                  {hits.length > 0 && (
+                    <div className="hits">
+                      {hits.map((row) => (
+                        <span key={`${row.card_id}-${row.start}`} className={`hit ${row.tier}`}>
+                          {row.surface} · {row.score.toFixed(2)} · {row.tier} · {row.action}
+                          <button
+                            disabled={busy}
+                            onClick={() =>
+                              void api.rejectRetrieval(h.id, row.card_id).then(() => refresh())
+                            }
+                          >
+                            拒绝
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                  <div className="row">
+                    <button
+                      className="primary"
+                      disabled={busy}
+                      onClick={() =>
+                        void api
+                          .updateHistoryText(h.id, drafts[h.id] ?? h.refined_text)
+                          .then((ev) => {
+                            setMessage(ev ? `已学习 ${ev.wrong} → ${ev.right}（${ev.status}）` : "没有改动");
+                            return refresh();
+                          })
+                          .catch((e) => setMessage(String(e)))
+                      }
+                    >
+                      保存修改
+                    </button>
+                    <button
+                      disabled={busy}
+                      onClick={() => {
+                        const el = document.getElementById(`hist-${h.id}`) as HTMLTextAreaElement | null;
+                        const selected = el
+                          ? el.value.slice(el.selectionStart, el.selectionEnd).trim()
+                          : "";
+                        const surface = selected || (drafts[h.id] ?? h.refined_text).trim();
+                        void api
+                          .addTerm(surface)
+                          .then(() => {
+                            setMessage(`已加入词典：${surface}`);
+                            setTab("dictionary");
+                          })
+                          .catch((e) => setMessage(String(e)));
+                      }}
+                    >
+                      加入词典
+                    </button>
+                    {h.transcript !== h.refined_text && (
+                      <button
+                        disabled={busy}
+                        onClick={() =>
+                          void api
+                            .undoRewrite(h.id)
+                            .then(() => refresh())
+                            .catch((e) => setMessage(String(e)))
+                        }
+                      >
+                        撤销替换
+                      </button>
+                    )}
+                  </div>
+                </li>
+              );
+            })}
           </ul>
         )}
       </article>
+        </>
+      )}
     </main>
   );
 }

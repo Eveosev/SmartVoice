@@ -9,7 +9,15 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 3;
+
+fn default_llm_base_url() -> String {
+    "http://127.0.0.1:11434/v1".into()
+}
+
+fn default_llm_model() -> String {
+    "qwen2.5:3b".into()
+}
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -45,6 +53,14 @@ pub struct AppSettings {
     /// Optional extra search directory for ggml weights (not the download dest).
     #[serde(default)]
     pub models_dir: Option<String>,
+    /// Local polish. Off by default; dictation never calls the network unless this is true.
+    #[serde(default)]
+    pub llm_enabled: bool,
+    /// OpenAI-compatible base URL. Ollama's default is `http://127.0.0.1:11434/v1`.
+    #[serde(default = "default_llm_base_url")]
+    pub llm_base_url: String,
+    #[serde(default = "default_llm_model")]
+    pub llm_model: String,
 }
 
 impl Default for AppSettings {
@@ -56,6 +72,9 @@ impl Default for AppSettings {
             mic_device_id: None,
             language: Some("zh".into()),
             models_dir: None,
+            llm_enabled: false,
+            llm_base_url: default_llm_base_url(),
+            llm_model: default_llm_model(),
         }
     }
 }
@@ -102,9 +121,22 @@ impl Database {
     }
 
     pub fn migrate(&mut self) -> Result<(), StorageError> {
-        self.conn
-            .execute_batch(Self::schema_sql())
-            .map_err(|e| StorageError::Migration(e.to_string()))?;
+        let current = read_schema_version(&self.conn);
+        if current < 1 {
+            self.conn
+                .execute_batch(Self::schema_sql())
+                .map_err(|e| StorageError::Migration(e.to_string()))?;
+        }
+        if current < 2 {
+            self.conn
+                .execute_batch(Self::schema_v2_sql())
+                .map_err(|e| StorageError::Migration(e.to_string()))?;
+        }
+        if current < 3 {
+            self.conn
+                .execute_batch(Self::schema_v3_sql())
+                .map_err(|e| StorageError::Migration(e.to_string()))?;
+        }
         self.conn
             .execute(
                 "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?1)",
@@ -115,12 +147,25 @@ impl Database {
         Ok(())
     }
 
+    /// Borrow the connection so `smartvoice-kb` can run card SQL without a crate cycle.
+    pub fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
     pub fn schema_version(&self) -> u32 {
         self.version
     }
 
     pub fn schema_sql() -> &'static str {
         include_str!("../schema/0001_init.sql")
+    }
+
+    pub fn schema_v2_sql() -> &'static str {
+        include_str!("../schema/0002_m2.sql")
+    }
+
+    pub fn schema_v3_sql() -> &'static str {
+        include_str!("../schema/0003_card_name_key.sql")
     }
 
     pub fn insert_history(&self, rec: &HistoryRecord) -> Result<(), StorageError> {
@@ -172,6 +217,84 @@ impl Database {
         }
         Ok(out)
     }
+
+    pub fn get_history(&self, id: &str) -> Result<Option<HistoryRecord>, StorageError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, mode, transcript, refined_text, duration_ms, audio_path, model, created_at
+                 FROM history WHERE id = ?1",
+            )
+            .map_err(|e| StorageError::Db(e.to_string()))?;
+        let mut rows = stmt
+            .query(params![id])
+            .map_err(|e| StorageError::Db(e.to_string()))?;
+        if let Some(row) = rows.next().map_err(|e| StorageError::Db(e.to_string()))? {
+            Ok(Some(HistoryRecord {
+                id: row.get(0).map_err(|e| StorageError::Db(e.to_string()))?,
+                mode: row.get(1).map_err(|e| StorageError::Db(e.to_string()))?,
+                transcript: row.get(2).map_err(|e| StorageError::Db(e.to_string()))?,
+                refined_text: row.get(3).map_err(|e| StorageError::Db(e.to_string()))?,
+                duration_ms: row
+                    .get::<_, i64>(4)
+                    .map_err(|e| StorageError::Db(e.to_string()))?
+                    as u64,
+                audio_path: row.get(5).map_err(|e| StorageError::Db(e.to_string()))?,
+                model: row.get(6).map_err(|e| StorageError::Db(e.to_string()))?,
+                created_at: row.get(7).map_err(|e| StorageError::Db(e.to_string()))?,
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn update_refined_text(&self, id: &str, refined: &str) -> Result<bool, StorageError> {
+        let n = self
+            .conn
+            .execute(
+                "UPDATE history SET refined_text = ?1 WHERE id = ?2",
+                params![refined, id],
+            )
+            .map_err(|e| StorageError::Db(e.to_string()))?;
+        Ok(n > 0)
+    }
+
+    pub fn insert_edit(
+        &self,
+        history_id: &str,
+        original: &str,
+        edited: &str,
+        created_at: i64,
+    ) -> Result<(), StorageError> {
+        self.conn
+            .execute(
+                "INSERT INTO edits (history_id, original, edited, created_at) VALUES (?1, ?2, ?3, ?4)",
+                params![history_id, original, edited, created_at],
+            )
+            .map_err(|e| StorageError::Db(e.to_string()))?;
+        Ok(())
+    }
+}
+
+fn read_schema_version(conn: &Connection) -> u32 {
+    let exists: bool = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta'",
+            [],
+            |_| Ok(true),
+        )
+        .unwrap_or(false);
+    if !exists {
+        return 0;
+    }
+    conn.query_row(
+        "SELECT value FROM meta WHERE key = 'schema_version'",
+        [],
+        |row| row.get::<_, String>(0),
+    )
+    .ok()
+    .and_then(|s| s.parse().ok())
+    .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -220,6 +343,65 @@ mod tests {
         assert_eq!(loaded.model_id, "whisper-tiny");
         assert_eq!(loaded.language.as_deref(), Some("zh"));
         assert_eq!(loaded.models_dir.as_deref(), Some("/tmp/sv-models"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn old_settings_json_defaults_llm_off() {
+        let path =
+            std::env::temp_dir().join(format!("sv-settings-old-{}.json", std::process::id()));
+        std::fs::write(
+            &path,
+            r#"{"hotkey":"F8","hold_to_talk":true,"model_id":"whisper-tiny","mic_device_id":null,"language":"zh","models_dir":null}"#,
+        )
+        .unwrap();
+        let loaded = AppSettings::load(&path);
+        assert!(!loaded.llm_enabled);
+        assert_eq!(loaded.llm_base_url, "http://127.0.0.1:11434/v1");
+        assert_eq!(loaded.llm_model, "qwen2.5:3b");
+        assert_eq!(loaded.hotkey, "F8");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn upgrades_v1_schema() {
+        let path = std::env::temp_dir().join(format!(
+            "sv-db-upgrade-{}-{}.db",
+            std::process::id(),
+            SCHEMA_VERSION
+        ));
+        let _ = std::fs::remove_file(&path);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(Database::schema_sql()).unwrap();
+            conn.execute(
+                "INSERT INTO meta(key, value) VALUES ('schema_version', '1')",
+                [],
+            )
+            .unwrap();
+        }
+        let db = Database::open(&path).unwrap();
+        assert_eq!(db.schema_version(), 3);
+        let cols: Vec<String> = {
+            let mut stmt = db
+                .conn()
+                .prepare("PRAGMA table_info(retrieval_log)")
+                .unwrap();
+            let rows = stmt.query_map([], |row| row.get::<_, String>(1)).unwrap();
+            rows.map(|r| r.unwrap()).collect()
+        };
+        assert!(cols.iter().any(|c| c == "tier"));
+        assert!(cols.iter().any(|c| c == "action"));
+        assert!(cols.iter().any(|c| c == "surface"));
+        let card_cols: Vec<String> = {
+            let mut stmt = db.conn().prepare("PRAGMA table_info(entity_card)").unwrap();
+            let rows = stmt.query_map([], |row| row.get::<_, String>(1)).unwrap();
+            rows.map(|r| r.unwrap()).collect()
+        };
+        assert!(card_cols.iter().any(|c| c == "project_tags"));
+        assert!(card_cols.iter().any(|c| c == "hits"));
+        assert!(card_cols.iter().any(|c| c == "rejects"));
+        assert!(card_cols.iter().any(|c| c == "name_key"));
         let _ = std::fs::remove_file(&path);
     }
 }

@@ -11,6 +11,9 @@ export type Settings = {
   mic_device_id: string | null;
   language: string | null;
   models_dir: string | null;
+  llm_enabled: boolean;
+  llm_base_url: string;
+  llm_model: string;
 };
 
 export type HistoryRecord = {
@@ -39,6 +42,75 @@ export type UiState = {
   last_text: string | null;
   error: string | null;
   hotkey_ok: boolean;
+  applied_cards?: string[];
+};
+
+export type Alias = {
+  surface: string;
+  kind: string;
+  pinyin_key: string | null;
+  source: string;
+  hits?: number;
+};
+
+export type EntityCard = {
+  id: string;
+  name: string;
+  aliases: Alias[];
+  description: string;
+  project_tags: string[];
+  lang: string | null;
+  links: string[];
+  privacy_scope: "global" | "project_only" | "never_cloud";
+  created_at?: number;
+  updated_at?: number;
+};
+
+export type ImportReport = {
+  inserted: number;
+  created?: number;
+  merged?: number;
+  updated: number;
+  skipped: number;
+  errors: string[];
+};
+
+export type DuplicateHit = {
+  existing_id: string;
+  name: string;
+  surface?: string | null;
+};
+
+export type CardCommandError = {
+  kind: "duplicate_card" | "duplicate_surface" | "other";
+  existing_id?: string;
+  name?: string;
+  surface?: string;
+  message?: string;
+};
+
+export type RetrievalLogEntry = {
+  history_id: string;
+  phase: number;
+  card_id: string;
+  score: number;
+  tier: string;
+  kept: boolean;
+  action: string;
+  surface: string;
+  start: number;
+  end: number;
+  created_at: number;
+};
+
+export type CorrectionEvent = {
+  id: number | null;
+  history_id: string;
+  wrong: string;
+  right: string;
+  card_id: string | null;
+  status: string;
+  created_at: number;
 };
 
 const fallbackSettings: Settings = {
@@ -48,11 +120,21 @@ const fallbackSettings: Settings = {
   mic_device_id: null,
   language: "zh",
   models_dir: null,
+  llm_enabled: false,
+  llm_base_url: "http://127.0.0.1:11434/v1",
+  llm_model: "qwen2.5:3b",
 };
 
 async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
-  const mod = await import("@tauri-apps/api/core");
-  return mod.invoke<T>(cmd, args);
+  try {
+    const mod = await import("@tauri-apps/api/core");
+    return await mod.invoke<T>(cmd, args);
+  } catch (err) {
+    if (err instanceof TypeError && String(err).includes("invoke")) {
+      throw new Error("需要在 SmartVoice 桌面应用里操作");
+    }
+    throw err;
+  }
 }
 
 export async function inTauri(): Promise<boolean> {
@@ -89,13 +171,61 @@ export const api = {
         last_text: null,
         error: null,
         hotkey_ok: false,
+        applied_cards: [],
       }),
     ),
   modelStatus: () => invoke<ModelStatus>("model_status"),
+  cards: (search?: string) =>
+    invoke<EntityCard[]>("list_cards", { search: search || null, project_id: null, limit: 200 }).catch(
+      () => [],
+    ),
+  upsertCard: (card: EntityCard) => invoke<EntityCard>("upsert_card", { card }),
+  findDuplicateCard: (
+    name: string,
+    aliases: string[],
+    misrecognitions: string[],
+    excludeId?: string | null,
+  ) =>
+    invoke<DuplicateHit | null>("find_duplicate_card", {
+      name,
+      aliases,
+      misrecognitions,
+      exclude_id: excludeId ?? null,
+    }),
+  deleteCard: (id: string) => invoke<void>("delete_card", { id }),
+  importCardsCsv: (csv: string) => invoke<ImportReport>("import_cards_csv", { csv }),
+  exportCardsCsv: () => invoke<string>("export_cards_csv"),
+  updateHistoryText: (historyId: string, newText: string) =>
+    invoke<CorrectionEvent | null>("update_history_text", {
+      history_id: historyId,
+      new_text: newText,
+    }),
+  addTerm: (surface: string, cardId?: string) =>
+    invoke<EntityCard>("add_term_to_dictionary", {
+      surface,
+      card_id: cardId ?? null,
+    }),
+  retrievalDebug: (historyId: string) =>
+    invoke<RetrievalLogEntry[]>("retrieval_debug", { history_id: historyId }).catch(() => []),
+  rejectRetrieval: (historyId: string, cardId: string) =>
+    invoke<void>("reject_retrieval", { history_id: historyId, card_id: cardId }),
+  undoRewrite: (historyId: string) => invoke<void>("undo_rewrite", { history_id: historyId }),
   begin: () => invoke<void>("begin_dictation"),
   finish: () => invoke<unknown>("finish_dictation"),
   ensureModel: () => invoke<ModelStatus>("ensure_model"),
 };
+
+export async function listenKb(cb: (reason: string) => void): Promise<() => void> {
+  try {
+    const { listen } = await import("@tauri-apps/api/event");
+    const un = await listen<{ reason: string }>("kb-changed", (e) => cb(e.payload.reason));
+    return () => {
+      un();
+    };
+  } catch {
+    return () => {};
+  }
+}
 
 export async function listenState(cb: (s: UiState) => void): Promise<() => void> {
   try {
@@ -107,6 +237,27 @@ export async function listenState(cb: (s: UiState) => void): Promise<() => void>
   } catch {
     return () => {};
   }
+}
+
+export function readCardError(err: unknown): CardCommandError | null {
+  const value = typeof err === "string" ? tryParse(err) : err;
+  if (!value || typeof value !== "object" || !("kind" in value)) return null;
+  const kind = (value as { kind?: string }).kind;
+  if (kind !== "duplicate_card" && kind !== "duplicate_surface" && kind !== "other") return null;
+  return value as CardCommandError;
+}
+
+function tryParse(raw: string): unknown {
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+export function duplicateMessage(hit: { name: string; surface?: string | null }): string {
+  if (hit.surface) return `“${hit.surface}”已属于词条“${hit.name}”`;
+  return `已存在词条“${hit.name}”`;
 }
 
 export function sourceLabel(source?: ModelStatus["source"]): string {

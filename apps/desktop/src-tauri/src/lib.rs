@@ -6,6 +6,10 @@ use smartvoice_core::{
     KeyEventKind, Settings, APP_NAME,
 };
 use smartvoice_hotkey::{HotkeyWatcher, KeyBinding};
+use smartvoice_kb::{
+    CardCommandError, CardQuery, CorrectionEvent, DuplicateHit, EntityCard, ImportReport,
+    RetrievalLogEntry,
+};
 use smartvoice_storage::HistoryRecord;
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem};
@@ -23,18 +27,34 @@ struct UiState {
     last_text: Option<String>,
     error: Option<String>,
     hotkey_ok: bool,
+    #[serde(default)]
+    applied_cards: Vec<String>,
+}
+
+fn ui(
+    phase: DictationPhase,
+    last_text: Option<String>,
+    error: Option<String>,
+    hotkey_ok: bool,
+) -> UiState {
+    UiState {
+        phase,
+        last_text,
+        error,
+        hotkey_ok,
+        applied_cards: Vec::new(),
+    }
+}
+
+fn emit_kb(app: &AppHandle, reason: &str) {
+    let _ = app.emit("kb-changed", serde_json::json!({ "reason": reason }));
 }
 
 fn emit_state(app: &AppHandle, extra: Option<UiState>) {
     let state = extra.unwrap_or_else(|| {
         let guard = app.state::<AppState>();
         let engine = guard.engine.lock().expect("engine lock");
-        UiState {
-            phase: engine.phase(),
-            last_text: None,
-            error: None,
-            hotkey_ok: HotkeyWatcher::probe().is_ok(),
-        }
+        ui(engine.phase(), None, None, HotkeyWatcher::probe().is_ok())
     });
     let _ = app.emit("dictation-state", state);
     if let Some(overlay) = app.get_webview_window("overlay") {
@@ -49,12 +69,12 @@ fn begin_locked(app: &AppHandle) -> Result<(), String> {
     drop(engine);
     emit_state(
         app,
-        Some(UiState {
-            phase: DictationPhase::Recording,
-            last_text: None,
-            error: None,
-            hotkey_ok: HotkeyWatcher::probe().is_ok(),
-        }),
+        Some(ui(
+            DictationPhase::Recording,
+            None,
+            None,
+            HotkeyWatcher::probe().is_ok(),
+        )),
     );
     Ok(())
 }
@@ -62,12 +82,12 @@ fn begin_locked(app: &AppHandle) -> Result<(), String> {
 fn finish_locked(app: &AppHandle) -> Result<DictationOutcome, String> {
     emit_state(
         app,
-        Some(UiState {
-            phase: DictationPhase::Transcribing,
-            last_text: None,
-            error: None,
-            hotkey_ok: HotkeyWatcher::probe().is_ok(),
-        }),
+        Some(ui(
+            DictationPhase::Transcribing,
+            None,
+            None,
+            HotkeyWatcher::probe().is_ok(),
+        )),
     );
     let state = app.state::<AppState>();
     let mut engine = state.engine.lock().map_err(|e| e.to_string())?;
@@ -76,29 +96,42 @@ fn finish_locked(app: &AppHandle) -> Result<DictationOutcome, String> {
         .finish_dictation(move |received, total| {
             let _ = app_clone.emit(
                 "dictation-state",
-                UiState {
-                    phase: DictationPhase::Downloading { received, total },
-                    last_text: None,
-                    error: None,
-                    hotkey_ok: true,
-                },
+                ui(
+                    DictationPhase::Downloading { received, total },
+                    None,
+                    None,
+                    true,
+                ),
             );
         })
         .map_err(|e| e.to_string())?;
+    let history_id = out.record.id.clone();
     drop(engine);
+    let applied_cards = app
+        .state::<AppState>()
+        .engine
+        .lock()
+        .ok()
+        .and_then(|engine| engine.retrieval_debug(&history_id).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|row| row.action == "rewrite" || row.action == "inject")
+        .map(|row| row.surface)
+        .collect();
     emit_state(
         app,
         Some(UiState {
             phase: DictationPhase::Idle,
-            last_text: Some(out.record.transcript.clone()),
+            last_text: Some(out.record.refined_text.clone()),
             error: None,
             hotkey_ok: HotkeyWatcher::probe().is_ok(),
+            applied_cards,
         }),
     );
     Ok(out)
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 fn get_settings(state: State<AppState>) -> Result<Settings, String> {
     Ok(state
         .engine
@@ -108,7 +141,7 @@ fn get_settings(state: State<AppState>) -> Result<Settings, String> {
         .clone())
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 fn save_settings(state: State<AppState>, settings: Settings) -> Result<(), String> {
     let mut engine = state.engine.lock().map_err(|e| e.to_string())?;
     engine.save_settings(settings).map_err(|e| e.to_string())?;
@@ -120,7 +153,7 @@ fn save_settings(state: State<AppState>, settings: Settings) -> Result<(), Strin
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 fn list_history(state: State<AppState>) -> Result<Vec<HistoryRecord>, String> {
     state
         .engine
@@ -130,7 +163,7 @@ fn list_history(state: State<AppState>) -> Result<Vec<HistoryRecord>, String> {
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 fn list_mics(state: State<AppState>) -> Result<Vec<smartvoice_audio::AudioDeviceInfo>, String> {
     state
         .engine
@@ -140,28 +173,28 @@ fn list_mics(state: State<AppState>) -> Result<Vec<smartvoice_audio::AudioDevice
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 fn list_models() -> Vec<smartvoice_asr::ModelSpec> {
     Engine::list_models()
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 fn list_hotkeys() -> Vec<String> {
     known_key_names().iter().map(|s| (*s).to_string()).collect()
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 fn get_phase(state: State<AppState>) -> Result<UiState, String> {
     let engine = state.engine.lock().map_err(|e| e.to_string())?;
-    Ok(UiState {
-        phase: engine.phase(),
-        last_text: None,
-        error: None,
-        hotkey_ok: HotkeyWatcher::probe().is_ok(),
-    })
+    Ok(ui(
+        engine.phase(),
+        None,
+        None,
+        HotkeyWatcher::probe().is_ok(),
+    ))
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 fn model_status(state: State<AppState>) -> Result<smartvoice_asr::ModelStatus, String> {
     state
         .engine
@@ -171,17 +204,17 @@ fn model_status(state: State<AppState>) -> Result<smartvoice_asr::ModelStatus, S
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 fn begin_dictation(app: AppHandle) -> Result<(), String> {
     begin_locked(&app)
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 fn finish_dictation(app: AppHandle) -> Result<DictationOutcome, String> {
     finish_locked(&app)
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 fn ensure_model(
     app: AppHandle,
     state: State<AppState>,
@@ -192,19 +225,197 @@ fn ensure_model(
         .ensure_model(move |received, total| {
             let _ = handle.emit(
                 "dictation-state",
-                UiState {
-                    phase: DictationPhase::Downloading { received, total },
-                    last_text: None,
-                    error: None,
-                    hotkey_ok: true,
-                },
+                ui(
+                    DictationPhase::Downloading { received, total },
+                    None,
+                    None,
+                    true,
+                ),
             );
         })
         .map_err(|e| e.to_string())?;
     engine.model_status().map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
+fn list_cards(
+    state: State<AppState>,
+    search: Option<String>,
+    project_id: Option<String>,
+    limit: Option<u32>,
+) -> Result<Vec<EntityCard>, String> {
+    state
+        .engine
+        .lock()
+        .map_err(|e| e.to_string())?
+        .list_cards(CardQuery {
+            search,
+            project_id,
+            include_deleted: false,
+            limit: limit.unwrap_or(200),
+        })
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn upsert_card(
+    app: AppHandle,
+    state: State<AppState>,
+    card: EntityCard,
+) -> Result<EntityCard, CardCommandError> {
+    let saved = match state.engine.lock() {
+        Ok(mut engine) => match engine.upsert_card(card) {
+            Ok(saved) => saved,
+            Err(smartvoice_core::CoreError::Kb(err)) => return Err(CardCommandError::from(err)),
+            Err(err) => {
+                return Err(CardCommandError::Other {
+                    message: err.to_string(),
+                })
+            }
+        },
+        Err(err) => {
+            return Err(CardCommandError::Other {
+                message: err.to_string(),
+            })
+        }
+    };
+    emit_kb(&app, "upsert");
+    Ok(saved)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn find_duplicate_card(
+    state: State<AppState>,
+    name: String,
+    aliases: Vec<String>,
+    misrecognitions: Vec<String>,
+    exclude_id: Option<String>,
+) -> Result<Option<DuplicateHit>, String> {
+    state
+        .engine
+        .lock()
+        .map_err(|e| e.to_string())?
+        .find_duplicate_card(&name, &aliases, &misrecognitions, exclude_id.as_deref())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn delete_card(app: AppHandle, state: State<AppState>, id: String) -> Result<(), String> {
+    state
+        .engine
+        .lock()
+        .map_err(|e| e.to_string())?
+        .delete_card(&id)
+        .map_err(|e| e.to_string())?;
+    emit_kb(&app, "delete");
+    Ok(())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn import_cards_csv(
+    app: AppHandle,
+    state: State<AppState>,
+    csv: String,
+) -> Result<ImportReport, String> {
+    let report = state
+        .engine
+        .lock()
+        .map_err(|e| e.to_string())?
+        .import_cards_csv(&csv)
+        .map_err(|e| e.to_string())?;
+    emit_kb(&app, "import");
+    Ok(report)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn export_cards_csv(state: State<AppState>) -> Result<String, String> {
+    state
+        .engine
+        .lock()
+        .map_err(|e| e.to_string())?
+        .export_cards_csv()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn update_history_text(
+    app: AppHandle,
+    state: State<AppState>,
+    history_id: String,
+    new_text: String,
+) -> Result<Option<CorrectionEvent>, String> {
+    let ev = state
+        .engine
+        .lock()
+        .map_err(|e| e.to_string())?
+        .update_history_text(&history_id, &new_text)
+        .map_err(|e| e.to_string())?;
+    if ev.is_some() {
+        emit_kb(&app, "learn");
+    }
+    Ok(ev)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn add_term_to_dictionary(
+    app: AppHandle,
+    state: State<AppState>,
+    surface: String,
+    card_id: Option<String>,
+) -> Result<EntityCard, String> {
+    let card = state
+        .engine
+        .lock()
+        .map_err(|e| e.to_string())?
+        .add_term_to_dictionary(&surface, card_id.as_deref())
+        .map_err(|e| e.to_string())?;
+    emit_kb(&app, "upsert");
+    Ok(card)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn retrieval_debug(
+    state: State<AppState>,
+    history_id: String,
+) -> Result<Vec<RetrievalLogEntry>, String> {
+    state
+        .engine
+        .lock()
+        .map_err(|e| e.to_string())?
+        .retrieval_debug(&history_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn reject_retrieval(
+    app: AppHandle,
+    state: State<AppState>,
+    history_id: String,
+    card_id: String,
+) -> Result<(), String> {
+    state
+        .engine
+        .lock()
+        .map_err(|e| e.to_string())?
+        .reject_retrieval(&history_id, &card_id)
+        .map_err(|e| e.to_string())?;
+    emit_kb(&app, "learn");
+    Ok(())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn undo_rewrite(app: AppHandle, state: State<AppState>, history_id: String) -> Result<(), String> {
+    state
+        .engine
+        .lock()
+        .map_err(|e| e.to_string())?
+        .undo_rewrite(&history_id)
+        .map_err(|e| e.to_string())?;
+    emit_kb(&app, "learn");
+    Ok(())
+}
+
+#[tauri::command(rename_all = "snake_case")]
 fn app_info() -> serde_json::Value {
     serde_json::json!({
         "name": APP_NAME,
@@ -269,6 +480,8 @@ fn setup_hotkeys(app: &AppHandle) {
                 if event.action != HotkeyAction::Dictation {
                     continue;
                 }
+                // The tap callback only enqueues. Capture, ASR, KB, and paste run here,
+                // off the hotkey thread, and this path does not call TSM / HIToolbox.
                 match event.kind {
                     KeyEventKind::Press => {
                         let _ = begin_locked(&handle);
@@ -327,6 +540,17 @@ pub fn run() {
             begin_dictation,
             finish_dictation,
             ensure_model,
+            list_cards,
+            upsert_card,
+            find_duplicate_card,
+            delete_card,
+            import_cards_csv,
+            export_cards_csv,
+            update_history_text,
+            add_term_to_dictionary,
+            retrieval_debug,
+            reject_retrieval,
+            undo_rewrite,
             app_info
         ])
         .run(tauri::generate_context!())

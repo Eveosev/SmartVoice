@@ -1,0 +1,7 @@
+{"id":"tfme-mis","text":"明天和通付微电开会","entities":[{"name":"通富微电"}]}
+{"id":"tfme-alias","text":"通富发布了财报","entities":[{"name":"通富微电"}]}
+{"id":"tfme-en","text":"看一下 TFME 的走势","entities":[{"name":"通富微电"}]}
+{"id":"pilot","text":"打开 PilotDeck 的设置","entities":[{"name":"PilotDeck"}]}
+{"id":"mixed","text":"在 PilotDeck 里搜通付微电","entities":[{"name":"PilotDeck"},{"name":"通富微电"}]}
+{"id":"none","text":"今天天气不错","entities":[]}
+{"id":"pinyin-mid","text":"联系通付伟电","entities":[{"name":"通富微电"}],"expect_rewrite":false,"project_id":"投研"}

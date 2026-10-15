@@ -2,8 +2,12 @@
 //!
 //! Prompts live in `/prompts` and are authored by this project (clean-room).
 //! Compatible with OpenAI `/v1/chat/completions` and Ollama.
+//! Polish is opt-in: callers invoke [`OpenAiCompatibleBackend::polish`] only when the user enables it.
+
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use smartvoice_kb::EntityCard;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -43,10 +47,27 @@ pub trait LlmBackend: Send + Sync {
     fn complete(&self, req: &LlmRequest) -> Result<LlmResponse, LlmError>;
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PolishRequest {
+    /// Transcript after local high-confidence rewrite.
+    pub transcript: String,
+    /// Mid-tier cards, at most 5.
+    pub entity_cards: Vec<EntityCard>,
+    pub system_prompt: String,
+    pub extra_context: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PolishResponse {
+    pub text: String,
+    pub model: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct OpenAiCompatibleBackend {
     pub base_url: String,
     pub model: String,
+    pub timeout: Duration,
 }
 
 impl Default for OpenAiCompatibleBackend {
@@ -54,18 +75,153 @@ impl Default for OpenAiCompatibleBackend {
         Self {
             base_url: "http://127.0.0.1:11434/v1".into(),
             model: "qwen2.5:3b".into(),
+            timeout: Duration::from_secs(3),
         }
+    }
+}
+
+impl OpenAiCompatibleBackend {
+    pub fn chat_url(&self) -> String {
+        format!("{}/chat/completions", self.base_url.trim_end_matches('/'))
+    }
+
+    /// OpenAI-compatible chat completion. Errors (timeout, connection, bad JSON) are returned
+    /// so the engine can paste the already-rewritten transcript.
+    pub fn polish(&self, req: &PolishRequest) -> Result<PolishResponse, LlmError> {
+        let user = match &req.extra_context {
+            Some(ctx) if !ctx.trim().is_empty() => {
+                format!("{}\n\n[周围文本]\n{}", req.transcript, ctx.trim())
+            }
+            _ => req.transcript.clone(),
+        };
+        let body = serde_json::json!({
+            "model": self.model,
+            "temperature": 0.2,
+            "messages": [
+                {"role": "system", "content": req.system_prompt},
+                {"role": "user", "content": user}
+            ]
+        });
+        let agent = ureq::AgentBuilder::new().timeout(self.timeout).build();
+        let response = agent
+            .post(&self.chat_url())
+            .set("Content-Type", "application/json")
+            .send_string(&body.to_string())
+            .map_err(|e| LlmError::Request(e.to_string()))?;
+        let text = response
+            .into_string()
+            .map_err(|e| LlmError::Request(e.to_string()))?;
+        let value: serde_json::Value =
+            serde_json::from_str(&text).map_err(|e| LlmError::Request(e.to_string()))?;
+        let content = value["choices"][0]["message"]["content"]
+            .as_str()
+            .ok_or_else(|| LlmError::Request("missing choices[0].message.content".into()))?
+            .trim()
+            .to_string();
+        let model = value["model"]
+            .as_str()
+            .unwrap_or(self.model.as_str())
+            .to_string();
+        Ok(PolishResponse {
+            text: content,
+            model,
+        })
     }
 }
 
 impl LlmBackend for OpenAiCompatibleBackend {
     fn complete(&self, req: &LlmRequest) -> Result<LlmResponse, LlmError> {
-        // Placeholder: echo transcript so the pipeline can be wired in tests.
+        // Offline echo. The engine calls `polish` only when LLM settings are enabled.
         Ok(LlmResponse {
             text: req.transcript.clone(),
             model: self.model.clone(),
         })
     }
+}
+
+/// True when the endpoint is not a loopback address, so `never_cloud` cards must stay local.
+pub fn llm_is_cloud(base_url: &str) -> bool {
+    let u = base_url.trim().to_ascii_lowercase();
+    if u.is_empty() {
+        return false;
+    }
+    !(u.contains("127.0.0.1") || u.contains("localhost") || u.contains("[::1]"))
+}
+
+pub fn polish_system(prompt_block: &str) -> String {
+    let mut s = builtin_prompt(LlmMode::Polish).trim().to_string();
+    if !prompt_block.trim().is_empty() {
+        s.push_str("\n\n");
+        s.push_str(prompt_block.trim());
+    }
+    s
+}
+
+/// Drop polish output that leaks a card description or invents a new proper noun.
+/// On failure the caller keeps `before` (the locally rewritten transcript).
+pub fn validate_polish(before: &str, after: &str, cards: &[EntityCard]) -> String {
+    let after = after.trim();
+    if after.is_empty() {
+        return before.to_string();
+    }
+    let before_len = before.chars().count();
+    let after_len = after.chars().count();
+    if after_len > before_len.saturating_mul(2).saturating_add(32) {
+        return before.to_string();
+    }
+    for card in cards {
+        let desc = card.description.trim();
+        if desc.chars().count() >= 6 && after.contains(desc) && !before.contains(desc) {
+            return before.to_string();
+        }
+    }
+    if invented_proper_noun(before, after, cards) {
+        return before.to_string();
+    }
+    after.to_string()
+}
+
+fn invented_proper_noun(before: &str, after: &str, cards: &[EntityCard]) -> bool {
+    let before_l = before.to_lowercase();
+    let mut token = String::new();
+    for ch in after.chars() {
+        if ch.is_ascii_alphanumeric() {
+            token.push(ch);
+            continue;
+        }
+        if bad_token(&token, &before_l, cards) {
+            return true;
+        }
+        token.clear();
+    }
+    bad_token(&token, &before_l, cards)
+}
+
+fn bad_token(token: &str, before_l: &str, cards: &[EntityCard]) -> bool {
+    if token.len() < 3 {
+        return false;
+    }
+    let Some(first) = token.chars().next() else {
+        return false;
+    };
+    if !first.is_ascii_uppercase() {
+        return false;
+    }
+    let lower = token.to_lowercase();
+    if before_l.contains(&lower) {
+        return false;
+    }
+    for card in cards {
+        if card.name.to_lowercase().contains(&lower) {
+            return false;
+        }
+        for alias in &card.aliases {
+            if alias.surface.to_lowercase().contains(&lower) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 #[derive(Debug, Clone)]
@@ -120,5 +276,52 @@ mod tests {
             .unwrap();
         assert_eq!(out.text, "hello");
         assert!(!builtin_prompt(LlmMode::Polish).is_empty());
+        assert!(!OpenAiCompatibleBackend::default().base_url.is_empty());
+    }
+
+    #[test]
+    fn validate_rejects_description_leak_and_new_names() {
+        let card = smartvoice_kb::EntityCard {
+            description: "半导体封测公司总部".into(),
+            ..smartvoice_kb::EntityCard::new("tf", "通富微电")
+        };
+        let before = "明天和通富微电开会";
+        let leaked = "明天和通富微电开会。半导体封测公司总部。";
+        assert_eq!(
+            validate_polish(before, leaked, std::slice::from_ref(&card)),
+            before
+        );
+        let invented = "明天和通富微电开会 AcmeCorp";
+        assert_eq!(
+            validate_polish(before, invented, std::slice::from_ref(&card)),
+            before
+        );
+        let ok = "明天和通富微电开会。";
+        assert_eq!(validate_polish(before, ok, std::slice::from_ref(&card)), ok);
+    }
+
+    #[test]
+    fn cloud_detection_treats_ollama_as_local() {
+        assert!(!llm_is_cloud("http://127.0.0.1:11434/v1"));
+        assert!(!llm_is_cloud("http://localhost:11434/v1"));
+        assert!(llm_is_cloud("https://api.openai.com/v1"));
+    }
+
+    #[test]
+    fn polish_failure_is_an_error() {
+        let llm = OpenAiCompatibleBackend {
+            base_url: "http://127.0.0.1:1/v1".into(),
+            model: "qwen2.5:3b".into(),
+            timeout: Duration::from_millis(200),
+        };
+        let err = llm
+            .polish(&PolishRequest {
+                transcript: "你好".into(),
+                entity_cards: vec![],
+                system_prompt: "只输出文本".into(),
+                extra_context: None,
+            })
+            .unwrap_err();
+        assert!(matches!(err, LlmError::Request(_)));
     }
 }
