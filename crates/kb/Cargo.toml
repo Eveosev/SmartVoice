@@ -8,6 +8,13 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+aho-corasick = "1.1.5"
+csv = "1.4.0"
+pinyin = "0.11.0"
 serde.workspace = true
 serde_json.workspace = true
+smartvoice-storage.workspace = true
+rusqlite.workspace = true
 thiserror.workspace = true
+uuid.workspace = true
+zhconv = "0.4.2"

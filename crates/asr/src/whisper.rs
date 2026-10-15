@@ -2,7 +2,10 @@ use std::path::{Path, PathBuf};
 
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
 
-use crate::{AsrBackend, AsrBackendKind, AsrError, AsrRequest, Transcript, TranscriptSegment};
+use crate::{
+    compose_whisper_prompt, AsrBackend, AsrBackendKind, AsrError, AsrRequest, Transcript,
+    TranscriptSegment,
+};
 use smartvoice_audio::AudioChunk;
 
 /// whisper.cpp backend. The ggml file is loaded on first transcribe.
@@ -63,13 +66,7 @@ impl WhisperCppBackend {
                 params.set_language(Some("auto"));
             }
         }
-        let mut prompt = req.initial_prompt.clone().unwrap_or_default();
-        if !req.hotwords.is_empty() {
-            if !prompt.is_empty() {
-                prompt.push(' ');
-            }
-            prompt.push_str(&req.hotwords.join(" "));
-        }
+        let prompt = compose_whisper_prompt(req);
         if !prompt.is_empty() {
             params.set_initial_prompt(&prompt);
         }

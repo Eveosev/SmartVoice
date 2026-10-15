@@ -1,6 +1,7 @@
 # SmartVoice M2 — 算法链路与 API 速查
 
 > 完整叙述见 [KB_DESIGN.md](KB_DESIGN.md)。本文只收：**流程图 · 时序图 · 步骤 IO · API 签名 · 数据表**。  
+> v1 与签名的差异（`build_initial_prompt` 的参数、kb 自有 `Transcript`、`ln`、同卡重叠）见设计文档附录 C。  
 > 延迟均为**设计目标**，非实测。
 
 ---

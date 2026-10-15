@@ -954,3 +954,20 @@ CREATE TABLE IF NOT EXISTS kb_chunk (
 ---
 
 *文档版本：M2-algorithm-2026-10-14。旧两阶段流式设计仍可作为未来扩展保留在检索日志 `phase` 字段语义中。*
+
+## 附录 C. M2 v1 实现注记
+
+相对上文签名，v1 有这些落地差异（行为仍按分级、公式和学习阈值）：
+
+| 项 | 文档写法 | v1 |
+|---|---|---|
+| `build_initial_prompt` | 参数为 `&HotwordSet` | 放在 `smartvoice-asr`，第二参数是 `prompt_suffix: &str`，避免 asr 依赖 kb。Engine 传入 `hotwords.prompt_suffix`。 |
+| `retrieve` 的 `Transcript` | `asr::Transcript` | `smartvoice_kb::Transcript`（`text` / `detected_language` / `token_conf`）。Engine 从 ASR 结果映射。whisper 暂不填 token 置信，`α` 缺省 1.0。 |
+| `\log` | 未指定底 | 自然对数 `ln`。 |
+| 热词 `project_match` | `project_match × ln(1+hits)` | 快照里没有项目信号时，全局卡片的 `project_match` 取 1，否则全是 0，Top-K 只剩名字次序。`project_only` 且匹配为 0 的卡片不进热词。打分公式里的 `c` 仍为真实上下文分（无信号则 0）。 |
+| 同卡重叠 | 未写 | 同一张卡的 name/alias 重叠不记 ambiguous，只留更具体的 exact 命中。不同卡且分差 `< 0.1` 才标 ambiguous。 |
+| 表面形式最短长度 | 未写 | 索引忽略短于 2 个字符的表面形式，避免单字别名全局替换。 |
+| `rejects` | 降权 | `entity_card.rejects` 从命中次数里扣掉后再取 `ln(1+h)`。 |
+| 迁移 | retrieval_log 新列 | `schema/0002_m2.sql`：`tier/action/surface/start_off/end_off`，以及 `entity_card.project_tags/hits/rejects`。 |
+| Hub 反馈 | 未单列 command | 额外 command：`reject_retrieval`、`undo_rewrite`。 |
+| 润色 | 可选 | `settings.llm_enabled` 默认 false。失败或超时（3s）回退到本地替换文本，不阻断粘贴。 |

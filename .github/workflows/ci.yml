@@ -54,12 +54,24 @@ jobs:
         run: cargo check -p smartvoice-hotkey --all-targets
       - name: Check inject crate
         run: cargo check -p smartvoice-inject --all-targets
+      - name: Check storage crate
+        run: cargo check -p smartvoice-storage --all-targets
+      - name: Check kb crate
+        run: cargo check -p smartvoice-kb --all-targets
+      - name: Check llm crate
+        run: cargo check -p smartvoice-llm --all-targets
+      - name: Check asr crate
+        run: cargo check -p smartvoice-asr --all-targets
+      - name: Check core crate
+        run: cargo check -p smartvoice-core --all-targets
       - name: Check desktop lib
         run: cargo check -p smartvoice-desktop --lib
       - name: Test hotkey crate
         run: cargo test -p smartvoice-hotkey
       - name: Test inject crate
         run: cargo test -p smartvoice-inject
+      - name: Test kb crate
+        run: cargo test -p smartvoice-kb --all-targets
 
   whisper-integration:
     name: whisper.cpp wav fixture
@@ -112,6 +124,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: python3 eval/scripts/eval_term_accuracy.py
+      - run: python3 eval/scripts/eval_kb_entity.py --self-test
       - run: python3 eval/scripts/eval_asr.py --self-test
       - run: python3 eval/scripts/eval_asr.py --manifest eval/datasets/term-accuracy/sample.jsonl
       - run: python3 eval/tts/generate.py --self-test
