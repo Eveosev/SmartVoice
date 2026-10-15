@@ -834,7 +834,7 @@ fn find_surface_owner(
         return None;
     }
     for card in cards {
-        if exclude_id == Some(card.id.as_str()) {
+        if exclude_id.is_some_and(|id| !id.trim().is_empty() && id.trim() == card.id.as_str()) {
             continue;
         }
         if normalize_card_key(&card.name) == key {
@@ -1478,19 +1478,58 @@ PilotDeck,PD,,,PilotDeck,en,global
         kb.add_term("PilotDeck", None).unwrap();
         assert_eq!(kb.list_cards(CardQuery::all()).unwrap().len(), 2);
 
-        kb.learn_from_edit("h1", "通付微电", "通富微电", None, None)
+        let same = kb
+            .find_duplicate("通富微电", &["通富".into()], &[], Some(&card.id))
             .unwrap();
-        kb.learn_from_edit("h2", "通付微电", "通富微电", None, None)
-            .unwrap();
-        kb.add_term("通付微电", None).unwrap();
-        assert_eq!(kb.list_cards(CardQuery::all()).unwrap().len(), 2);
-        let hit = kb
-            .find_duplicate("pilotdeck", &[], &[], Some(&card.id))
-            .unwrap();
-        assert!(hit.is_some());
+        assert!(same.is_none(), "editing a card must ignore itself");
+    }
+
+    #[test]
+    fn editing_keeps_id_and_own_alias_is_not_a_conflict() {
+        let kb = store();
+        let mut card = EntityCard::new("tf-1", "通富微电");
+        card.description = "半导体封测".into();
+        card.project_tags = vec!["投研".into()];
+        card.aliases
+            .push(EntityAlias::new("通富", "alias", "manual"));
+        card.aliases
+            .push(EntityAlias::new("通付微电", "misrecognition", "manual"));
+        let saved = kb.upsert_card(card).unwrap();
+        assert_eq!(saved.id, "tf-1");
+
+        let mut again = kb.get_card("tf-1").unwrap();
+        again.description = "封测公司".into();
+        let updated = kb.upsert_card(again).unwrap();
+        assert_eq!(updated.id, "tf-1");
+        assert_eq!(updated.description, "封测公司");
+        assert!(updated
+            .aliases
+            .iter()
+            .any(|a| a.surface == "通富" && a.kind == "alias"));
+        assert!(updated
+            .aliases
+            .iter()
+            .any(|a| a.surface == "通付微电" && a.kind == "misrecognition"));
+        assert_eq!(kb.list_cards(CardQuery::all()).unwrap().len(), 1);
         assert!(kb
-            .find_duplicate("通富微电", &[], &[], Some(&card.id))
+            .find_duplicate(
+                "通富微电",
+                &["通富".into()],
+                &["通付微电".into()],
+                Some("tf-1")
+            )
             .unwrap()
             .is_none());
+
+        kb.upsert_card(EntityCard::new("pd", "PilotDeck")).unwrap();
+        let mut rename = kb.get_card("tf-1").unwrap();
+        rename.name = "PilotDeck".into();
+        let err = kb.upsert_card(rename).unwrap_err();
+        assert!(matches!(
+            err,
+            KbError::DuplicateCard { existing_id, name } if existing_id == "pd" && name == "PilotDeck"
+        ));
+        assert_eq!(kb.get_card("tf-1").unwrap().name, "通富微电");
+        assert_eq!(kb.list_cards(CardQuery::all()).unwrap().len(), 2);
     }
 }

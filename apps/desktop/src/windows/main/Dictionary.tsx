@@ -36,6 +36,7 @@ export function Dictionary() {
   const [tags, setTags] = useState("");
   const [message, setMessage] = useState<string | null>(null);
   const [dup, setDup] = useState<DuplicateHit | null>(null);
+  const [editingId, setEditingId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   async function load(q = search) {
@@ -62,9 +63,14 @@ export function Dictionary() {
     let cancelled = false;
     const timer = setTimeout(() => {
       void api
-        .findDuplicateCard(draft.name, splitList(aliases), splitList(mis), draft.id || null)
+        .findDuplicateCard(draft.name, splitList(aliases), splitList(mis), editingId)
         .then((hit) => {
-          if (!cancelled) setDup(hit);
+          if (cancelled) return;
+          if (hit && editingId && hit.existing_id === editingId) {
+            setDup(null);
+          } else {
+            setDup(hit);
+          }
         })
         .catch(() => {
           if (!cancelled) setDup(null);
@@ -74,7 +80,7 @@ export function Dictionary() {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [draft.name, draft.id, aliases, mis]);
+  }, [draft.name, editingId, aliases, mis]);
 
   async function openExisting(id: string) {
     const known = cards.find((card) => card.id === id);
@@ -89,20 +95,41 @@ export function Dictionary() {
   }
 
   function edit(card: EntityCard) {
-    setDraft(card);
+    const aliasesOnCard = card.aliases ?? [];
+    setEditingId(card.id);
+    setDup(null);
+    setDraft({
+      ...emptyCard(),
+      ...card,
+      id: card.id,
+      name: card.name,
+      description: card.description ?? "",
+      project_tags: card.project_tags ?? [],
+      links: card.links ?? [],
+      aliases: aliasesOnCard,
+    });
     setAliases(
-      card.aliases
-        .filter((a) => a.kind === "alias")
+      aliasesOnCard
+        .filter((a) => a.kind !== "misrecognition")
         .map((a) => a.surface)
         .join("|"),
     );
     setMis(
-      card.aliases
+      aliasesOnCard
         .filter((a) => a.kind === "misrecognition")
         .map((a) => a.surface)
         .join("|"),
     );
-    setTags(card.project_tags.join("|"));
+    setTags((card.project_tags ?? []).join("|"));
+  }
+
+  function startNew() {
+    setEditingId(null);
+    setDup(null);
+    setDraft(emptyCard());
+    setAliases("");
+    setMis("");
+    setTags("");
   }
 
   async function save() {
@@ -110,6 +137,7 @@ export function Dictionary() {
     try {
       const card: EntityCard = {
         ...draft,
+        id: editingId ?? draft.id,
         aliases: [
           ...splitList(aliases).map((surface) => ({
             surface,
@@ -129,20 +157,21 @@ export function Dictionary() {
       };
       await api.upsertCard(card);
       setMessage(`已保存「${card.name}」`);
-      setDup(null);
-      setDraft(emptyCard());
-      setAliases("");
-      setMis("");
-      setTags("");
+      startNew();
       await load();
     } catch (e) {
       const parsed = readCardError(e);
-      if (parsed?.kind === "duplicate_card" || parsed?.kind === "duplicate_surface") {
+      if (
+        (parsed?.kind === "duplicate_card" || parsed?.kind === "duplicate_surface") &&
+        parsed.existing_id !== editingId
+      ) {
         setDup({
           existing_id: parsed.existing_id ?? "",
           name: parsed.name ?? "",
           surface: parsed.surface,
         });
+      } else if (parsed?.existing_id && parsed.existing_id === editingId) {
+        setDup(null);
       } else {
         setMessage(parsed?.message ?? String(e));
       }
@@ -155,7 +184,7 @@ export function Dictionary() {
     setBusy(true);
     try {
       await api.deleteCard(id);
-      if (draft.id === id) setDraft(emptyCard());
+      if (editingId === id || draft.id === id) startNew();
       await load();
     } catch (e) {
       setMessage(String(e));
@@ -203,7 +232,7 @@ export function Dictionary() {
   return (
     <section className="grid">
       <article className="card">
-        <h2>{draft.id ? "编辑词条" : "新增词条"}</h2>
+        <h2>{editingId ? "编辑词条" : "新增词条"}</h2>
         <label>
           规范写法
           <input
@@ -276,12 +305,7 @@ export function Dictionary() {
           </button>
           <button
             disabled={busy}
-            onClick={() => {
-              setDraft(emptyCard());
-              setAliases("");
-              setMis("");
-              setTags("");
-            }}
+            onClick={() => startNew()}
           >
             清空
           </button>

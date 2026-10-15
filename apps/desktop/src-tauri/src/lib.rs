@@ -131,7 +131,7 @@ fn finish_locked(app: &AppHandle) -> Result<DictationOutcome, String> {
     Ok(out)
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 fn get_settings(state: State<AppState>) -> Result<Settings, String> {
     Ok(state
         .engine
@@ -141,7 +141,7 @@ fn get_settings(state: State<AppState>) -> Result<Settings, String> {
         .clone())
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 fn save_settings(state: State<AppState>, settings: Settings) -> Result<(), String> {
     let mut engine = state.engine.lock().map_err(|e| e.to_string())?;
     engine.save_settings(settings).map_err(|e| e.to_string())?;
@@ -153,7 +153,7 @@ fn save_settings(state: State<AppState>, settings: Settings) -> Result<(), Strin
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 fn list_history(state: State<AppState>) -> Result<Vec<HistoryRecord>, String> {
     state
         .engine
@@ -163,7 +163,7 @@ fn list_history(state: State<AppState>) -> Result<Vec<HistoryRecord>, String> {
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 fn list_mics(state: State<AppState>) -> Result<Vec<smartvoice_audio::AudioDeviceInfo>, String> {
     state
         .engine
@@ -173,17 +173,17 @@ fn list_mics(state: State<AppState>) -> Result<Vec<smartvoice_audio::AudioDevice
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 fn list_models() -> Vec<smartvoice_asr::ModelSpec> {
     Engine::list_models()
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 fn list_hotkeys() -> Vec<String> {
     known_key_names().iter().map(|s| (*s).to_string()).collect()
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 fn get_phase(state: State<AppState>) -> Result<UiState, String> {
     let engine = state.engine.lock().map_err(|e| e.to_string())?;
     Ok(ui(
@@ -194,7 +194,7 @@ fn get_phase(state: State<AppState>) -> Result<UiState, String> {
     ))
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 fn model_status(state: State<AppState>) -> Result<smartvoice_asr::ModelStatus, String> {
     state
         .engine
@@ -204,17 +204,17 @@ fn model_status(state: State<AppState>) -> Result<smartvoice_asr::ModelStatus, S
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 fn begin_dictation(app: AppHandle) -> Result<(), String> {
     begin_locked(&app)
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 fn finish_dictation(app: AppHandle) -> Result<DictationOutcome, String> {
     finish_locked(&app)
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 fn ensure_model(
     app: AppHandle,
     state: State<AppState>,
@@ -237,7 +237,7 @@ fn ensure_model(
     engine.model_status().map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 fn list_cards(
     state: State<AppState>,
     search: Option<String>,
@@ -257,7 +257,7 @@ fn list_cards(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 fn upsert_card(
     app: AppHandle,
     state: State<AppState>,
@@ -283,7 +283,7 @@ fn upsert_card(
     Ok(saved)
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 fn find_duplicate_card(
     state: State<AppState>,
     name: String,
@@ -299,7 +299,7 @@ fn find_duplicate_card(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 fn delete_card(app: AppHandle, state: State<AppState>, id: String) -> Result<(), String> {
     state
         .engine
@@ -311,7 +311,7 @@ fn delete_card(app: AppHandle, state: State<AppState>, id: String) -> Result<(),
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 fn import_cards_csv(
     app: AppHandle,
     state: State<AppState>,
@@ -327,7 +327,7 @@ fn import_cards_csv(
     Ok(report)
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 fn export_cards_csv(state: State<AppState>) -> Result<String, String> {
     state
         .engine
@@ -337,7 +337,7 @@ fn export_cards_csv(state: State<AppState>) -> Result<String, String> {
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 fn update_history_text(
     app: AppHandle,
     state: State<AppState>,
@@ -356,7 +356,7 @@ fn update_history_text(
     Ok(ev)
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 fn add_term_to_dictionary(
     app: AppHandle,
     state: State<AppState>,
@@ -373,7 +373,7 @@ fn add_term_to_dictionary(
     Ok(card)
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 fn retrieval_debug(
     state: State<AppState>,
     history_id: String,
@@ -386,7 +386,7 @@ fn retrieval_debug(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 fn reject_retrieval(
     app: AppHandle,
     state: State<AppState>,
@@ -403,7 +403,7 @@ fn reject_retrieval(
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 fn undo_rewrite(app: AppHandle, state: State<AppState>, history_id: String) -> Result<(), String> {
     state
         .engine
@@ -415,7 +415,7 @@ fn undo_rewrite(app: AppHandle, state: State<AppState>, history_id: String) -> R
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 fn app_info() -> serde_json::Value {
     serde_json::json!({
         "name": APP_NAME,
