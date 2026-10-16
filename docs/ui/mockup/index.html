@@ -1,0 +1,79 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>SmartVoice UI Mockup</title>
+<style>
+:root,[data-theme=light]{--bg:#FAF6EE;--bg-sidebar:#F3EDE2;--surface:#FFFDF8;--surface-2:#F6F0E6;--control:#EFE7DA;--border:#E6DCCB;--border-strong:#D6C8B2;--fg:#2B2520;--fg-2:#5E544A;--muted:#8C8173;--accent:#C2410C;--accent-hover:#A8380A;--accent-soft:#FBE7D6;--accent-fg:#FFFFFF;--amber:#D97706;--amber-soft:#FCEFD3;--success:#4D7C0F;--success-soft:#E8F0D8;--warning:#B45309;--danger:#B91C1C;--danger-soft:#FBE2DD;--info:#2563EB;--hud-bg:rgba(43,37,32,.92);--hud-fg:#FFF8EE;--shadow-1:0 1px 2px rgba(80,55,30,.06),0 1px 1px rgba(80,55,30,.04);--shadow-2:0 8px 24px rgba(80,55,30,.10);--focus:0 0 0 3px rgba(194,65,12,.25)}
+[data-theme=dark]{--bg:#11140F;--bg-sidebar:#0D100B;--surface:#1B2118;--surface-2:#151A13;--control:#151A13;--border:#2C3528;--border-strong:#3D5A2A;--fg:#E8EFE3;--fg-2:#C3CEBD;--muted:#9AA894;--accent:#7CB342;--accent-hover:#8BC34A;--accent-soft:#2A3B1F;--accent-fg:#0E130B;--amber:#E0B44E;--amber-soft:#3A3018;--success:#7CB342;--success-soft:#1A2216;--warning:#E0B44E;--danger:#E85D4C;--danger-soft:#3B1D1A;--info:#6FA8DC;--hud-bg:rgba(17,20,15,.94);--hud-fg:#E8EFE3;--shadow-1:0 1px 2px rgba(0,0,0,.4);--shadow-2:0 8px 24px rgba(0,0,0,.45);--focus:0 0 0 3px rgba(124,179,66,.3)}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 "PingFang SC","Noto Sans CJK SC","Noto Sans SC",system-ui,sans-serif}
+.win{display:flex;width:1080px;height:700px;margin:24px;border:1px solid var(--border);border-radius:14px;overflow:hidden;box-shadow:var(--shadow-2);background:var(--bg)}
+.side{width:200px;background:var(--bg-sidebar);border-right:1px solid var(--border);display:flex;flex-direction:column;padding:14px 10px}
+.brand{display:flex;align-items:center;gap:8px;font-weight:600;padding:4px 8px 16px}.logo{width:22px;height:22px;border-radius:7px;background:var(--accent)}
+.nav a{display:flex;align-items:center;gap:10px;height:34px;padding:0 10px;border-radius:8px;color:var(--fg-2);text-decoration:none;margin-bottom:2px}
+.nav a.on{background:var(--surface);color:var(--fg);box-shadow:var(--shadow-1);font-weight:550}.nav a.on i{background:var(--accent)}
+.nav i{width:14px;height:14px;border-radius:4px;background:var(--border-strong);display:inline-block}
+.nav .sec{font-size:11px;color:var(--muted);padding:14px 10px 4px;letter-spacing:.04em}
+.foot{margin-top:auto;display:flex;align-items:center;gap:8px;padding:8px 10px;border-radius:10px;background:var(--surface-2);font-size:12px;color:var(--fg-2)}
+.dot{width:8px;height:8px;border-radius:50%;display:inline-block}.ready{background:var(--success)}.loading{background:var(--amber);animation:p 1.2s infinite}.err{background:var(--danger)}.off{background:var(--muted)}.deg{background:var(--info)}
+@keyframes p{50%{opacity:.35}}
+.main{flex:1;padding:24px 28px;overflow:hidden}
+h1{font-size:22px;margin:0 0 4px;font-weight:600;letter-spacing:-.01em}.sub{color:var(--muted);margin:0 0 20px}
+kbd{font:600 11px/1 ui-monospace,monospace;background:var(--control);border:1px solid var(--border);border-bottom-width:2px;border-radius:5px;padding:3px 6px;color:var(--fg)}
+.grid{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:16px}
+.card{background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:14px 16px;box-shadow:var(--shadow-1)}
+.stat .k{font-size:12px;color:var(--muted)}.stat .v{font-size:22px;font-weight:600;margin-top:4px}.stat .v small{font-size:12px;color:var(--muted);font-weight:400}
+.two{display:grid;grid-template-columns:1.6fr 1fr;gap:12px}
+.ct{font-weight:600;margin-bottom:10px;display:flex;justify-content:space-between;align-items:center}
+.chart{height:150px;display:flex;align-items:flex-end;gap:14px;padding-top:10px}.chart div{flex:1;background:var(--accent-soft);border-radius:6px 6px 2px 2px;position:relative}.chart div.t{background:var(--accent)}
+.row{display:flex;align-items:center;gap:10px;padding:10px 0;border-top:1px solid var(--border)}.row:first-of-type{border-top:0}
+.chip{display:inline-flex;align-items:center;gap:4px;font-size:12px;padding:1px 8px;border-radius:999px;background:var(--surface-2);border:1px solid var(--border);color:var(--fg-2)}
+.chip.acc{background:var(--accent-soft);border-color:transparent;color:var(--accent)}.chip.amb{background:var(--amber-soft);border-color:transparent;color:var(--warning)}
+.btn{font:inherit;height:32px;padding:0 14px;border-radius:8px;border:1px solid var(--border);background:var(--surface);color:var(--fg);cursor:pointer}
+.btn.pri{background:var(--accent);border-color:var(--accent);color:var(--accent-fg);font-weight:550}.btn.ghost{background:transparent;border-color:transparent;color:var(--fg-2)}.btn.dan{color:var(--danger)}
+.input{height:32px;border-radius:8px;border:1px solid var(--border);background:var(--control);padding:0 10px;color:var(--fg);display:flex;align-items:center;font-size:13px}
+.hist .t{flex:1}.hist .m{font-size:12px;color:var(--muted)}del{color:var(--muted)}mark{background:var(--accent-soft);color:var(--accent);border-radius:3px;padding:0 2px}
+.set-sec{font-size:12px;color:var(--muted);margin:18px 0 6px;letter-spacing:.04em}
+.set{background:var(--surface);border:1px solid var(--border);border-radius:12px}.set .r{display:flex;align-items:center;justify-content:space-between;padding:12px 16px;border-top:1px solid var(--border)}.set .r:first-child{border-top:0}.set .r small{display:block;color:var(--muted);font-size:12px}
+.sw{width:34px;height:20px;border-radius:999px;background:var(--border-strong);position:relative}.sw::after{content:"";position:absolute;width:16px;height:16px;border-radius:50%;background:#fff;top:2px;left:2px}.sw.on{background:var(--accent)}.sw.on::after{left:16px}
+.seg{display:inline-flex;background:var(--control);border-radius:8px;padding:2px}.seg span{padding:4px 12px;border-radius:6px;font-size:13px;color:var(--fg-2)}.seg span.on{background:var(--surface);color:var(--fg);box-shadow:var(--shadow-1)}
+.steps{display:flex;gap:8px;margin-bottom:20px}.steps span{flex:1;height:4px;border-radius:2px;background:var(--border)}.steps span.on{background:var(--accent)}
+.opt{display:flex;gap:12px;align-items:flex-start;padding:14px 16px;border:1px solid var(--border);border-radius:12px;background:var(--surface);margin-bottom:10px}.opt.on{border-color:var(--accent);box-shadow:var(--focus)}
+.radio{width:16px;height:16px;border-radius:50%;border:2px solid var(--border-strong);margin-top:3px}.opt.on .radio{border:5px solid var(--accent)}
+.hudwrap{display:flex;gap:24px;flex-wrap:wrap;padding:30px;width:1080px}
+.hud{display:flex;align-items:center;gap:12px;min-width:300px;height:48px;padding:0 18px;border-radius:24px;background:var(--hud-bg);color:var(--hud-fg);box-shadow:var(--shadow-2);font-size:13px;backdrop-filter:blur(20px)}
+.wave{display:flex;gap:3px;align-items:center;height:20px}.wave b{width:3px;border-radius:2px;background:var(--accent);display:block}
+.hudlbl{font-size:12px;color:var(--muted);margin-bottom:6px}
+.hud.exp{height:auto;flex-direction:column;align-items:flex-start;border-radius:16px;padding:12px 18px;width:420px}
+</style></head><body>
+<div id="app"></div>
+<script>
+const q=new URLSearchParams(location.search);document.documentElement.dataset.theme=q.get('theme')||'light';const page=q.get('page')||'home';
+const navs=[['home','首页'],['history','历史'],['dict','词典'],['sec','设置'],['general','通用'],['model','模型与后端'],['hotkey','热键'],['adv','高级 / 实验']];
+const side=`<aside class=side><div class=brand><span class=logo></span>SmartVoice</div><nav class=nav>${navs.map(([k,v])=>k=='sec'?`<div class=sec>设置</div>`:`<a class="${k==page?'on':''}"><i></i>${v}</a>`).join('')}</nav>
+<div class=foot><span class="dot ready"></span>Qwen3-ASR · 就绪<span style="margin-left:auto">本机</span></div></aside>`;
+const P={
+home:`<h1>说清楚，剩下的交给我</h1><p class=sub>按住 <kbd>右 ⌥</kbd> 说话，松开后自动粘贴到光标处</p>
+<div class=grid>${[['今日听写','18 分 42 秒'],['今日字数','4,268 <small>字</small>'],['平均速度','226 <small>字/分</small>'],['词典命中','37 <small>次</small>']].map(([k,v])=>`<div class="card stat"><div class=k>${k}</div><div class=v>${v}</div></div>`).join('')}</div>
+<div class=two><div class=card><div class=ct>近 7 天字数<span class=chip>本周 12,904</span></div><div class=chart>${[30,45,20,60,52,80,100].map((h,i)=>`<div class="${i==6?'t':''}" style="height:${h}%"></div>`).join('')}</div></div>
+<div class=card><div class=ct>最近纠正</div>${[['通富为电','通富微电'],['金盘可几','金盘科技'],['big模型','大模型']].map(([a,b])=>`<div class=row><del>${a}</del> → <b>${b}</b><span class="chip acc" style="margin-left:auto">本地替换</span></div>`).join('')}</div></div>`,
+history:`<h1>历史</h1><p class=sub>点击条目可编辑；同一纠正出现两次会自动学习为误识</p><div style="display:flex;gap:8px;margin-bottom:12px"><div class=input style="flex:1">搜索历史…</div><div class=seg><span class=on>全部</span><span>有替换</span><span>已编辑</span></div></div>
+<div class=card style="padding:4px 16px">${[['<mark>通富微电</mark>今天发布了三季度财报，营收同比增长 18%','15:30 · 4.2s · Qwen3-ASR','acc','替换 1'],['<mark>金盘科技</mark>的储能业务增长很快','15:10 · 3.8s · Qwen3-ASR','acc','替换 1'],['帮我把这段话翻译成英文发给 Kevin','14:52 · 2.9s · whisper-base','amb','降级本地'],['明天上午十点和产品组过一下 M2 的方案','11:20 · 3.1s · Qwen3-ASR','','']].map(([t,m,c,l])=>`<div class="row hist"><div class=t>${t}<div class=m>${m}</div></div>${l?`<span class="chip ${c}">${l}</span>`:''}<button class="btn ghost">复制</button></div>`).join('')}</div>`,
+dict:`<h1>词典</h1><p class=sub>专有名词知识库：精确 + 拼音模糊匹配，高置信度本地替换</p><div style="display:flex;gap:8px;margin-bottom:12px"><div class=input style="flex:1">搜索名称、别名或误识…</div><button class=btn>导入 CSV</button><button class=btn>导出</button><button class="btn pri">＋ 新建词条</button></div>
+<div class=two><div class=card style="padding:4px 16px">${[['通富微电','TFME','通富为电 · 通富未电','公司',12],['金盘科技','','金盘可几','公司',7],['Qwen3-ASR','千问 ASR','queen three','模型',3],['SGLang','','S G 浪','项目',2]].map(([n,a,m,k,c],i)=>`<div class=row style="${i==0?'':''}"><div style="flex:1"><b>${n}</b> ${a?`<span class=chip>${a}</span>`:''}<div class=m style="font-size:12px;color:var(--muted)">误识：${m}</div></div><span class=chip>${k}</span><span class="chip acc">命中 ${c}</span></div>`).join('')}</div>
+<div class=card><div class=ct>编辑 · 通富微电</div>${['规范写法|通富微电','别名|TFME','误识|通富为电、通富未电','一句话说明|封测龙头，A 股 002156'].map(s=>{const[a,b]=s.split('|');return`<div style="font-size:12px;color:var(--muted);margin:8px 0 4px">${a}</div><div class=input>${b}</div>`}).join('')}<div style="display:flex;gap:8px;margin-top:14px"><button class="btn pri">保存</button><button class="btn">取消</button><button class="btn ghost dan" style="margin-left:auto">删除</button></div></div></div>`,
+model:`<h1>模型与后端</h1><p class=sub>模型服务是独立后端；客户端只看统一的状态</p>
+<div class=card style="display:flex;align-items:center;gap:14px;margin-bottom:6px"><span class="dot ready" style="width:12px;height:12px"></span><div style="flex:1"><b>就绪</b> · 本机 MLX · Qwen3-ASR-0.6B<div style="font-size:12px;color:var(--muted)">常驻内存 1.4 GB · 预热 0.8s · /health 200</div></div><button class=btn>测试一句</button><button class=btn>切换后端</button></div>
+<div class=set-sec>后端</div><div class=set><div class=r><div>后端类型</div><div class=seg><span class=on>本机</span><span>局域网</span><span>云端</span></div></div><div class=r><div>失败时降级到本地 whisper<small>主后端不可用时自动切换，恢复后切回</small></div><div class="sw on"></div></div></div>
+<div class=set-sec>模型</div><div class=set>${[['Qwen3-ASR-0.6B','1.2 GB · 推荐','ready','已安装'],['whisper-base','148 MB · 保底','ready','已安装'],['whisper-small','488 MB','loading','下载中 62%']].map(([a,b,d,s])=>`<div class=r><div>${a}<small>${b}</small></div><div style="display:flex;gap:8px;align-items:center"><span class="dot ${d}"></span>${s}</div></div>`).join('')}</div>`,
+adv:`<h1>高级 / 实验</h1><p class=sub>实验功能默认关闭，可随时开关</p>
+<div class=set-sec>实验功能</div><div class=set>${[['本地数据加密','SQLCipher，密钥存于系统钥匙串',0],['ASR 置信度加权','用识别置信度调整词典匹配分数',0],['LLM 润色','OpenAI 兼容接口，3s 超时自动回退原文',1]].map(([a,b,o])=>`<div class=r><div>${a} <span class="chip amb">实验</span><small>${b}</small></div><div class="sw ${o?'on':''}"></div></div>`).join('')}</div>
+<div class=set-sec>润色参数</div><div class=set><div class=r><div>接口地址</div><div class=input style="width:300px">http://127.0.0.1:11434/v1</div></div><div class=r><div>模型</div><div class=input style="width:300px">qwen2.5:3b</div></div><div class=r><div>超时 / 温度</div><div style="display:flex;gap:8px"><div class=input>3 s</div><div class=input>0.2</div></div></div></div>`,
+onboard:`<div style="max-width:620px;margin:10px auto"><div class=steps><span class=on></span><span class=on></span><span></span></div><div style="font-size:12px;color:var(--muted)">第 2 步 / 共 3 步</div><h1>选择识别模型</h1><p class=sub>检测到 Apple M2 · 16 GB，推荐 Qwen3-ASR-0.6B</p>
+${[['Qwen3-ASR-0.6B','推荐','1.2 GB · 内存约 1.5 GB · 10 秒音频约 1.2 秒',1],['whisper-base','保底','148 MB · 极快 · 专有名词靠词典补救',0],['导入已有模型目录','','复用已离线下载的文件，不重复下载',0]].map(([a,b,c,o])=>`<div class="opt ${o?'on':''}"><span class=radio></span><div style="flex:1"><b>${a}</b> ${b?`<span class="chip acc">${b}</span>`:''}<div style="font-size:12px;color:var(--muted)">${c}</div></div></div>`).join('')}
+<div class=card style="margin-top:6px"><div style="display:flex;justify-content:space-between;font-size:13px"><span>下载中 · 742 / 1,200 MB</span><span class=m style="color:var(--muted)">约 40 秒 · 校验 SHA256</span></div><div style="height:6px;background:var(--control);border-radius:3px;margin-top:8px"><div style="width:62%;height:100%;background:var(--accent);border-radius:3px"></div></div></div>
+<div style="display:flex;justify-content:space-between;margin-top:20px"><button class="btn ghost">上一步</button><button class="btn pri">下一步：试一句</button></div></div>`,
+};
+const wave=n=>`<span class=wave>${Array.from({length:n},(_,i)=>`<b style="height:${6+Math.abs(Math.sin(i*1.3))*14}px"></b>`).join('')}</span>`;
+if(page=='hud'){document.getElementById('app').innerHTML=`<div class=hudwrap>
+${[['录音中',`<span class="dot err"></span>${wave(16)}<span>0:04</span><span style="margin-left:auto;opacity:.6">松开结束</span>`],['识别中',`<span class="dot loading"></span>正在识别…<span style="margin-left:auto;opacity:.6">1.1s</span>`],['模型加载中（不丢话）',`<span class="dot loading"></span>模型加载中，说完会自动识别`],['已降级本地',`<span class="dot deg"></span>主后端不可达 · 已用本地 whisper`],['后端不可用',`<span class="dot err"></span>识别失败，录音已保存 <span style="margin-left:auto;text-decoration:underline">重试</span>`]].map(([l,h])=>`<div><div class=hudlbl>${l}</div><div class=hud>${h}</div></div>`).join('')}
+<div><div class=hudlbl>完成 · 流式预览/结果</div><div class="hud exp"><div style="display:flex;gap:8px;align-items:center;width:100%"><span class="dot ready"></span>已粘贴<span style="margin-left:auto;opacity:.6">撤销替换 ⌘Z</span></div><div><span style="color:var(--accent)">通富微电</span>今天发布了三季度财报</div></div></div>
+<div><div class=hudlbl>菜单栏状态点</div><div style="display:flex;gap:16px;padding:12px 16px;background:var(--surface);border:1px solid var(--border);border-radius:10px">${[['off','未配置'],['loading','下载中'],['loading','加载中'],['ready','就绪'],['err','不可用'],['deg','降级本地']].map(([c,l])=>`<span style="display:flex;gap:6px;align-items:center;font-size:12px"><span class="dot ${c}"></span>${l}</span>`).join('')}</div></div></div>`}
+else document.getElementById('app').innerHTML=page=='onboard'?`<div class=win><main class=main>${P.onboard}</main></div>`:`<div class=win>${side}<main class=main>${P[page]}</main></div>`;
+</script></body></html>
