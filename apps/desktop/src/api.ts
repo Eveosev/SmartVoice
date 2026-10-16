@@ -213,12 +213,66 @@ export const api = {
   begin: () => invoke<void>("begin_dictation"),
   finish: () => invoke<unknown>("finish_dictation"),
   ensureModel: () => invoke<ModelStatus>("ensure_model"),
+  backendStatus: (role?: BackendRole | null) =>
+    invoke<BackendStatus[]>("backend_status", { role: role ?? null }),
 };
 
 export async function listenKb(cb: (reason: string) => void): Promise<() => void> {
   try {
     const { listen } = await import("@tauri-apps/api/event");
     const un = await listen<{ reason: string }>("kb-changed", (e) => cb(e.payload.reason));
+    return () => {
+      un();
+    };
+  } catch {
+    return () => {};
+  }
+}
+
+export type BackendRole = "asr" | "llm";
+
+export type BackendStateName =
+  | "unconfigured"
+  | "downloading"
+  | "loading"
+  | "ready"
+  | "idle_unloaded"
+  | "unavailable"
+  | "awaiting_fallback_confirm"
+  | "degraded_local";
+
+export type BackendKindName =
+  | "whisper_inproc"
+  | "mlx_sidecar"
+  | "lan_server"
+  | "cloud_openai"
+  | "ollama";
+
+export type BackendStatus = {
+  role: BackendRole;
+  backend_id: string;
+  kind: BackendKindName;
+  state: BackendStateName;
+  model: string | null;
+  progress: number | null;
+  eta_ms: number | null;
+  eta_is_estimate: boolean;
+  error: {
+    code: string;
+    message_zh: string;
+    detail: string;
+    actions: string[];
+  } | null;
+  retry_in_ms: number | null;
+  fallback_active: boolean;
+  updated_at: string;
+  seq: number;
+};
+
+export async function listenBackendStatus(cb: (status: BackendStatus) => void): Promise<() => void> {
+  try {
+    const { listen } = await import("@tauri-apps/api/event");
+    const un = await listen<BackendStatus>("backend://status", (event) => cb(event.payload));
     return () => {
       un();
     };

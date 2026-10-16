@@ -1,9 +1,9 @@
-use std::sync::mpsc;
-use std::sync::Mutex;
+use std::sync::{mpsc, Arc, Mutex};
 
 use smartvoice_core::{
-    known_key_names, DictationOutcome, DictationPhase, Engine, HotkeyAction, HotkeyEvent,
-    KeyEventKind, Settings, APP_NAME,
+    detect_hardware, known_key_names, BackendKind, BackendStatus, DictationOutcome, DictationPhase,
+    Engine, HardwareInfo, HotkeyAction, HotkeyEvent, KeyEventKind, Role, Settings, APP_NAME,
+    STATUS_EVENT,
 };
 use smartvoice_hotkey::{HotkeyWatcher, KeyBinding};
 use smartvoice_kb::{
@@ -416,6 +416,72 @@ fn undo_rewrite(app: AppHandle, state: State<AppState>, history_id: String) -> R
 }
 
 #[tauri::command(rename_all = "snake_case")]
+fn backend_status(
+    state: State<AppState>,
+    role: Option<Role>,
+) -> Result<Vec<BackendStatus>, String> {
+    Ok(state
+        .engine
+        .lock()
+        .map_err(|e| e.to_string())?
+        .backend_statuses(role))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn backend_detect_hardware() -> HardwareInfo {
+    detect_hardware()
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn backend_prepare(state: State<AppState>, role: Role) -> Result<(), String> {
+    state
+        .engine
+        .lock()
+        .map_err(|e| e.to_string())?
+        .backend_prepare(role)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn backend_unload(state: State<AppState>, role: Role) -> Result<(), String> {
+    state
+        .engine
+        .lock()
+        .map_err(|e| e.to_string())?
+        .backend_unload(role)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn backend_retry_now(state: State<AppState>, role: Role) -> Result<(), String> {
+    state
+        .engine
+        .lock()
+        .map_err(|e| e.to_string())?
+        .backend_retry_now(role)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn backend_switch(
+    state: State<AppState>,
+    role: Role,
+    kind: BackendKind,
+    model: String,
+    endpoint: Option<String>,
+    api_key: Option<String>,
+) -> Result<BackendStatus, String> {
+    // Keychain storage is a later milestone. Never log or persist the secret.
+    drop(api_key);
+    state
+        .engine
+        .lock()
+        .map_err(|e| e.to_string())?
+        .backend_switch(role, kind, model, endpoint)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
 fn app_info() -> serde_json::Value {
     serde_json::json!({
         "name": APP_NAME,
@@ -461,6 +527,16 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         })
         .build(app)?;
     Ok(())
+}
+
+fn setup_backend_events(app: &AppHandle) {
+    let handle = app.clone();
+    let state = app.state::<AppState>();
+    let engine = state.engine.lock().expect("engine lock");
+    engine.set_backend_listener(Arc::new(move |status| {
+        let _ = handle.emit(STATUS_EVENT, status);
+    }));
+    engine.publish_backend_status();
 }
 
 fn setup_hotkeys(app: &AppHandle) {
@@ -525,6 +601,7 @@ pub fn run() {
         .setup(|app| {
             setup_tray(app.handle())?;
             setup_hotkeys(app.handle());
+            setup_backend_events(app.handle());
             emit_state(app.handle(), None);
             Ok(())
         })
@@ -551,7 +628,13 @@ pub fn run() {
             retrieval_debug,
             reject_retrieval,
             undo_rewrite,
-            app_info
+            app_info,
+            backend_status,
+            backend_detect_hardware,
+            backend_prepare,
+            backend_unload,
+            backend_retry_now,
+            backend_switch
         ])
         .run(tauri::generate_context!())
         .expect("error while running SmartVoice");

@@ -21,3 +21,4 @@ smartvoice-storage.workspace = true
 smartvoice-inject.workspace = true
 smartvoice-context.workspace = true
 smartvoice-sync.workspace = true
+smartvoice-backend.workspace = true
