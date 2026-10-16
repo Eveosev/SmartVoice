@@ -24,7 +24,7 @@ export function normalizeHistory(raw: unknown): HistoryRecord[] {
       duration_ms:
         typeof item.duration_ms === "number" && Number.isFinite(item.duration_ms) && item.duration_ms >= 0
           ? item.duration_ms
-          : 0,
+          : -1,
       audio_path: typeof item.audio_path === "string" && item.audio_path.trim() ? item.audio_path : null,
       model: typeof item.model === "string" && item.model.trim() && item.model !== "undefined" ? item.model : null,
       created_at: typeof created === "number" && Number.isFinite(created) ? created : 0,

@@ -58,7 +58,10 @@ export function summarizeToday(
   const start = dayStart(now).getTime() / 1000;
   const end = start + 86400;
   const today = history.filter((item) => item.created_at >= start && item.created_at < end);
-  const durationMs = today.reduce((sum, item) => sum + (Number.isFinite(item.duration_ms) ? item.duration_ms : 0), 0);
+  const durationMs = today.reduce(
+    (sum, item) => sum + (item.duration_ms > 0 ? item.duration_ms : 0),
+    0,
+  );
   const chars = today.reduce((sum, item) => sum + charsOf(item.refined_text || item.transcript || ""), 0);
   const hits = today.reduce((sum, item) => sum + keptRewrites(logs[item.id] ?? []).length, 0);
   const speed = durationMs > 0 ? Math.round(chars / (durationMs / 60000)) : null;
