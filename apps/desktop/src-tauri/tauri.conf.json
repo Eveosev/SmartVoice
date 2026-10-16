@@ -15,8 +15,8 @@
       {
         "label": "main",
         "title": "SmartVoice",
-        "width": 920,
-        "height": 680,
+        "width": 1080,
+        "height": 720,
         "url": "src/windows/main/index.html"
       },
       {

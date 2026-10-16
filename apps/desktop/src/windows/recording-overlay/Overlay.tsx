@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, listenState, phaseLabel, type Phase } from "../../api";
+import { displayText } from "../../format";
+import { phaseTone, StatusDot } from "../../ui/StatusDot";
 
 export function Overlay() {
   const [phase, setPhase] = useState<Phase>({ kind: "idle" });
@@ -13,8 +15,8 @@ export function Overlay() {
     });
     void listenState((s) => {
       setPhase(s.phase);
-      if (s.last_text) setHint(s.last_text);
-      if (s.error) setHint(s.error);
+      if (s.last_text) setHint(displayText(s.last_text, "转写完成"));
+      if (s.error) setHint(displayText(s.error, "转写失败"));
     }).then((unlisten) => {
       stop = unlisten;
     });
@@ -23,7 +25,7 @@ export function Overlay() {
 
   return (
     <div className="overlay-bar">
-      <span className={`dot ${phase.kind}`} aria-hidden />
+      <StatusDot tone={phaseTone(phase)} pulse={phase.kind === "transcribing" || phase.kind === "downloading"} />
       <strong>{phaseLabel(phase)}</strong>
       <span className="muted">{hint}</span>
     </div>
