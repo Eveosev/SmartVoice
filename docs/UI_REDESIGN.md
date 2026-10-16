@@ -1,15 +1,17 @@
 # SmartVoice 前端改版方案（v1 草案）
 
 > 范围：`apps/desktop/src`（React 18 + Vite，Tauri 2 多窗口：main / recording-overlay / ask-card）。基线：main@4612657（M2 v1）。PR #4 的实验开关并入「高级 / 实验」页。
-> 参考：Voxt（sglang-omni/Voxt，上游 hehehai/voxt，SwiftUI，Apache-2.0）**只借鉴设计思路**，没有复制它的资源、图标或代码。
-> 产物：静态稿 `mockup/index.html`（`?theme=light|dark&page=home|history|dict|model|adv|onboard|hud`），截图在 `shots/`，参考图在 `refs/`。
+> 参考：Voxt（上游 [hehehai/voxt](https://github.com/hehehai/voxt)，现位于 [sgl-project/sglang-omni/Voxt](https://github.com/sgl-project/sglang-omni/tree/main/Voxt)，SwiftUI，[Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0)）。只借鉴设计思路，没有复制它的图标或代码。参考截图在 [`ui/refs/`](ui/refs/)，出处见 §2。
+> 产物：静态稿 [`ui/mockup/index.html`](ui/mockup/index.html)（查询参数 `?theme=light|dark&page=home|history|dict|model|adv|onboard|hud`），截图在 [`ui/shots/`](ui/shots/)，参考图在 [`ui/refs/`](ui/refs/)。
 
 ## 1. 现状审计
 
 截图是用 Vite dev 加 Playwright 无头 Chromium 截的，Tauri 的 `invoke` 用假数据模拟：
-- `shots/before_dictation.png`：听写页 + 设置 + 历史
-- `shots/before_dictionary.png`：词典页
-- `shots/before_overlay.png`：录音浮窗
+
+| 听写页 + 设置 + 历史 | 词典页 | 录音浮窗 |
+|---|---|---|
+| ![现状：听写、设置和历史堆在同一页](ui/shots/before_dictation.png) | ![现状：词典页的词条列表和编辑表单](ui/shots/before_dictionary.png) | ![现状：录音浮窗只有一张录音中卡片](ui/shots/before_overlay.png) |
+| [`ui/shots/before_dictation.png`](ui/shots/before_dictation.png) | [`ui/shots/before_dictionary.png`](ui/shots/before_dictionary.png) | [`ui/shots/before_overlay.png`](ui/shots/before_overlay.png) |
 
 注：截图里的 `Invalid Date` 和 `undefined(别名)` 有一部分是假数据字段不全造成的。不过这也说明界面在字段缺失时没有兜底显示，这本身就是问题。
 
@@ -40,7 +42,12 @@
 
 ## 2. Voxt 界面分析
 
-参考图：`refs/voxt_readme_shot.jpg`（上游 README 的主窗口 + HUD 截图），`refs/dictionary-categories.png`。
+参考截图来自上游 [hehehai/voxt](https://github.com/hehehai/voxt)（现位于 [sgl-project/sglang-omni/Voxt](https://github.com/sgl-project/sglang-omni/tree/main/Voxt)），许可证为 [Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0)。版权归原作者及贡献者所有。这三张图只作界面参考，没有复制其代码或图标。
+
+| README 主窗口 + HUD | 小窗 HUD | 词典分类 |
+|---|---|---|
+| ![Voxt README：主窗口与底部录音 HUD](ui/refs/voxt_readme_shot.jpg) | ![Voxt 小窗：侧栏与底部 HUD](ui/refs/voxt_small.jpg) | ![Voxt 词典：类别与词条](ui/refs/dictionary-categories.png) |
+| [`ui/refs/voxt_readme_shot.jpg`](ui/refs/voxt_readme_shot.jpg) | [`ui/refs/voxt_small.jpg`](ui/refs/voxt_small.jpg) | [`ui/refs/dictionary-categories.png`](ui/refs/dictionary-categories.png) |
 
 - **信息架构**（`Settings/Shell/SettingsNavigationTypes.swift` 里的 `SettingsTab`）：Home（报表）/ General / Model / Feature / Dictionary / App Branch / History / Permissions / Hotkey / About。主侧栏只露出高频的几项（Home、Custom、Dictionary、History），其余放进 Custom 或底部图标区。
 - **布局**：侧栏固定宽 172pt，每项高 36pt，图标占 18pt。内容区是一块圆角 16 的大面板（panel），浮在窗口背景上。窗口背景和面板之间有轻微的明度差（浅色 0.98 / 白；深色 0.09 / 0.125）。
@@ -72,7 +79,7 @@ flowchart LR
   T -.订阅.-> E
 ```
 
-**页面线框**（静态稿截图见 `shots/after_{light,dark}_*.png`）：
+**页面线框**（浅色 / 深色对照见下方表格。静态稿是 [`ui/mockup/index.html`](ui/mockup/index.html)，用查询参数 `theme` 和 `page` 切换）：
 - **首页** `home`：标题加热键 kbd；4 张统计卡（今日听写时长、字数、平均速度、词典命中）；近 7 天柱状图；「最近纠正」列表（原词删除线 → 规范词，旁边标「本地替换 / LLM」）。数据来自 history 聚合，前端算或者新增 `stats_summary` 命令。
 - **历史** `history`：搜索框加分段筛选（全部 / 有替换 / 已编辑）。每行显示文本（替换过的词高亮）、时间、耗时、模型、徽标。点击行展开，就地编辑，并提供「加入词典 / 撤销替换 / 检索调试」，不再每行都铺三个按钮。
 - **词典** `dict`：左边列表（名称、别名 chip、误识、类别、命中数），右边编辑面板（主从布局）。CSV 导入 / 导出改成按钮；重名提示 inline 显示在字段下方。
@@ -82,6 +89,16 @@ flowchart LR
   1. 选后端（检测硬件后给推荐）。
   2. 选模型：卡片单选，可以导入已有目录；下载进度带 SHA256 校验。
   3. 试一句：按右 ⌥ 说话，显示识别结果和耗时，通过后才完成。
+
+| 页面 | 浅色 | 深色 |
+|---|---|---|
+| 首页 | ![浅色首页：统计卡、近 7 天字数和最近纠正](ui/shots/after_light_home.png) [`ui/shots/after_light_home.png`](ui/shots/after_light_home.png) · [稿](ui/mockup/index.html?theme=light&page=home) | ![深色首页：统计卡、近 7 天字数和最近纠正](ui/shots/after_dark_home.png) [`ui/shots/after_dark_home.png`](ui/shots/after_dark_home.png) · [稿](ui/mockup/index.html?theme=dark&page=home) |
+| 历史 | ![浅色历史：搜索、筛选和替换高亮](ui/shots/after_light_history.png) [`ui/shots/after_light_history.png`](ui/shots/after_light_history.png) · [稿](ui/mockup/index.html?theme=light&page=history) | ![深色历史：搜索、筛选和替换高亮](ui/shots/after_dark_history.png) [`ui/shots/after_dark_history.png`](ui/shots/after_dark_history.png) · [稿](ui/mockup/index.html?theme=dark&page=history) |
+| 词典 | ![浅色词典：左侧列表和右侧编辑](ui/shots/after_light_dict.png) [`ui/shots/after_light_dict.png`](ui/shots/after_light_dict.png) · [稿](ui/mockup/index.html?theme=light&page=dict) | ![深色词典：左侧列表和右侧编辑](ui/shots/after_dark_dict.png) [`ui/shots/after_dark_dict.png`](ui/shots/after_dark_dict.png) · [稿](ui/mockup/index.html?theme=dark&page=dict) |
+| 模型与后端 | ![浅色模型页：状态卡、后端分段和模型列表](ui/shots/after_light_model.png) [`ui/shots/after_light_model.png`](ui/shots/after_light_model.png) · [稿](ui/mockup/index.html?theme=light&page=model) | ![深色模型页：状态卡、后端分段和模型列表](ui/shots/after_dark_model.png) [`ui/shots/after_dark_model.png`](ui/shots/after_dark_model.png) · [稿](ui/mockup/index.html?theme=dark&page=model) |
+| 高级 / 实验 | ![浅色高级页：实验开关和润色参数](ui/shots/after_light_adv.png) [`ui/shots/after_light_adv.png`](ui/shots/after_light_adv.png) · [稿](ui/mockup/index.html?theme=light&page=adv) | ![深色高级页：实验开关和润色参数](ui/shots/after_dark_adv.png) [`ui/shots/after_dark_adv.png`](ui/shots/after_dark_adv.png) · [稿](ui/mockup/index.html?theme=dark&page=adv) |
+| 首次引导 | ![浅色引导：选择模型并显示下载进度](ui/shots/after_light_onboard.png) [`ui/shots/after_light_onboard.png`](ui/shots/after_light_onboard.png) · [稿](ui/mockup/index.html?theme=light&page=onboard) | ![深色引导：选择模型并显示下载进度](ui/shots/after_dark_onboard.png) [`ui/shots/after_dark_onboard.png`](ui/shots/after_dark_onboard.png) · [稿](ui/mockup/index.html?theme=dark&page=onboard) |
+| 录音 HUD | ![浅色主题下的录音 HUD 各状态](ui/shots/after_light_hud.png) [`ui/shots/after_light_hud.png`](ui/shots/after_light_hud.png) · [稿](ui/mockup/index.html?theme=light&page=hud) | ![深色主题下的录音 HUD 各状态](ui/shots/after_dark_hud.png) [`ui/shots/after_dark_hud.png`](ui/shots/after_dark_hud.png) · [稿](ui/mockup/index.html?theme=dark&page=hud) |
 
 ```mermaid
 stateDiagram-v2
@@ -185,6 +202,10 @@ stateDiagram-v2
 ## 6. 录音 HUD
 
 窗口：`recording-overlay`，透明、无边框、置顶、不抢焦点，位于屏幕底部居中、距底 80px。实现时要注意 macOS 27 的 TSM 约束：HUD 只负责显示，不处理按键。
+
+| 浅色主题 | 深色主题 |
+|---|---|
+| ![浅色主题下的录音 HUD：录音、识别、加载、降级和结果](ui/shots/after_light_hud.png) [`ui/shots/after_light_hud.png`](ui/shots/after_light_hud.png) · [稿](ui/mockup/index.html?theme=light&page=hud) | ![深色主题下的录音 HUD：录音、识别、加载、降级和结果](ui/shots/after_dark_hud.png) [`ui/shots/after_dark_hud.png`](ui/shots/after_dark_hud.png) · [稿](ui/mockup/index.html?theme=dark&page=hud) |
 
 | 状态 | 内容 | 尺寸 |
 |---|---|---|
