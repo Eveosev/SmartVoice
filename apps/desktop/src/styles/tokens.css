@@ -1,0 +1,158 @@
+/* SmartVoice design tokens. Light is warm paper + terracotta.
+   Dark keeps the existing palette. Theme is selected with
+   html[data-theme="light"|"dark"]; omitting the attribute follows the system. */
+
+:root {
+  color-scheme: light;
+  --font-sans: "PingFang SC", "Noto Sans CJK SC", "Noto Sans SC", "WenQuanYi Micro Hei", system-ui, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", Menlo, monospace;
+  --text-display: 22px;
+  --text-display-lh: 30px;
+  --text-stat: 22px;
+  --text-stat-lh: 28px;
+  --text-title: 15px;
+  --text-title-lh: 22px;
+  --text-body: 14px;
+  --text-body-lh: 21px;
+  --text-sm: 13px;
+  --text-sm-lh: 19px;
+  --text-xs: 12px;
+  --text-xs-lh: 17px;
+  --text-overline: 11px;
+  --text-overline-lh: 16px;
+  --r-xs: 5px;
+  --r-sm: 6px;
+  --r-md: 8px;
+  --r-lg: 12px;
+  --r-xl: 14px;
+  --r-pill: 999px;
+  --s-1: 4px;
+  --s-2: 8px;
+  --s-3: 12px;
+  --s-4: 16px;
+  --s-5: 20px;
+  --s-6: 24px;
+  --s-8: 32px;
+  --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --dur-fast: 120ms;
+  --dur: 200ms;
+  --dur-hud: 180ms;
+  --sidebar-w: 200px;
+  --switch-knob: #ffffff;
+  --danger-fg: #ffffff;
+  --bg: #faf6ee;
+  --bg-sidebar: #f3ede2;
+  --surface: #fffdf8;
+  --surface-2: #f6f0e6;
+  --control: #efe7da;
+  --border: #e6dccb;
+  --border-strong: #d6c8b2;
+  --fg: #2b2520;
+  --fg-2: #5e544a;
+  --muted: #8c8173;
+  --accent: #c2410c;
+  --accent-hover: #a8380a;
+  --accent-soft: #fbe7d6;
+  --accent-fg: #ffffff;
+  --amber: #d97706;
+  --amber-soft: #fcefd3;
+  --success: #4d7c0f;
+  --danger: #b91c1c;
+  --danger-soft: #fbe2dd;
+  --info: #2563eb;
+  --hud-bg: rgba(43, 37, 32, 0.92);
+  --hud-fg: #fff8ee;
+  --shadow-1: 0 1px 2px rgba(80, 55, 30, 0.06), 0 1px 1px rgba(80, 55, 30, 0.04);
+  --shadow-2: 0 8px 24px rgba(80, 55, 30, 0.1);
+  --focus: 0 0 0 3px rgba(194, 65, 12, 0.25);
+  --card: var(--surface);
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #faf6ee;
+  --bg-sidebar: #f3ede2;
+  --surface: #fffdf8;
+  --surface-2: #f6f0e6;
+  --control: #efe7da;
+  --border: #e6dccb;
+  --border-strong: #d6c8b2;
+  --fg: #2b2520;
+  --fg-2: #5e544a;
+  --muted: #8c8173;
+  --accent: #c2410c;
+  --accent-hover: #a8380a;
+  --accent-soft: #fbe7d6;
+  --accent-fg: #ffffff;
+  --amber: #d97706;
+  --amber-soft: #fcefd3;
+  --success: #4d7c0f;
+  --danger: #b91c1c;
+  --danger-soft: #fbe2dd;
+  --info: #2563eb;
+  --hud-bg: rgba(43, 37, 32, 0.92);
+  --hud-fg: #fff8ee;
+  --shadow-1: 0 1px 2px rgba(80, 55, 30, 0.06), 0 1px 1px rgba(80, 55, 30, 0.04);
+  --shadow-2: 0 8px 24px rgba(80, 55, 30, 0.1);
+  --focus: 0 0 0 3px rgba(194, 65, 12, 0.25);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --bg: #11140f;
+    --bg-sidebar: #0d100b;
+    --surface: #1b2118;
+    --surface-2: #151a13;
+    --control: #151a13;
+    --border: #2c3528;
+    --border-strong: #3d5a2a;
+    --fg: #e8efe3;
+    --fg-2: #c3cebd;
+    --muted: #9aa894;
+    --accent: #7cb342;
+    --accent-hover: #8bc34a;
+    --accent-soft: #2a3b1f;
+    --accent-fg: #0e130b;
+    --amber: #e0b44e;
+    --amber-soft: #3a3018;
+    --success: #7cb342;
+    --danger: #e85d4c;
+    --danger-soft: #3b1d1a;
+    --info: #6fa8dc;
+    --hud-bg: rgba(17, 20, 15, 0.94);
+    --hud-fg: #e8efe3;
+    --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.4);
+    --shadow-2: 0 8px 24px rgba(0, 0, 0, 0.45);
+    --focus: 0 0 0 3px rgba(124, 179, 66, 0.3);
+  }
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #11140f;
+  --bg-sidebar: #0d100b;
+  --surface: #1b2118;
+  --surface-2: #151a13;
+  --control: #151a13;
+  --border: #2c3528;
+  --border-strong: #3d5a2a;
+  --fg: #e8efe3;
+  --fg-2: #c3cebd;
+  --muted: #9aa894;
+  --accent: #7cb342;
+  --accent-hover: #8bc34a;
+  --accent-soft: #2a3b1f;
+  --accent-fg: #0e130b;
+  --amber: #e0b44e;
+  --amber-soft: #3a3018;
+  --success: #7cb342;
+  --danger: #e85d4c;
+  --danger-soft: #3b1d1a;
+  --info: #6fa8dc;
+  --hud-bg: rgba(17, 20, 15, 0.94);
+  --hud-fg: #e8efe3;
+  --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.4);
+  --shadow-2: 0 8px 24px rgba(0, 0, 0, 0.45);
+  --focus: 0 0 0 3px rgba(124, 179, 66, 0.3);
+}

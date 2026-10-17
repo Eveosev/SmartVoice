@@ -1,31 +1,419 @@
-import { useEffect, useState } from "react";
-import { api, listenState, phaseLabel, type Phase } from "../../api";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { api, listenState, publishOverlayPrefs, type Phase, type Settings } from "../../api";
+import { displayText } from "../../format";
+import { HighlightedText } from "../../ui/Highlight";
+import { StatusDot } from "../../ui/StatusDot";
+import type { Anchor, HudMode } from "./geometry";
+import { anchorAt, dragOverlay, inDesktop, isPlacing, placeOverlay } from "./placement";
+
+type Visual =
+  | { mode: "hidden" }
+  | { mode: "dot" }
+  | { mode: "capsule"; kind: "recording" | "transcribing" | "downloading"; elapsed: number | null }
+  | { mode: "error"; message: string }
+  | { mode: "card"; text: string; marks: string[] };
+
+type Preview = "idle" | "dot" | "recording" | "transcribing" | "downloading" | "done" | "error";
+
+const DEMO: Preview[] = ["recording", "transcribing", "downloading", "done", "error", "dot"];
+
+function queryFlag(name: string): boolean {
+  try {
+    return new URLSearchParams(location.search).get(name) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function queryPreview(): Preview | null {
+  try {
+    const value = new URLSearchParams(location.search).get("state");
+    if (
+      value === "idle" ||
+      value === "dot" ||
+      value === "recording" ||
+      value === "transcribing" ||
+      value === "downloading" ||
+      value === "done" ||
+      value === "error"
+    ) {
+      return value;
+    }
+  } catch {
+    /* ignore */
+  }
+  return null;
+}
+
+function queryElapsed(): number | null {
+  try {
+    const raw = new URLSearchParams(location.search).get("elapsed");
+    if (!raw) return null;
+    const value = Number(raw);
+    return Number.isFinite(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+function clock(seconds: number): string {
+  const whole = Math.max(0, Math.floor(seconds));
+  return `${Math.floor(whole / 60)}:${String(whole % 60).padStart(2, "0")}`;
+}
+
+function Waveform({ level }: { level: number | null }) {
+  return (
+    <span className="hud-wave" aria-hidden="true">
+      {Array.from({ length: 16 }, (_, index) => {
+        const shape = 0.35 + ((index * 7) % 10) / 10;
+        const height = level == null ? undefined : 4 + Math.min(1, level * shape) * 18;
+        return (
+          <i
+            key={index}
+            style={
+              height == null
+                ? { animationDelay: `${(index % 8) * 70}ms` }
+                : { height, animation: "none" }
+            }
+          />
+        );
+      })}
+    </span>
+  );
+}
+
+function HudFace({
+  visual,
+  level,
+  locked,
+  onDrag,
+}: {
+  visual: Exclude<Visual, { mode: "hidden" }>;
+  level: number | null;
+  locked: boolean;
+  onDrag: () => void;
+}) {
+  const mode: HudMode = visual.mode === "capsule" ? "capsule" : visual.mode;
+  return (
+    <div
+      className={locked ? "hud is-locked" : "hud"}
+      data-mode={mode}
+      role="status"
+      aria-live="polite"
+      aria-label={visual.mode === "dot" ? "SmartVoice 空闲" : undefined}
+      onMouseDown={(event) => {
+        if (locked || event.button !== 0) return;
+        onDrag();
+      }}
+    >
+      {visual.mode === "dot" ? null : visual.mode === "capsule" && visual.kind === "recording" ? (
+        <>
+          <StatusDot tone="danger" />
+          <Waveform level={level} />
+          <span className="hud-time">{clock(visual.elapsed ?? 0)}</span>
+          <span className="hud-hint">松开结束</span>
+        </>
+      ) : visual.mode === "capsule" && visual.kind === "transcribing" ? (
+        <>
+          <StatusDot tone="busy" pulse />
+          <span>正在识别…</span>
+          <span className="hud-hint">{(visual.elapsed ?? 0).toFixed(1)}s</span>
+        </>
+      ) : visual.mode === "capsule" ? (
+        <>
+          <StatusDot tone="busy" pulse />
+          <span className="hud-ellipsis">模型加载中，说完会自动识别</span>
+        </>
+      ) : visual.mode === "error" ? (
+        <>
+          <StatusDot tone="danger" />
+          <span className="hud-ellipsis" title={visual.message}>
+            识别失败，录音已保存
+          </span>
+        </>
+      ) : (
+        <>
+          <div className="hud-row">
+            <StatusDot tone="ready" />
+            <span>已粘贴</span>
+            <span className="hud-hint">撤销替换 ⌘Z</span>
+          </div>
+          <p className="hud-text">
+            <HighlightedText text={visual.text} marks={visual.marks} />
+          </p>
+        </>
+      )}
+    </div>
+  );
+}
+
+function previewVisual(preview: Preview, elapsed: number | null): Visual {
+  switch (preview) {
+    case "idle":
+      return { mode: "hidden" };
+    case "dot":
+      return { mode: "dot" };
+    case "recording":
+      return { mode: "capsule", kind: "recording", elapsed: elapsed ?? 4 };
+    case "transcribing":
+      return { mode: "capsule", kind: "transcribing", elapsed: elapsed ?? 1.1 };
+    case "downloading":
+      return { mode: "capsule", kind: "downloading", elapsed: null };
+    case "error":
+      return { mode: "error", message: "识别失败，录音已保存" };
+    case "done":
+      return { mode: "card", text: "通富微电今天发布了三季度财报", marks: ["通富微电"] };
+  }
+}
+
+const SHEET: { label: string; preview: Preview }[] = [
+  { label: "空闲（默认隐藏）", preview: "idle" },
+  { label: "空闲时显示", preview: "dot" },
+  { label: "录音中", preview: "recording" },
+  { label: "识别中", preview: "transcribing" },
+  { label: "模型加载中", preview: "downloading" },
+  { label: "识别失败", preview: "error" },
+  { label: "完成", preview: "done" },
+];
+
+function overlaySlice(settings: Settings) {
+  return {
+    overlay_enabled: settings.overlay_enabled,
+    overlay_show_idle: settings.overlay_show_idle,
+    overlay_locked: settings.overlay_locked,
+    overlay_positions: settings.overlay_positions,
+  };
+}
 
 export function Overlay() {
+  const sheet = queryFlag("sheet");
+  const demo = queryFlag("demo");
+  const forced = queryPreview();
+  const [demoPreview, setDemoPreview] = useState<Preview>("recording");
   const [phase, setPhase] = useState<Phase>({ kind: "idle" });
-  const [hint, setHint] = useState("按住热键或点主窗口按钮");
+  const [enabled, setEnabled] = useState(true);
+  const [showIdle, setShowIdle] = useState(false);
+  const [locked, setLocked] = useState(false);
+  const [positions, setPositions] = useState<Record<string, Anchor>>({});
+  const [anchor, setAnchor] = useState<Anchor | null>(null);
+  const [prefsReady, setPrefsReady] = useState(sheet || demo || Boolean(forced));
+  const [level, setLevel] = useState<number | null>(null);
+  const [elapsed, setElapsed] = useState(0);
+  const [done, setDone] = useState<{ text: string; marks: string[] } | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const started = useRef(Date.now());
+  const positionsRef = useRef(positions);
+  positionsRef.current = positions;
 
   useEffect(() => {
-    let stop: () => void = () => {};
-    void api.phase().then((s) => {
-      setPhase(s.phase);
-      setHint(s.hotkey_ok ? "按住热键说话" : "用主窗口按钮录音");
+    if (!demo) return;
+    const id = window.setInterval(() => {
+      setDemoPreview((current) => DEMO[(DEMO.indexOf(current) + 1) % DEMO.length] ?? "recording");
+    }, 1600);
+    return () => window.clearInterval(id);
+  }, [demo]);
+
+  useEffect(() => {
+    if (sheet || forced || demo) return;
+    let stop = () => {};
+    void api.settings().then((settings) => {
+      const slice = overlaySlice(settings);
+      setEnabled(slice.overlay_enabled);
+      setShowIdle(slice.overlay_show_idle);
+      setLocked(slice.overlay_locked);
+      setPositions(slice.overlay_positions);
+      setPrefsReady(true);
     });
-    void listenState((s) => {
-      setPhase(s.phase);
-      if (s.last_text) setHint(s.last_text);
-      if (s.error) setHint(s.error);
+    void api.phase().then((state) => setPhase(state.phase));
+    void listenState((state) => {
+      setPhase(state.phase);
+      if (state.phase.kind === "recording" || state.phase.kind === "transcribing" || state.phase.kind === "downloading") {
+        setDone(null);
+        setError(null);
+        if (state.phase.kind === "recording") {
+          started.current = Date.now();
+          setElapsed(0);
+        }
+      }
+      if (state.error) {
+        setDone(null);
+        setError(displayText(state.error, "识别失败，录音已保存"));
+      } else if (state.phase.kind === "idle" && state.last_text) {
+        setError(null);
+        setDone({ text: state.last_text, marks: state.applied_cards ?? [] });
+      }
     }).then((unlisten) => {
       stop = unlisten;
     });
     return () => stop();
-  }, []);
+  }, [demo, forced, sheet]);
+
+  useEffect(() => {
+    if (sheet || forced || demo || !inDesktop()) return;
+    let stop = () => {};
+    let stopped = false;
+    void import("@tauri-apps/api/event").then(async ({ listen }) => {
+      const un = await listen<{
+        overlay_enabled?: boolean;
+        overlay_show_idle?: boolean;
+        overlay_locked?: boolean;
+        overlay_positions?: Record<string, Anchor>;
+        reset?: boolean;
+      }>("overlay-prefs", (event) => {
+        const payload = event.payload;
+        if (typeof payload.overlay_enabled === "boolean") setEnabled(payload.overlay_enabled);
+        if (typeof payload.overlay_show_idle === "boolean") setShowIdle(payload.overlay_show_idle);
+        if (typeof payload.overlay_locked === "boolean") setLocked(payload.overlay_locked);
+        if (payload.overlay_positions && typeof payload.overlay_positions === "object") {
+          setPositions(payload.overlay_positions);
+        }
+        if (payload.reset) setAnchor(null);
+      });
+      if (stopped) un();
+      else stop = un;
+    });
+    return () => {
+      stopped = true;
+      stop();
+    };
+  }, [demo, forced, sheet]);
+
+  useEffect(() => {
+    if (sheet || forced || demo || !inDesktop()) return;
+    let stop = () => {};
+    let stopped = false;
+    void import("@tauri-apps/api/event").then(async ({ listen }) => {
+      const un = await listen<number>("audio://level", (event) => {
+        const value = event.payload;
+        if (typeof value === "number" && Number.isFinite(value)) setLevel(Math.min(1, Math.max(0, value)));
+      });
+      if (stopped) un();
+      else stop = un;
+    });
+    return () => {
+      stopped = true;
+      stop();
+    };
+  }, [demo, forced, sheet]);
+
+  useEffect(() => {
+    if (!done) return;
+    const id = window.setTimeout(() => setDone(null), 1500);
+    return () => window.clearTimeout(id);
+  }, [done]);
+
+  useEffect(() => {
+    if (!error) return;
+    const id = window.setTimeout(() => setError(null), 3500);
+    return () => window.clearTimeout(id);
+  }, [error]);
+
+  useEffect(() => {
+    if (phase.kind !== "recording" && phase.kind !== "transcribing") return;
+    const id = window.setInterval(() => setElapsed((Date.now() - started.current) / 1000), 200);
+    return () => window.clearInterval(id);
+  }, [phase.kind]);
+
+  const liveVisual = useMemo<Visual>(() => {
+    if (!enabled) return { mode: "hidden" };
+    if (phase.kind === "recording") return { mode: "capsule", kind: "recording", elapsed };
+    if (phase.kind === "transcribing") return { mode: "capsule", kind: "transcribing", elapsed };
+    if (phase.kind === "downloading") return { mode: "capsule", kind: "downloading", elapsed: null };
+    if (error) return { mode: "error", message: error };
+    if (done) return { mode: "card", text: done.text, marks: done.marks };
+    if (showIdle) return { mode: "dot" };
+    return { mode: "hidden" };
+  }, [done, elapsed, enabled, error, phase.kind, showIdle]);
+
+  const shown: Visual = forced ? previewVisual(forced, queryElapsed()) : demo ? previewVisual(demoPreview, null) : liveVisual;
+  const placeMode: HudMode = shown.mode === "hidden" ? "capsule" : shown.mode === "capsule" ? "capsule" : shown.mode;
+  const anchorRef = useRef(anchor);
+  anchorRef.current = anchor;
+
+  useEffect(() => {
+    if (sheet || !prefsReady || !inDesktop()) return;
+    let cancelled = false;
+    void placeOverlay({
+      visible: shown.mode !== "hidden",
+      mode: placeMode,
+      anchor: anchorRef.current,
+      positions,
+    }).then((placed) => {
+      if (cancelled || !placed) return;
+      setAnchor((current) => current ?? placed.anchor);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [placeMode, positions, prefsReady, sheet, shown.mode]);
+
+  useEffect(() => {
+    if (sheet || demo || forced || !inDesktop()) return;
+    let unlisten = () => {};
+    let timer = 0;
+    let stopped = false;
+    void (async () => {
+      const { getCurrentWindow } = await import("@tauri-apps/api/window");
+      const un = await getCurrentWindow().onMoved(({ payload }) => {
+        if (isPlacing()) return;
+        window.clearTimeout(timer);
+        timer = window.setTimeout(() => {
+          void (async () => {
+            const next = await anchorAt(payload);
+            if (!next || stopped) return;
+            setAnchor(next.anchor);
+            const settings = await api.settings();
+            const merged = {
+              ...settings,
+              overlay_positions: { ...settings.overlay_positions, ...positionsRef.current, [next.key]: next.anchor },
+            };
+            await api.saveSettings(merged);
+            await publishOverlayPrefs(merged);
+          })();
+        }, 400);
+      });
+      if (stopped) un();
+      else unlisten = un;
+    })();
+    return () => {
+      stopped = true;
+      window.clearTimeout(timer);
+      unlisten();
+    };
+  }, [demo, forced, sheet]);
+
+  if (sheet) {
+    return (
+      <div className="hud-sheet">
+        {SHEET.map((item) => {
+          const visual = previewVisual(item.preview, null);
+          return (
+            <div className="hud-shot" key={item.preview}>
+              <div className="hudlbl">{item.label}</div>
+              {visual.mode === "hidden" ? (
+                <p className="hud-hidden-note">空闲时不占屏幕</p>
+              ) : (
+                <HudFace visual={visual} level={null} locked={false} onDrag={() => {}} />
+              )}
+            </div>
+          );
+        })}
+      </div>
+    );
+  }
+
+  if (shown.mode === "hidden") return <div className="hud-stage" />;
 
   return (
-    <div className="overlay-bar">
-      <span className={`dot ${phase.kind}`} aria-hidden />
-      <strong>{phaseLabel(phase)}</strong>
-      <span className="muted">{hint}</span>
+    <div className="hud-stage">
+      <HudFace
+        visual={shown}
+        level={level}
+        locked={locked}
+        onDrag={() => {
+          void dragOverlay();
+        }}
+      />
     </div>
   );
 }

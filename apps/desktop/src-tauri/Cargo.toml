@@ -28,4 +28,4 @@ smartvoice-hotkey.workspace = true
 smartvoice-storage.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri = { version = "2", features = ["tray-icon", "image-png", "macos-private-api"] }

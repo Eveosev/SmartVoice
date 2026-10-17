@@ -4,6 +4,22 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>SmartVoice · Recording</title>
+    <script>
+      (function () {
+        try {
+          document.documentElement.setAttribute("data-overlay", "");
+          var params = new URLSearchParams(location.search);
+          if (params.get("sheet") === "1") document.documentElement.setAttribute("data-sheet", "");
+          if (params.get("demo") === "1") document.documentElement.setAttribute("data-demo", "");
+          var query = params.get("theme");
+          var stored = localStorage.getItem("smartvoice.theme");
+          var choice = query || stored || "system";
+          if (choice === "light" || choice === "dark") {
+            document.documentElement.setAttribute("data-theme", choice);
+          }
+        } catch (e) {}
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>

@@ -4,6 +4,19 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>SmartVoice</title>
+    <script>
+      (function () {
+        try {
+          var params = new URLSearchParams(location.search);
+          var query = params.get("theme");
+          var stored = localStorage.getItem("smartvoice.theme");
+          var choice = query || stored || "system";
+          if (choice === "light" || choice === "dark") {
+            document.documentElement.setAttribute("data-theme", choice);
+          }
+        } catch (e) {}
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>
