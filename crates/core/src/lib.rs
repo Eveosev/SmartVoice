@@ -7,24 +7,26 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use smartvoice_asr::{
-    build_initial_prompt, default_models_dir, ensure_model, listed_asr_models,
-    resolve_language_hint, status_for, AsrBackend, AsrRequest, ModelSearch, ModelSpec, ModelStatus,
-    ScriptedBackend, WhisperCppBackend,
+    build_initial_prompt, default_models_dir, listed_asr_models, resolve_language_hint, status_for,
+    AsrBackend, AsrRequest, ModelSearch, ModelSpec, ModelStatus, ScriptedBackend,
 };
 use smartvoice_audio::{list_input_devices, AudioCapture, AudioChunk, AudioDeviceInfo};
+use smartvoice_backend::BackendManager;
 use smartvoice_hotkey::{HotkeyWatcher, KeyBinding};
 use smartvoice_inject::{default_injector, FocusKind, Injector};
 use smartvoice_kb::{
     apply_rewrite, CardQuery, ContextSnapshot, CorrectionEvent, EntityCard, HotwordSet,
     ImportReport, KbStore, RetrievalLogEntry, RetrievalOutcome,
 };
-use smartvoice_llm::{
-    llm_is_cloud, polish_system, validate_polish, OpenAiCompatibleBackend, PolishRequest,
-};
+use smartvoice_llm::{llm_is_cloud, polish_system, validate_polish, PolishRequest};
 use smartvoice_storage::{AppSettings, HistoryRecord};
 use thiserror::Error;
 use uuid::Uuid;
 
+pub use smartvoice_backend::{
+    detect_hardware, BackendKind, BackendState, BackendStatus, HardwareInfo, Role, StatusListener,
+    STATUS_EVENT,
+};
 pub use smartvoice_hotkey::{
     known_key_names, HotkeyAction, HotkeyError, HotkeyEvent, KeyEventKind,
 };
@@ -118,6 +120,7 @@ pub struct Engine {
     /// Last request passed to ASR. Read by tests; also useful when tracing a session.
     #[allow(dead_code)]
     last_asr: Option<AsrRequest>,
+    backends: BackendManager,
 }
 
 impl Engine {
@@ -133,7 +136,13 @@ impl Engine {
         let db = smartvoice_storage::Database::open(&paths.db_path)?;
         let kb = KbStore::open(db)?;
         let settings = AppSettings::load(&paths.settings_path);
-        Ok(Self {
+        let backends = BackendManager::from_settings(
+            &settings.model_id,
+            settings.llm_enabled,
+            &settings.llm_base_url,
+            &settings.llm_model,
+        );
+        let engine = Self {
             settings,
             paths,
             kb,
@@ -145,7 +154,10 @@ impl Engine {
             session_hotwords: HotwordSet::default(),
             session_live: false,
             last_asr: None,
-        })
+            backends,
+        };
+        engine.backends.refresh_initial(&engine.model_search());
+        Ok(engine)
     }
 
     pub fn phase(&self) -> DictationPhase {
@@ -161,8 +173,24 @@ impl Engine {
     }
 
     pub fn save_settings(&mut self, settings: AppSettings) -> Result<(), CoreError> {
+        let asr_changed = self.settings.model_id != settings.model_id
+            || self.settings.models_dir != settings.models_dir;
+        let llm_changed = self.settings.llm_enabled != settings.llm_enabled
+            || self.settings.llm_base_url != settings.llm_base_url
+            || self.settings.llm_model != settings.llm_model;
         self.settings = settings;
         self.settings.save(&self.paths.settings_path)?;
+        self.backends.apply_settings(
+            &smartvoice_backend::SettingsPatch {
+                asr_model: &self.settings.model_id,
+                asr_changed,
+                llm_enabled: self.settings.llm_enabled,
+                llm_endpoint: &self.settings.llm_base_url,
+                llm_model: &self.settings.llm_model,
+                llm_changed,
+            },
+            &self.model_search(),
+        );
         Ok(())
     }
 
@@ -287,18 +315,22 @@ impl Engine {
 
     pub fn ensure_model(
         &mut self,
-        mut on_progress: impl FnMut(u64, Option<u64>),
+        on_progress: impl FnMut(u64, Option<u64>),
     ) -> Result<PathBuf, CoreError> {
         self.phase = DictationPhase::Downloading {
             received: 0,
             total: None,
         };
         let search = self.model_search();
-        let result = ensure_model(&self.settings.model_id, &search, |r, t| {
-            on_progress(r, t);
-        });
+        let mut on_progress = on_progress;
+        let result = self
+            .backends
+            .fetch_model(&self.settings.model_id, &search, &mut on_progress);
+        if result.is_ok() {
+            self.backends.note_asr_success();
+        }
         self.phase = DictationPhase::Idle;
-        Ok(result?)
+        result.map_err(Into::into)
     }
 
     pub fn begin_dictation(&mut self) -> Result<(), CoreError> {
@@ -363,10 +395,14 @@ impl Engine {
         let transcript = if let Some(scripted) = &self.scripted {
             scripted.transcribe(&chunk, &request)?
         } else {
-            let model_path =
-                ensure_model(&self.settings.model_id, &self.model_search(), on_download)?;
-            let asr = WhisperCppBackend::open(&model_path)?;
-            asr.transcribe(&chunk, &request)?
+            let mut on_download = on_download;
+            self.backends.transcribe_capture(
+                &chunk,
+                &request,
+                &self.settings.model_id,
+                &self.model_search(),
+                &mut on_download,
+            )?
         };
         let raw = transcript.text.trim().to_string();
         let outcome = self.kb.retrieve(
@@ -441,24 +477,81 @@ impl Engine {
     }
 
     fn polish_or_keep(&self, rewritten: &str, outcome: &RetrievalOutcome) -> String {
-        let backend = OpenAiCompatibleBackend {
-            base_url: self.settings.llm_base_url.clone(),
-            model: self.settings.llm_model.clone(),
-            timeout: std::time::Duration::from_secs(3),
-        };
+        self.backends.sync_llm(
+            self.settings.llm_enabled,
+            &self.settings.llm_base_url,
+            &self.settings.llm_model,
+        );
         let req = PolishRequest {
             transcript: rewritten.to_string(),
             entity_cards: outcome.inject_cards.clone(),
             system_prompt: polish_system(&outcome.prompt_block),
             extra_context: None,
         };
-        match backend.polish(&req) {
+        match self.backends.polish(&req) {
             Ok(resp) => validate_polish(rewritten, &resp.text, &outcome.inject_cards),
             Err(err) => {
                 eprintln!("smartvoice: llm polish skipped ({err})");
                 rewritten.to_string()
             }
         }
+    }
+
+    pub fn backend_statuses(&self, role: Option<Role>) -> Vec<BackendStatus> {
+        self.backends.statuses(role)
+    }
+
+    pub fn set_backend_listener(&self, listener: StatusListener) {
+        self.backends.set_listener(listener);
+    }
+
+    pub fn publish_backend_status(&self) {
+        self.backends.refresh_initial(&self.model_search());
+    }
+
+    pub fn backend_prepare(&self, role: Role) -> Result<(), CoreError> {
+        self.backends
+            .prepare(role, &self.model_search())
+            .map_err(Into::into)
+    }
+
+    pub fn backend_unload(&self, role: Role) -> Result<(), CoreError> {
+        self.backends.unload(role).map_err(Into::into)
+    }
+
+    pub fn backend_retry_now(&self, role: Role) -> Result<(), CoreError> {
+        self.backends
+            .retry_now(role, &self.model_search())
+            .map_err(Into::into)
+    }
+
+    /// Persists a B1 backend choice. Unsupported kinds leave settings unchanged.
+    /// `api_key` is intentionally not a parameter: B1 does not store secrets.
+    pub fn backend_switch(
+        &mut self,
+        role: Role,
+        kind: BackendKind,
+        model: String,
+        endpoint: Option<String>,
+    ) -> Result<BackendStatus, CoreError> {
+        let status = self.backends.switch(
+            role,
+            kind,
+            &model,
+            endpoint.as_deref(),
+            &self.model_search(),
+        )?;
+        match role {
+            Role::Asr => self.settings.model_id = model,
+            Role::Llm => {
+                self.settings.llm_model = model;
+                if let Some(endpoint) = endpoint {
+                    self.settings.llm_base_url = endpoint;
+                }
+            }
+        }
+        self.settings.save(&self.paths.settings_path)?;
+        Ok(status)
     }
 
     pub fn transcribe_wav(
@@ -468,6 +561,22 @@ impl Engine {
     ) -> Result<DictationOutcome, CoreError> {
         let chunk = smartvoice_audio::load_wav(path)?;
         self.transcribe_chunk(chunk, on_download)
+    }
+}
+
+impl From<smartvoice_backend::BackendError> for CoreError {
+    fn from(err: smartvoice_backend::BackendError) -> Self {
+        match err {
+            smartvoice_backend::BackendError::Asr(err) => CoreError::Asr(err),
+            smartvoice_backend::BackendError::Llm(err) => {
+                CoreError::Asr(smartvoice_asr::AsrError::Inference(err.to_string()))
+            }
+            smartvoice_backend::BackendError::Failed {
+                message_zh, detail, ..
+            } => CoreError::Asr(smartvoice_asr::AsrError::Inference(format!(
+                "{message_zh} {detail}"
+            ))),
+        }
     }
 }
 
@@ -660,6 +769,30 @@ mod tests {
         assert_eq!(Settings::default().language.as_deref(), Some("zh"));
         assert_eq!(resolve_language_hint(None).as_deref(), Some("zh"));
         assert!(resolve_initial_prompt(Some("zh")).unwrap().contains("中文"));
+    }
+
+    #[test]
+    fn backend_status_selects_whisper_and_leaves_polish_off() {
+        let paths = unique_paths();
+        let engine =
+            Engine::open_with_paths(paths, Some(ScriptedBackend { text: "hi".into() })).unwrap();
+        let statuses = engine.backend_statuses(None);
+        assert_eq!(statuses.len(), 2);
+        let asr = statuses
+            .iter()
+            .find(|status| status.role == Role::Asr)
+            .unwrap();
+        let llm = statuses
+            .iter()
+            .find(|status| status.role == Role::Llm)
+            .unwrap();
+        assert_eq!(asr.kind, BackendKind::WhisperInproc);
+        assert_eq!(asr.model.as_deref(), Some("whisper-base"));
+        assert_eq!(llm.kind, BackendKind::Ollama);
+        assert_eq!(llm.model.as_deref(), Some("qwen2.5:3b"));
+        assert_eq!(llm.state, smartvoice_backend::BackendState::Unconfigured);
+        assert!(llm.error.is_none());
+        assert!(!engine.settings.llm_enabled);
     }
 
     #[test]

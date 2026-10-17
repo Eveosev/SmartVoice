@@ -1,0 +1,21 @@
+[package]
+name = "smartvoice-backend"
+description = "ASR/LLM backend manager, status state machine, and the in-process adapters"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+ureq.workspace = true
+smartvoice-asr.workspace = true
+smartvoice-audio.workspace = true
+smartvoice-kb.workspace = true
+smartvoice-llm.workspace = true

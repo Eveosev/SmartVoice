@@ -8,10 +8,10 @@ mod manifest;
 mod whisper;
 
 pub use download::{
-    check_existing, default_models_dir, ensure_model, platform_cache_models_dir, resolve_model,
-    status_for, xdg_cache_models_dir, ModelSearch, ModelSource, ModelStatus,
+    check_existing, default_models_dir, ensure_model, model_path, platform_cache_models_dir,
+    resolve_model, status_for, xdg_cache_models_dir, ModelSearch, ModelSource, ModelStatus,
 };
-pub use manifest::{default_model_id, listed_asr_models, ModelSpec, MANIFEST_TOML};
+pub use manifest::{default_model_id, find_model, listed_asr_models, ModelSpec, MANIFEST_TOML};
 pub use whisper::WhisperCppBackend;
 
 /// Default whisper language when settings omit a value.

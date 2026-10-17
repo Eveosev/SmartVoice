@@ -102,6 +102,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "async-trait"
+version = "0.1.92"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "82f6aeea286b8eb4dd3431a1be1b59d290ace00f5bfd8e2a159bc2a05e2c1667"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.9",
+]
+
+[[package]]
 name = "atk"
 version = "0.18.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3808,6 +3819,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "smartvoice-backend"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "serde",
+ "serde_json",
+ "smartvoice-asr",
+ "smartvoice-audio",
+ "smartvoice-kb",
+ "smartvoice-llm",
+ "thiserror 2.0.21",
+ "ureq",
+ "uuid",
+]
+
+[[package]]
 name = "smartvoice-context"
 version = "0.1.0"
 dependencies = [
@@ -3823,6 +3851,7 @@ dependencies = [
  "serde",
  "smartvoice-asr",
  "smartvoice-audio",
+ "smartvoice-backend",
  "smartvoice-context",
  "smartvoice-hotkey",
  "smartvoice-inject",

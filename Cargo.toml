@@ -12,6 +12,7 @@ members = [
     "crates/context",
     "crates/sync",
     "crates/core",
+    "crates/backend",
 ]
 
 [workspace.package]
@@ -35,6 +36,7 @@ smartvoice-inject = { path = "crates/inject" }
 smartvoice-context = { path = "crates/context" }
 smartvoice-sync = { path = "crates/sync" }
 smartvoice-core = { path = "crates/core" }
+smartvoice-backend = { path = "crates/backend" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -49,6 +51,8 @@ sha2 = "0.10"
 toml = "0.8"
 dirs = "5"
 uuid = { version = "1", features = ["v4"] }
+async-trait = "0.1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 arboard = "3"
 enigo = "0.3"
 evdev = "0.13"

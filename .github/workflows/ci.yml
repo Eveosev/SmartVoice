@@ -62,10 +62,14 @@ jobs:
         run: cargo check -p smartvoice-llm --all-targets
       - name: Check asr crate
         run: cargo check -p smartvoice-asr --all-targets
+      - name: Check backend crate
+        run: cargo check -p smartvoice-backend --all-targets
       - name: Check core crate
         run: cargo check -p smartvoice-core --all-targets
       - name: Check desktop lib
         run: cargo check -p smartvoice-desktop --lib
+      - name: Test backend crate
+        run: cargo test -p smartvoice-backend
       - name: Test hotkey crate
         run: cargo test -p smartvoice-hotkey
       - name: Test inject crate
