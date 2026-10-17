@@ -356,6 +356,7 @@ export type BackendStatus = {
 
 export async function listenBackendStatus(cb: (status: BackendStatus) => void): Promise<() => void> {
   try {
+    if (typeof window !== "undefined" && window.__SV_MOCK_INVOKE__) return () => {};
     const { listen } = await import("@tauri-apps/api/event");
     const un = await listen<BackendStatus>("backend://status", (event) => cb(event.payload));
     return () => {
