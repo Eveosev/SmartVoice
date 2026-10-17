@@ -57,9 +57,19 @@ fn emit_state(app: &AppHandle, extra: Option<UiState>) {
         ui(engine.phase(), None, None, HotkeyWatcher::probe().is_ok())
     });
     let _ = app.emit("dictation-state", state);
-    if let Some(overlay) = app.get_webview_window("overlay") {
-        let _ = overlay.show();
-    }
+}
+
+/// Window flags for the recording HUD. `setup` runs on the main thread.
+/// The dictation worker must not call AppKit, TSM, or HIToolbox.
+fn configure_overlay(app: &AppHandle) {
+    let Some(overlay) = app.get_webview_window("overlay") else {
+        return;
+    };
+    let _ = overlay.set_focusable(false);
+    let _ = overlay.set_always_on_top(true);
+    let _ = overlay.set_visible_on_all_workspaces(true);
+    let _ = overlay.set_skip_taskbar(true);
+    let _ = overlay.set_shadow(false);
 }
 
 fn begin_locked(app: &AppHandle) -> Result<(), String> {
@@ -600,6 +610,7 @@ pub fn run() {
         })
         .setup(|app| {
             setup_tray(app.handle())?;
+            configure_overlay(app.handle());
             setup_hotkeys(app.handle());
             setup_backend_events(app.handle());
             emit_state(app.handle(), None);

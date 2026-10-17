@@ -1,3 +1,17 @@
+import {
+  normalizeCards,
+  normalizeHistory,
+  normalizeKeys,
+  normalizeLogs,
+  normalizeMics,
+  normalizeModels,
+  normalizeUiState,
+} from "./normalize";
+import { backendSettings, commandSettings, fallbackSettings, hydrateSettings, prefsFromSettings, saveUiPrefs } from "./prefs";
+import type { ThemeChoice } from "./theme";
+
+export type { ThemeChoice };
+
 export type Phase =
   | { kind: "idle" }
   | { kind: "recording" }
@@ -14,6 +28,18 @@ export type Settings = {
   llm_enabled: boolean;
   llm_base_url: string;
   llm_model: string;
+  /** UI preference. Forwarded on save; older engines ignore it. */
+  theme: ThemeChoice;
+  /** Experimental, default off. Persisted locally until the engine stores it. */
+  encrypt_local_data: boolean;
+  asr_confidence_weighting: boolean;
+  polish_timeout_secs: number;
+  polish_temperature: number;
+  /** Recording HUD. Persisted in settings and mirrored to local prefs. */
+  overlay_enabled: boolean;
+  overlay_show_idle: boolean;
+  overlay_locked: boolean;
+  overlay_positions: Record<string, { x: number; y: number }>;
 };
 
 export type HistoryRecord = {
@@ -113,24 +139,27 @@ export type CorrectionEvent = {
   created_at: number;
 };
 
-const fallbackSettings: Settings = {
-  hotkey: "RightAlt",
-  hold_to_talk: true,
-  model_id: "whisper-base",
-  mic_device_id: null,
-  language: "zh",
-  models_dir: null,
-  llm_enabled: false,
-  llm_base_url: "http://127.0.0.1:11434/v1",
-  llm_model: "qwen2.5:3b",
-};
+type MockInvoke = <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+
+declare global {
+  interface Window {
+    __SV_MOCK_INVOKE__?: MockInvoke;
+  }
+}
 
 async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   try {
+    if (typeof window !== "undefined" && window.__SV_MOCK_INVOKE__) {
+      return await window.__SV_MOCK_INVOKE__<T>(cmd, args);
+    }
     const mod = await import("@tauri-apps/api/core");
     return await mod.invoke<T>(cmd, args);
   } catch (err) {
-    if (err instanceof TypeError && String(err).includes("invoke")) {
+    const message = String(err);
+    if (
+      (err instanceof TypeError && message.includes("invoke")) ||
+      message.includes("__TAURI_INTERNALS__")
+    ) {
       throw new Error("需要在 SmartVoice 桌面应用里操作");
     }
     throw err;
@@ -139,6 +168,10 @@ async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T
 
 export async function inTauri(): Promise<boolean> {
   try {
+    if (typeof window !== "undefined" && window.__SV_MOCK_INVOKE__) {
+      await window.__SV_MOCK_INVOKE__("app_info");
+      return true;
+    }
     const { invoke: inv } = await import("@tauri-apps/api/core");
     await inv("app_info");
     return true;
@@ -147,38 +180,51 @@ export async function inTauri(): Promise<boolean> {
   }
 }
 
+const idleState = (): UiState => ({
+  phase: { kind: "idle" },
+  last_text: null,
+  error: null,
+  hotkey_ok: false,
+  applied_cards: [],
+});
+
+async function saveSettings(settings: Settings): Promise<void> {
+  saveUiPrefs(prefsFromSettings(settings));
+  const full = commandSettings(settings);
+  try {
+    await invoke<void>("save_settings", { settings: full });
+  } catch (err) {
+    const message = String(err);
+    if (message.includes("unknown field") || message.includes("invalid args")) {
+      await invoke<void>("save_settings", { settings: backendSettings(settings) });
+      return;
+    }
+    throw err;
+  }
+}
+
 export const api = {
-  settings: () => invoke<Settings>("get_settings").catch(() => fallbackSettings),
-  saveSettings: (settings: Settings) => invoke<void>("save_settings", { settings }),
-  history: () => invoke<HistoryRecord[]>("list_history").catch(() => []),
-  mics: () => invoke<MicInfo[]>("list_mics").catch(() => []),
-  models: () => invoke<ModelSpec[]>("list_models").catch(() => [
-    { id: "whisper-tiny" },
-    { id: "whisper-base" },
-    { id: "whisper-small" },
-  ]),
+  settings: () =>
+    invoke<unknown>("get_settings")
+      .then((raw) => hydrateSettings(raw))
+      .catch(() => hydrateSettings(fallbackSettings())),
+  saveSettings,
+  history: () => invoke<unknown>("list_history").then(normalizeHistory).catch(() => []),
+  mics: () => invoke<unknown>("list_mics").then(normalizeMics).catch(() => []),
+  models: () =>
+    invoke<unknown>("list_models")
+      .then(normalizeModels)
+      .catch(() => normalizeModels([{ id: "whisper-tiny" }, { id: "whisper-base" }, { id: "whisper-small" }])),
   hotkeys: () =>
-    invoke<string[]>("list_hotkeys").catch(() => [
-      "RightAlt",
-      "LeftAlt",
-      "RightCtrl",
-      "F8",
-    ]),
-  phase: () =>
-    invoke<UiState>("get_phase").catch(
-      (): UiState => ({
-        phase: { kind: "idle" },
-        last_text: null,
-        error: null,
-        hotkey_ok: false,
-        applied_cards: [],
-      }),
-    ),
+    invoke<unknown>("list_hotkeys")
+      .then(normalizeKeys)
+      .catch(() => ["RightAlt", "LeftAlt", "RightCtrl", "F8"]),
+  phase: () => invoke<unknown>("get_phase").then(normalizeUiState).catch(idleState),
   modelStatus: () => invoke<ModelStatus>("model_status"),
   cards: (search?: string) =>
-    invoke<EntityCard[]>("list_cards", { search: search || null, project_id: null, limit: 200 }).catch(
-      () => [],
-    ),
+    invoke<unknown>("list_cards", { search: search || null, project_id: null, limit: 200 })
+      .then(normalizeCards)
+      .catch(() => []),
   upsertCard: (card: EntityCard) => invoke<EntityCard>("upsert_card", { card }),
   findDuplicateCard: (
     name: string,
@@ -206,7 +252,7 @@ export const api = {
       card_id: cardId ?? null,
     }),
   retrievalDebug: (historyId: string) =>
-    invoke<RetrievalLogEntry[]>("retrieval_debug", { history_id: historyId }).catch(() => []),
+    invoke<unknown>("retrieval_debug", { history_id: historyId }).then(normalizeLogs).catch(() => []),
   rejectRetrieval: (historyId: string, cardId: string) =>
     invoke<void>("reject_retrieval", { history_id: historyId, card_id: cardId }),
   undoRewrite: (historyId: string) => invoke<void>("undo_rewrite", { history_id: historyId }),
@@ -217,8 +263,47 @@ export const api = {
     invoke<BackendStatus[]>("backend_status", { role: role ?? null }),
 };
 
+export type OverlayPrefs = {
+  overlay_enabled: boolean;
+  overlay_show_idle: boolean;
+  overlay_locked: boolean;
+  overlay_positions: Settings["overlay_positions"];
+  reset?: boolean;
+};
+
+export async function publishOverlayPrefs(settings: Settings, extra?: { reset?: boolean }): Promise<void> {
+  const payload: OverlayPrefs = {
+    overlay_enabled: settings.overlay_enabled,
+    overlay_show_idle: settings.overlay_show_idle,
+    overlay_locked: settings.overlay_locked,
+    overlay_positions: settings.overlay_positions,
+    reset: Boolean(extra?.reset),
+  };
+  try {
+    if (typeof window !== "undefined" && window.__SV_MOCK_INVOKE__) return;
+    const { emit } = await import("@tauri-apps/api/event");
+    await emit("overlay-prefs", payload);
+  } catch {
+    /* browser preview */
+  }
+}
+
+export async function listenOverlayPrefs(cb: (prefs: OverlayPrefs) => void): Promise<() => void> {
+  try {
+    if (typeof window !== "undefined" && window.__SV_MOCK_INVOKE__) return () => {};
+    const { listen } = await import("@tauri-apps/api/event");
+    const un = await listen<OverlayPrefs>("overlay-prefs", (event) => cb(event.payload));
+    return () => {
+      un();
+    };
+  } catch {
+    return () => {};
+  }
+}
+
 export async function listenKb(cb: (reason: string) => void): Promise<() => void> {
   try {
+    if (typeof window !== "undefined" && window.__SV_MOCK_INVOKE__) return () => {};
     const { listen } = await import("@tauri-apps/api/event");
     const un = await listen<{ reason: string }>("kb-changed", (e) => cb(e.payload.reason));
     return () => {
@@ -283,8 +368,9 @@ export async function listenBackendStatus(cb: (status: BackendStatus) => void): 
 
 export async function listenState(cb: (s: UiState) => void): Promise<() => void> {
   try {
+    if (typeof window !== "undefined" && window.__SV_MOCK_INVOKE__) return () => {};
     const { listen } = await import("@tauri-apps/api/event");
-    const un = await listen<UiState>("dictation-state", (e) => cb(e.payload));
+    const un = await listen<UiState>("dictation-state", (e) => cb(normalizeUiState(e.payload)));
     return () => {
       un();
     };
@@ -331,8 +417,8 @@ export function sourceLabel(source?: ModelStatus["source"]): string {
   }
 }
 
-export function phaseLabel(phase: Phase): string {
-  switch (phase.kind) {
+export function phaseLabel(phase: Phase | null | undefined): string {
+  switch (phase?.kind) {
     case "idle":
       return "空闲";
     case "recording":
@@ -340,8 +426,14 @@ export function phaseLabel(phase: Phase): string {
     case "transcribing":
       return "转写中";
     case "downloading": {
-      const tot = phase.total ? ` / ${Math.round(phase.total / 1e6)} MB` : "";
-      return `下载模型 ${Math.round(phase.received / 1e6)} MB${tot}`;
+      const received = Number.isFinite(phase.received) ? phase.received : 0;
+      const tot =
+        typeof phase.total === "number" && Number.isFinite(phase.total)
+          ? ` / ${Math.round(phase.total / 1e6)} MB`
+          : "";
+      return `下载模型 ${Math.round(received / 1e6)} MB${tot}`;
     }
+    default:
+      return "空闲";
   }
 }

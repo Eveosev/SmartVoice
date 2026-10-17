@@ -1,10 +1,13 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import "../../styles/base.css";
-import { Hub } from "./Hub";
+import { bootTheme } from "../../theme";
+import { Shell } from "./Shell";
+
+bootTheme();
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
-    <Hub />
+    <Shell />
   </StrictMode>,
 );

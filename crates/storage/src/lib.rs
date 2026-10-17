@@ -2,6 +2,7 @@
 //!
 //! SQLCipher (LOCAL_PLAN) is deferred; M0/M1 use bundled rusqlite.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
@@ -17,6 +18,17 @@ fn default_llm_base_url() -> String {
 
 fn default_llm_model() -> String {
     "qwen2.5:3b".into()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Logical bottom-center of the recording overlay, in CSS pixels.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct OverlayPoint {
+    pub x: f64,
+    pub y: f64,
 }
 
 #[derive(Debug, Error)]
@@ -61,6 +73,18 @@ pub struct AppSettings {
     pub llm_base_url: String,
     #[serde(default = "default_llm_model")]
     pub llm_model: String,
+    /// Recording HUD. On by default; the window stays hidden until a session starts.
+    #[serde(default = "default_true")]
+    pub overlay_enabled: bool,
+    /// When false, idle hides the HUD. When true, idle shrinks to a dot.
+    #[serde(default)]
+    pub overlay_show_idle: bool,
+    /// When true, the capsule ignores drag.
+    #[serde(default)]
+    pub overlay_locked: bool,
+    /// Per-display logical bottom-center. Key is the monitor name, or a bounds fallback.
+    #[serde(default)]
+    pub overlay_positions: BTreeMap<String, OverlayPoint>,
 }
 
 impl Default for AppSettings {
@@ -75,6 +99,10 @@ impl Default for AppSettings {
             llm_enabled: false,
             llm_base_url: default_llm_base_url(),
             llm_model: default_llm_model(),
+            overlay_enabled: true,
+            overlay_show_idle: false,
+            overlay_locked: false,
+            overlay_positions: BTreeMap::new(),
         }
     }
 }
@@ -331,10 +359,14 @@ mod tests {
     #[test]
     fn settings_roundtrip() {
         let path = std::env::temp_dir().join(format!("sv-settings-{}.json", std::process::id()));
+        let mut overlay_positions = BTreeMap::new();
+        overlay_positions.insert("Built-in".into(), OverlayPoint { x: 640.0, y: 800.0 });
         let s = AppSettings {
             hotkey: "F8".into(),
             model_id: "whisper-tiny".into(),
             models_dir: Some("/tmp/sv-models".into()),
+            overlay_show_idle: true,
+            overlay_positions,
             ..AppSettings::default()
         };
         s.save(&path).unwrap();
@@ -343,6 +375,13 @@ mod tests {
         assert_eq!(loaded.model_id, "whisper-tiny");
         assert_eq!(loaded.language.as_deref(), Some("zh"));
         assert_eq!(loaded.models_dir.as_deref(), Some("/tmp/sv-models"));
+        assert!(loaded.overlay_enabled);
+        assert!(loaded.overlay_show_idle);
+        assert!(!loaded.overlay_locked);
+        assert_eq!(
+            loaded.overlay_positions.get("Built-in"),
+            Some(&OverlayPoint { x: 640.0, y: 800.0 })
+        );
         let _ = std::fs::remove_file(&path);
     }
 
@@ -360,6 +399,10 @@ mod tests {
         assert_eq!(loaded.llm_base_url, "http://127.0.0.1:11434/v1");
         assert_eq!(loaded.llm_model, "qwen2.5:3b");
         assert_eq!(loaded.hotkey, "F8");
+        assert!(loaded.overlay_enabled);
+        assert!(!loaded.overlay_show_idle);
+        assert!(!loaded.overlay_locked);
+        assert!(loaded.overlay_positions.is_empty());
         let _ = std::fs::remove_file(&path);
     }
 

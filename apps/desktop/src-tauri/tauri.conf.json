@@ -11,24 +11,32 @@
   },
   "app": {
     "withGlobalTauri": true,
+    "macOSPrivateApi": true,
     "windows": [
       {
         "label": "main",
         "title": "SmartVoice",
-        "width": 920,
-        "height": 680,
+        "width": 1080,
+        "height": 720,
         "url": "src/windows/main/index.html"
       },
       {
         "label": "overlay",
         "title": "SmartVoice Recording",
-        "width": 380,
-        "height": 88,
+        "width": 332,
+        "height": 80,
         "decorations": false,
+        "transparent": true,
+        "shadow": false,
         "alwaysOnTop": true,
         "resizable": false,
         "skipTaskbar": true,
-        "visible": true,
+        "focus": false,
+        "focusable": false,
+        "visible": false,
+        "visibleOnAllWorkspaces": true,
+        "backgroundThrottling": "disabled",
+        "backgroundColor": [0, 0, 0, 0],
         "url": "src/windows/recording-overlay/index.html"
       },
       {
