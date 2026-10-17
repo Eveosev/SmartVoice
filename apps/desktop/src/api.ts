@@ -28,6 +28,19 @@ export type Settings = {
   llm_enabled: boolean;
   llm_base_url: string;
   llm_model: string;
+  asr_backend: "whisper_inproc" | "lan_server" | "cloud_openai";
+  asr_endpoint: string;
+  asr_remote_model: string;
+  fallback_policy: "ask" | "always" | "never";
+  fallback_model: string;
+  pending_max_items: number;
+  allow_cloud_audio_upload: boolean;
+  llm_backend: string;
+  asr_has_key: boolean;
+  llm_has_key: boolean;
+  /** Draft secret. Sent only after the user types or clears it. Never loaded back. */
+  asr_api_key?: string;
+  llm_api_key?: string;
   /** UI preference. Forwarded on save; older engines ignore it. */
   theme: ThemeChoice;
   /** Experimental, default off. Persisted locally until the engine stores it. */
@@ -259,8 +272,30 @@ export const api = {
   begin: () => invoke<void>("begin_dictation"),
   finish: () => invoke<unknown>("finish_dictation"),
   ensureModel: () => invoke<ModelStatus>("ensure_model"),
-  backendStatus: (role?: BackendRole | null) =>
-    invoke<BackendStatus[]>("backend_status", { role: role ?? null }),
+  backendStatus: async (role?: BackendRole | null) => {
+    const raw = await invoke<unknown>("backend_status", { role: role ?? null }).catch(() => []);
+    return Array.isArray(raw) ? raw.filter(isBackendStatus) : [];
+  },
+  testConnection: (args: {
+    kind: BackendKindName;
+    endpoint: string;
+    api_key?: string;
+    model: string;
+    allow_cloud: boolean;
+  }) =>
+    invoke<TestReport>("backend_test_connection", {
+      kind: args.kind,
+      endpoint: args.endpoint,
+      api_key: args.api_key,
+      model: args.model,
+      allow_cloud: args.allow_cloud,
+    }),
+  fallbackDecide: (decision: FallbackDecisionName, remember: boolean) =>
+    invoke<FallbackDecideReport>("backend_fallback_decide", {
+      role: "asr",
+      decision,
+      remember,
+    }),
 };
 
 export type OverlayPrefs = {
@@ -332,6 +367,30 @@ export type BackendKindName =
   | "lan_server"
   | "cloud_openai"
   | "ollama";
+
+export type TestStep = { name: string; ok: boolean; detail: string };
+
+export type TestReport = {
+  ok: boolean;
+  steps: TestStep[];
+  rtt_ms: number;
+  error: BackendStatus["error"];
+};
+
+export type FallbackDecisionName = "local" | "retry_later" | "open_settings";
+
+export type FallbackDecideReport = {
+  state: BackendStateName;
+  policy: "ask" | "always" | "never";
+  processed: number;
+  notice: string;
+};
+
+function isBackendStatus(value: unknown): value is BackendStatus {
+  if (!value || typeof value !== "object") return false;
+  const row = value as Partial<BackendStatus>;
+  return typeof row.role === "string" && typeof row.state === "string" && typeof row.kind === "string";
+}
 
 export type BackendStatus = {
   role: BackendRole;
@@ -415,6 +474,23 @@ export function sourceLabel(source?: ModelStatus["source"]): string {
       return "未找到";
     default:
       return "";
+  }
+}
+
+export function backendKindLabel(kind: BackendKindName | string | undefined): string {
+  switch (kind) {
+    case "whisper_inproc":
+      return "本机 whisper";
+    case "lan_server":
+      return "局域网服务";
+    case "cloud_openai":
+      return "云端";
+    case "ollama":
+      return "润色";
+    case "mlx_sidecar":
+      return "本机 MLX";
+    default:
+      return "后端";
   }
 }
 

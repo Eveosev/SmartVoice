@@ -3,7 +3,8 @@
 //! hold hotkey → capture 16 kHz PCM → local whisper.cpp → insert text → history.
 
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use smartvoice_asr::{
@@ -11,7 +12,10 @@ use smartvoice_asr::{
     AsrBackend, AsrRequest, ModelSearch, ModelSpec, ModelStatus, ScriptedBackend,
 };
 use smartvoice_audio::{list_input_devices, AudioCapture, AudioChunk, AudioDeviceInfo};
-use smartvoice_backend::BackendManager;
+use smartvoice_backend::{
+    BackendManager, BackendProfile, DictateReport, OsSecretStore, SecretStore, ASR_KEY_ACCOUNT,
+    LLM_KEY_ACCOUNT,
+};
 use smartvoice_hotkey::{HotkeyWatcher, KeyBinding};
 use smartvoice_inject::{default_injector, FocusKind, Injector};
 use smartvoice_kb::{
@@ -24,8 +28,8 @@ use thiserror::Error;
 use uuid::Uuid;
 
 pub use smartvoice_backend::{
-    detect_hardware, BackendKind, BackendState, BackendStatus, HardwareInfo, Role, StatusListener,
-    STATUS_EVENT,
+    detect_hardware, BackendKind, BackendState, BackendStatus, FallbackDecideReport,
+    FallbackDecision, FallbackPolicy, HardwareInfo, Role, StatusListener, TestReport, STATUS_EVENT,
 };
 pub use smartvoice_hotkey::{
     known_key_names, HotkeyAction, HotkeyError, HotkeyEvent, KeyEventKind,
@@ -79,6 +83,9 @@ impl Default for DictationPhase {
 pub struct DictationOutcome {
     pub record: HistoryRecord,
     pub injected: bool,
+    /// Set when the recording was buffered or recovered. The UI must not treat it as pasted.
+    #[serde(default)]
+    pub notice: Option<String>,
 }
 
 pub struct Paths {
@@ -121,6 +128,7 @@ pub struct Engine {
     #[allow(dead_code)]
     last_asr: Option<AsrRequest>,
     backends: BackendManager,
+    secrets: Arc<dyn SecretStore>,
 }
 
 impl Engine {
@@ -132,6 +140,14 @@ impl Engine {
     pub fn open_with_paths(
         paths: Paths,
         scripted: Option<ScriptedBackend>,
+    ) -> Result<Self, CoreError> {
+        Self::open_with_secrets(paths, scripted, Arc::new(OsSecretStore))
+    }
+
+    pub fn open_with_secrets(
+        paths: Paths,
+        scripted: Option<ScriptedBackend>,
+        secrets: Arc<dyn SecretStore>,
     ) -> Result<Self, CoreError> {
         let db = smartvoice_storage::Database::open(&paths.db_path)?;
         let kb = KbStore::open(db)?;
@@ -155,7 +171,15 @@ impl Engine {
             session_live: false,
             last_asr: None,
             backends,
+            secrets,
         };
+        if engine.settings.asr_backend != "whisper_inproc" {
+            let profile = engine.profile();
+            let search = engine.model_search();
+            if let Err(err) = engine.backends.apply_profile(&profile, &search) {
+                eprintln!("smartvoice: remote backend not activated ({err})");
+            }
+        }
         engine.backends.refresh_initial(&engine.model_search());
         Ok(engine)
     }
@@ -172,26 +196,31 @@ impl Engine {
         }
     }
 
-    pub fn save_settings(&mut self, settings: AppSettings) -> Result<(), CoreError> {
-        let asr_changed = self.settings.model_id != settings.model_id
-            || self.settings.models_dir != settings.models_dir;
-        let llm_changed = self.settings.llm_enabled != settings.llm_enabled
-            || self.settings.llm_base_url != settings.llm_base_url
-            || self.settings.llm_model != settings.llm_model;
+    pub fn save_settings(&mut self, mut settings: AppSettings) -> Result<(), CoreError> {
+        self.absorb_secret(&mut settings.asr_api_key, ASR_KEY_ACCOUNT)?;
+        self.absorb_secret(&mut settings.llm_api_key, LLM_KEY_ACCOUNT)?;
+        settings.asr_has_key = self.secrets.has(ASR_KEY_ACCOUNT);
+        settings.llm_has_key = self.secrets.has(LLM_KEY_ACCOUNT);
+        settings.asr_api_key = None;
+        settings.llm_api_key = None;
+        let previous = self.settings.clone();
         self.settings = settings;
+        let search = self.model_search();
+        if let Err(err) = self.backends.apply_profile(&self.profile(), &search) {
+            self.settings = previous;
+            return Err(err.into());
+        }
         self.settings.save(&self.paths.settings_path)?;
-        self.backends.apply_settings(
-            &smartvoice_backend::SettingsPatch {
-                asr_model: &self.settings.model_id,
-                asr_changed,
-                llm_enabled: self.settings.llm_enabled,
-                llm_endpoint: &self.settings.llm_base_url,
-                llm_model: &self.settings.llm_model,
-                llm_changed,
-            },
-            &self.model_search(),
-        );
         Ok(())
+    }
+
+    pub fn settings_view(&self) -> AppSettings {
+        let mut settings = self.settings.clone();
+        settings.asr_api_key = None;
+        settings.llm_api_key = None;
+        settings.asr_has_key = self.secrets.has(ASR_KEY_ACCOUNT);
+        settings.llm_has_key = self.secrets.has(LLM_KEY_ACCOUNT);
+        settings
     }
 
     pub fn list_history(&self, limit: u32) -> Result<Vec<HistoryRecord>, CoreError> {
@@ -392,17 +421,53 @@ impl Engine {
             );
         }
         self.last_asr = Some(request.clone());
+        let history_id = Uuid::new_v4().to_string();
         let transcript = if let Some(scripted) = &self.scripted {
             scripted.transcribe(&chunk, &request)?
         } else {
             let mut on_download = on_download;
-            self.backends.transcribe_capture(
+            match self.backends.dictate(
                 &chunk,
                 &request,
                 &self.settings.model_id,
                 &self.model_search(),
                 &mut on_download,
-            )?
+                &history_id,
+            )? {
+                DictateReport::Paste {
+                    transcript,
+                    recovered,
+                } => {
+                    self.apply_recovered(&recovered);
+                    transcript
+                }
+                DictateReport::Saved {
+                    transcript,
+                    refined,
+                    audio_path,
+                    model,
+                    notice,
+                    dropped_history_ids,
+                } => {
+                    self.mark_dropped(&dropped_history_ids);
+                    let rec = HistoryRecord {
+                        id: history_id,
+                        mode: "voice_transcript".into(),
+                        transcript,
+                        refined_text: refined,
+                        duration_ms: chunk.duration_ms(),
+                        audio_path: audio_path.map(|path| path.display().to_string()),
+                        model: Some(model),
+                        created_at: now_secs(),
+                    };
+                    self.kb.db().insert_history(&rec)?;
+                    return Ok(DictationOutcome {
+                        record: rec,
+                        injected: false,
+                        notice: Some(notice),
+                    });
+                }
+            }
         };
         let raw = transcript.text.trim().to_string();
         let outcome = self.kb.retrieve(
@@ -455,7 +520,74 @@ impl Engine {
         Ok(DictationOutcome {
             record: rec,
             injected,
+            notice: None,
         })
+    }
+
+    fn apply_recovered(&mut self, items: &[smartvoice_backend::RecoveredAudio]) {
+        for item in items {
+            let _ = self.kb.db().update_history_body(
+                &item.history_id,
+                &item.transcript,
+                &item.transcript,
+                &item.model,
+            );
+        }
+    }
+
+    fn mark_dropped(&mut self, history_ids: &[String]) {
+        for id in history_ids {
+            let _ = self.kb.db().update_history_body(
+                id,
+                "",
+                "队列已满，最早的一段录音已移除",
+                "pending",
+            );
+        }
+    }
+
+    fn absorb_secret(&self, slot: &mut Option<String>, account: &str) -> Result<(), CoreError> {
+        let Some(value) = slot.take() else {
+            return Ok(());
+        };
+        let result = if value.is_empty() {
+            self.secrets.delete(account)
+        } else {
+            self.secrets.set(account, &value)
+        };
+        result.map_err(|err| CoreError::Storage(smartvoice_storage::StorageError::Io(err)))
+    }
+
+    fn profile(&self) -> BackendProfile {
+        let asr_kind =
+            BackendKind::parse(&self.settings.asr_backend).unwrap_or(BackendKind::WhisperInproc);
+        let llm_kind =
+            BackendKind::parse(&self.settings.llm_backend).unwrap_or(BackendKind::Ollama);
+        let remote_model = if self.settings.asr_remote_model.trim().is_empty() {
+            self.settings.model_id.clone()
+        } else {
+            self.settings.asr_remote_model.clone()
+        };
+        BackendProfile {
+            asr_kind,
+            asr_model: self.settings.model_id.clone(),
+            asr_endpoint: self.settings.asr_endpoint.clone(),
+            asr_remote_model: remote_model,
+            asr_api_key: self.secrets.get(ASR_KEY_ACCOUNT).ok().flatten(),
+            allow_cloud_audio_upload: self.settings.allow_cloud_audio_upload,
+            fallback_policy: FallbackPolicy::parse(&self.settings.fallback_policy),
+            fallback_model: self.settings.fallback_model.clone(),
+            pending_max_items: self.settings.pending_max_items.max(1) as usize,
+            pending_dir: self.paths.data_dir.join("pending"),
+            llm_enabled: self.settings.llm_enabled,
+            llm_kind,
+            llm_endpoint: self.settings.llm_base_url.clone(),
+            llm_model: self.settings.llm_model.clone(),
+            llm_api_key: self.secrets.get(LLM_KEY_ACCOUNT).ok().flatten(),
+            llm_timeout: Duration::from_secs(self.settings.polish_timeout_secs.clamp(1, 10)),
+            llm_temperature: self.settings.polish_temperature.clamp(0.0, 1.5),
+            fallback_backend: None,
+        }
     }
 
     fn hotwords_for_turn(&mut self) -> Result<(ContextSnapshot, HotwordSet), CoreError> {
@@ -507,6 +639,57 @@ impl Engine {
 
     pub fn publish_backend_status(&self) {
         self.backends.refresh_initial(&self.model_search());
+    }
+
+    pub fn wants_backend_poll(&self) -> bool {
+        self.backends.wants_health_poll()
+    }
+
+    /// Probe a user-supplied backend. Recovered text is written to history and not pasted.
+    pub fn poll_asr(&mut self) {
+        let recovered = self.backends.poll_remote(&self.model_search());
+        self.apply_recovered(&recovered);
+    }
+
+    pub fn backend_test_connection(
+        &self,
+        kind: BackendKind,
+        endpoint: &str,
+        api_key: Option<&str>,
+        model: &str,
+        allow_cloud: bool,
+    ) -> TestReport {
+        let account = if kind == BackendKind::Ollama {
+            LLM_KEY_ACCOUNT
+        } else {
+            ASR_KEY_ACCOUNT
+        };
+        let stored = self.secrets.get(account).ok().flatten();
+        let key = match api_key {
+            Some(value) if !value.is_empty() => Some(value),
+            _ => stored.as_deref(),
+        };
+        if kind == BackendKind::Ollama {
+            self.backends.test_llm_connection(endpoint, key, model)
+        } else {
+            self.backends
+                .test_connection(kind, endpoint, key, model, allow_cloud)
+        }
+    }
+
+    pub fn backend_fallback_decide(
+        &mut self,
+        role: Role,
+        decision: FallbackDecision,
+        remember: bool,
+    ) -> Result<FallbackDecideReport, CoreError> {
+        let effects =
+            self.backends
+                .fallback_decide(role, decision, remember, &self.model_search())?;
+        self.apply_recovered(&effects.recovered);
+        self.settings.fallback_policy = effects.report.policy.as_str().to_string();
+        self.settings.save(&self.paths.settings_path)?;
+        Ok(effects.report)
     }
 
     pub fn backend_prepare(&self, role: Role) -> Result<(), CoreError> {
@@ -631,6 +814,7 @@ mod tests {
     use super::*;
     use smartvoice_asr::resolve_initial_prompt;
     use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Arc;
 
     fn unique_paths() -> Paths {
         static N: AtomicU32 = AtomicU32::new(0);
@@ -817,5 +1001,40 @@ mod tests {
             assert_eq!(st.path, engine.paths.models_dir.join("ggml-base.bin"));
             assert_eq!(st.source, smartvoice_asr::ModelSource::Missing);
         }
+    }
+
+    #[test]
+    fn unreachable_lan_waits_for_confirm_and_does_not_paste() {
+        let paths = unique_paths();
+        std::fs::create_dir_all(&paths.models_dir).unwrap();
+        std::fs::write(paths.models_dir.join("ggml-base.bin"), b"dummy-ggml").unwrap();
+        let secrets = Arc::new(smartvoice_backend::MemorySecretStore::default());
+        secrets
+            .set(smartvoice_backend::ASR_KEY_ACCOUNT, "lan-token")
+            .unwrap();
+        let mut engine = Engine::open_with_secrets(paths, None, secrets).unwrap();
+        let mut settings = engine.settings_view();
+        settings.asr_backend = "lan_server".into();
+        settings.asr_endpoint = "http://127.0.0.1:1/v1".into();
+        settings.asr_remote_model = "whisper-1".into();
+        settings.fallback_policy = "ask".into();
+        settings.fallback_model = "whisper-base".into();
+        settings.models_dir = Some(engine.paths.models_dir.display().to_string());
+        engine.save_settings(settings).unwrap();
+        let chunk = AudioChunk {
+            sample_rate_hz: 16_000,
+            channels: 1,
+            pcm: vec![0; 1600],
+        };
+        let out = engine.transcribe_chunk(chunk, |_, _| {}).unwrap();
+        assert!(!out.injected);
+        let notice = out.notice.expect("notice");
+        assert!(
+            notice.contains("127.0.0.1:1"),
+            "notice should name the endpoint: {notice}"
+        );
+        let status = engine.backend_statuses(Some(Role::Asr));
+        assert_eq!(status[0].state, BackendState::AwaitingFallbackConfirm);
+        assert!(engine.settings_view().asr_api_key.is_none());
     }
 }

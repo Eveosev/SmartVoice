@@ -19,3 +19,6 @@ smartvoice-asr.workspace = true
 smartvoice-audio.workspace = true
 smartvoice-kb.workspace = true
 smartvoice-llm.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", default-features = false, features = ["apple-native"] }

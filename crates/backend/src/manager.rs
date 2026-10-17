@@ -2,20 +2,28 @@
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use smartvoice_asr::{ensure_model, AsrError, ModelSearch};
 use smartvoice_audio::AudioChunk;
 use smartvoice_llm::{LlmError, PolishRequest, PolishResponse};
 
-use crate::error::{describe, info_for_asr, BackendError, BackendErrorInfo, ErrorCode};
+use crate::error::{
+    connect_info, describe, info_for_asr, BackendError, BackendErrorInfo, ErrorCode,
+};
+use crate::fallback::{decide, note_unreachable, validate_asr_choice};
 use crate::health::ProgressThrottle;
 use crate::ollama::OllamaLlm;
+use crate::openai_http::{cached_health, ClientConfig, OpenAiCompatClient, ProbeCache};
+use crate::pending::PendingQueue;
 use crate::runtime::block_on;
 use crate::state::{Machine, MachineInput, ServiceOrigin};
 use crate::traits::AsrBackend;
-use crate::types::{AsrRequest, AsrResult, BackendKind, BackendState, BackendStatus, Role};
+use crate::types::{
+    AsrRequest, AsrResult, BackendKind, BackendState, BackendStatus, FallbackDecideReport,
+    FallbackDecision, FallbackPolicy, RecoveredAudio, Role, TestReport, TestStep,
+};
 use crate::whisper::{ggml_present, WhisperInProc};
 
 pub type StatusListener = Arc<dyn Fn(BackendStatus) + Send + Sync>;
@@ -36,6 +44,51 @@ pub struct SettingsPatch<'a> {
     pub llm_endpoint: &'a str,
     pub llm_model: &'a str,
     pub llm_changed: bool,
+}
+
+/// Selected ASR/LLM endpoints. The API key is in memory for the process only.
+pub struct BackendProfile {
+    pub asr_kind: BackendKind,
+    pub asr_model: String,
+    pub asr_endpoint: String,
+    pub asr_remote_model: String,
+    pub asr_api_key: Option<String>,
+    pub allow_cloud_audio_upload: bool,
+    pub fallback_policy: FallbackPolicy,
+    pub fallback_model: String,
+    pub pending_max_items: usize,
+    pub pending_dir: PathBuf,
+    pub llm_enabled: bool,
+    pub llm_kind: BackendKind,
+    pub llm_endpoint: String,
+    pub llm_model: String,
+    pub llm_api_key: Option<String>,
+    pub llm_timeout: Duration,
+    pub llm_temperature: f32,
+    /// When set, local fallback uses this adapter instead of whisper.cpp.
+    pub fallback_backend: Option<Arc<dyn AsrBackend>>,
+}
+
+/// Result of one dictate turn. `Paste` is the unchanged local-whisper path.
+/// `Saved` is buffered or recovered audio and must not be injected.
+pub struct FallbackEffects {
+    pub report: FallbackDecideReport,
+    pub recovered: Vec<RecoveredAudio>,
+}
+
+pub enum DictateReport {
+    Paste {
+        transcript: smartvoice_asr::Transcript,
+        recovered: Vec<RecoveredAudio>,
+    },
+    Saved {
+        transcript: String,
+        refined: String,
+        audio_path: Option<PathBuf>,
+        model: String,
+        notice: String,
+        dropped_history_ids: Vec<String>,
+    },
 }
 
 impl Default for BackendConfig {
@@ -69,6 +122,19 @@ struct Inner {
     throttle: ProgressThrottle,
     listener: Option<StatusListener>,
     network_probes: u32,
+    asr_kind: BackendKind,
+    asr_endpoint: String,
+    asr_remote_model: String,
+    asr_api_key: Option<String>,
+    allow_cloud_audio_upload: bool,
+    fallback_model: String,
+    pending: PendingQueue,
+    remote: Option<OpenAiCompatClient>,
+    probe_cache: ProbeCache,
+    llm_kind: BackendKind,
+    llm_api_key: Option<String>,
+    llm_timeout: Duration,
+    llm_temperature: f32,
 }
 
 impl Inner {
@@ -88,22 +154,29 @@ impl Inner {
 
     fn snapshot(&self, role: Role) -> BackendStatus {
         let (machine, backend_id, kind, model, error, progress) = match role {
-            Role::Asr => (
-                &self.asr_machine,
-                self.asr.id().as_str().to_string(),
-                self.asr.kind(),
-                self.asr_model.clone(),
-                self.asr_error.clone(),
-                if self.asr_machine.state == BackendState::Downloading {
-                    self.download_progress
+            Role::Asr => {
+                let model = if self.asr_kind == BackendKind::WhisperInproc {
+                    self.asr_model.clone()
                 } else {
-                    None
-                },
-            ),
+                    self.asr_remote_model.clone()
+                };
+                (
+                    &self.asr_machine,
+                    crate::types::BackendId::new(self.asr_kind, &model).0,
+                    self.asr_kind,
+                    model,
+                    self.asr_error.clone(),
+                    if self.asr_machine.state == BackendState::Downloading {
+                        self.download_progress
+                    } else {
+                        None
+                    },
+                )
+            }
             Role::Llm => (
                 &self.llm_machine,
-                self.llm.id().as_str().to_string(),
-                self.llm.kind(),
+                crate::types::BackendId::new(self.llm_kind, &self.llm_model).0,
+                self.llm_kind,
                 self.llm_model.clone(),
                 self.llm_error.clone(),
                 None,
@@ -177,7 +250,7 @@ impl BackendManager {
                 llm_error: None,
                 asr_snapshot: None,
                 llm_snapshot: None,
-                asr_model: selected.asr_model,
+                asr_model: selected.asr_model.clone(),
                 llm_enabled,
                 llm_endpoint: selected.llm_endpoint,
                 llm_model: selected.llm_model,
@@ -186,6 +259,19 @@ impl BackendManager {
                 throttle: ProgressThrottle::default(),
                 listener: None,
                 network_probes: 0,
+                asr_kind: BackendKind::WhisperInproc,
+                asr_endpoint: String::new(),
+                asr_remote_model: String::new(),
+                asr_api_key: None,
+                allow_cloud_audio_upload: false,
+                fallback_model: selected.asr_model.clone(),
+                pending: PendingQueue::new(std::env::temp_dir().join("smartvoice-pending"), 20),
+                remote: None,
+                probe_cache: ProbeCache::default(),
+                llm_kind: BackendKind::Ollama,
+                llm_api_key: None,
+                llm_timeout: Duration::from_secs(3),
+                llm_temperature: 0.2,
             }),
         }
     }
@@ -199,6 +285,8 @@ impl BackendManager {
         if config.llm_enabled {
             llm_machine.enter_ready();
         }
+        let asr_kind = asr.kind();
+        let llm_kind = llm.kind();
         Self {
             inner: Mutex::new(Inner {
                 asr,
@@ -210,7 +298,7 @@ impl BackendManager {
                 llm_error: None,
                 asr_snapshot: None,
                 llm_snapshot: None,
-                asr_model: config.asr_model,
+                asr_model: config.asr_model.clone(),
                 llm_enabled: config.llm_enabled,
                 llm_endpoint: config.llm_endpoint,
                 llm_model: config.llm_model,
@@ -219,6 +307,19 @@ impl BackendManager {
                 throttle: ProgressThrottle::default(),
                 listener: None,
                 network_probes: 0,
+                asr_kind,
+                asr_endpoint: String::new(),
+                asr_remote_model: String::new(),
+                asr_api_key: None,
+                allow_cloud_audio_upload: false,
+                fallback_model: config.asr_model.clone(),
+                pending: PendingQueue::new(std::env::temp_dir().join("smartvoice-pending"), 20),
+                remote: None,
+                probe_cache: ProbeCache::default(),
+                llm_kind,
+                llm_api_key: None,
+                llm_timeout: Duration::from_secs(3),
+                llm_temperature: 0.2,
             }),
         }
     }
@@ -253,7 +354,9 @@ impl BackendManager {
     }
 
     pub fn refresh_initial(&self, search: &ModelSearch) {
-        self.refresh_asr(search);
+        if !self.lock().asr_kind.is_user_url() {
+            self.refresh_asr(search);
+        }
         self.publish_llm_config();
     }
 
@@ -358,11 +461,21 @@ impl BackendManager {
                 let enabled = self.lock().llm_enabled;
                 self.sync_llm(enabled, &endpoint, model);
             }
-            (_, BackendKind::CloudOpenai) => {
+            (Role::Asr, BackendKind::LanServer) | (Role::Asr, BackendKind::CloudOpenai) => {
+                let endpoint = endpoint.unwrap_or("");
+                let has_token = self
+                    .lock()
+                    .asr_api_key
+                    .as_deref()
+                    .is_some_and(|key| !key.is_empty());
+                let allow = self.lock().allow_cloud_audio_upload;
+                if let Err(info) = validate_asr_choice(kind, endpoint, has_token, allow) {
+                    return Err(BackendError::failed(info));
+                }
                 return Err(BackendError::failed(describe(
-                    ErrorCode::CloudNotAllowed,
+                    ErrorCode::SwitchFailed,
                     "",
-                    "cloud upload stays off until a later milestone",
+                    "remote backends are activated from settings",
                 )));
             }
             (Role::Asr, BackendKind::MlxSidecar) => {
@@ -555,7 +668,18 @@ impl BackendManager {
         guard.llm_endpoint = endpoint.to_string();
         guard.llm_model = model.to_string();
         if changed {
-            guard.llm = Arc::new(OllamaLlm::new(endpoint, model));
+            let timeout = guard.llm_timeout;
+            let temperature = guard.llm_temperature;
+            let key = guard.llm_api_key.clone();
+            let kind = guard.llm_kind;
+            guard.llm = Arc::new(OllamaLlm::with_settings(
+                endpoint,
+                model,
+                timeout,
+                temperature,
+                key,
+                kind,
+            ));
         }
         if !enabled {
             guard.llm_machine.reset_unconfigured();
@@ -730,8 +854,532 @@ impl BackendManager {
         }
     }
 
+    pub fn fallback_policy(&self) -> FallbackPolicy {
+        self.lock().asr_machine.fallback_policy
+    }
+
+    pub fn wants_health_poll(&self) -> bool {
+        let guard = self.lock();
+        guard.asr_kind.is_user_url()
+            && matches!(
+                guard.asr_machine.state,
+                BackendState::Unavailable
+                    | BackendState::AwaitingFallbackConfirm
+                    | BackendState::DegradedLocal
+                    | BackendState::Loading
+            )
+    }
+
+    pub fn apply_profile(
+        &self,
+        profile: &BackendProfile,
+        search: &ModelSearch,
+    ) -> Result<(), BackendError> {
+        if let Err(info) = validate_asr_choice(
+            profile.asr_kind,
+            &profile.asr_endpoint,
+            profile
+                .asr_api_key
+                .as_deref()
+                .is_some_and(|key| !key.is_empty()),
+            profile.allow_cloud_audio_upload,
+        ) {
+            return Err(BackendError::failed(info));
+        }
+        let remote = if profile.asr_kind.is_user_url() {
+            Some(
+                OpenAiCompatClient::new(ClientConfig {
+                    endpoint: profile.asr_endpoint.clone(),
+                    model: profile.asr_remote_model.clone(),
+                    api_key: profile.asr_api_key.clone(),
+                    timeout: Duration::from_secs(8),
+                    temperature: 0.0,
+                    name: profile.asr_kind.display_name().into(),
+                })
+                .map_err(BackendError::failed)?,
+            )
+        } else {
+            None
+        };
+        let fallback: Arc<dyn AsrBackend> = if let Some(backend) = profile.fallback_backend.clone()
+        {
+            backend
+        } else if profile.asr_kind == BackendKind::WhisperInproc {
+            let whisper = WhisperInProc::new(&profile.asr_model);
+            let path = whisper.path_cell();
+            self.lock().whisper_path = Some(path);
+            Arc::new(whisper)
+        } else {
+            Arc::new(WhisperInProc::new(&profile.fallback_model))
+        };
+        {
+            let mut guard = self.lock();
+            let kind_changed = guard.asr_kind != profile.asr_kind;
+            guard.asr = fallback;
+            guard.asr_kind = profile.asr_kind;
+            guard.asr_model = if profile.asr_kind == BackendKind::WhisperInproc {
+                profile.asr_model.clone()
+            } else {
+                profile.fallback_model.clone()
+            };
+            guard.asr_endpoint = profile.asr_endpoint.clone();
+            guard.asr_remote_model = profile.asr_remote_model.clone();
+            guard.asr_api_key = profile.asr_api_key.clone();
+            guard.allow_cloud_audio_upload = profile.allow_cloud_audio_upload;
+            guard.fallback_model = profile.fallback_model.clone();
+            guard.pending = PendingQueue::new(
+                profile.pending_dir.clone(),
+                profile.pending_max_items.max(1),
+            );
+            guard.remote = remote;
+            guard.probe_cache = ProbeCache::default();
+            guard.asr_machine.origin = if profile.asr_kind.is_user_url() {
+                ServiceOrigin::UserUrl
+            } else {
+                ServiceOrigin::InProc
+            };
+            guard.asr_machine.fallback_policy = profile.fallback_policy;
+            guard.llm_enabled = profile.llm_enabled;
+            guard.llm_kind = profile.llm_kind;
+            guard.llm_endpoint = profile.llm_endpoint.clone();
+            guard.llm_model = profile.llm_model.clone();
+            guard.llm_api_key = profile.llm_api_key.clone();
+            guard.llm_timeout = profile.llm_timeout;
+            guard.llm_temperature = profile.llm_temperature;
+            guard.llm = Arc::new(OllamaLlm::with_settings(
+                &profile.llm_endpoint,
+                &profile.llm_model,
+                profile.llm_timeout,
+                profile.llm_temperature,
+                profile.llm_api_key.clone(),
+                profile.llm_kind,
+            ));
+            if !profile.llm_enabled {
+                guard.llm_machine.reset_unconfigured();
+                guard.llm_error = None;
+            } else if guard.llm_machine.state == BackendState::Unconfigured {
+                guard.llm_machine.enter_ready();
+                guard.llm_error = None;
+            }
+            if kind_changed {
+                guard.asr_machine.transition(MachineInput::UserSwitchModel);
+                guard.asr_error = None;
+            }
+        }
+        self.publish(Role::Llm, false);
+        if profile.asr_kind == BackendKind::WhisperInproc {
+            self.refresh_asr(search);
+        } else {
+            self.refresh_local_flag(search);
+            self.prime_remote();
+        }
+        Ok(())
+    }
+
+    pub fn dictate(
+        &self,
+        audio: &AudioChunk,
+        legacy: &smartvoice_asr::AsrRequest,
+        model_id: &str,
+        search: &ModelSearch,
+        on_download: &mut dyn FnMut(u64, Option<u64>),
+        history_id: &str,
+    ) -> Result<DictateReport, BackendError> {
+        if !self.lock().asr_kind.is_user_url() {
+            return Ok(DictateReport::Paste {
+                transcript: self.transcribe_capture(
+                    audio,
+                    legacy,
+                    model_id,
+                    search,
+                    on_download,
+                )?,
+                recovered: Vec::new(),
+            });
+        }
+        self.refresh_local_flag(search);
+        if self.lock().asr_kind == BackendKind::CloudOpenai && !self.lock().allow_cloud_audio_upload
+        {
+            let info = describe(ErrorCode::CloudNotAllowed, "", "cloud upload is off");
+            return Ok(self.hold_audio(audio, history_id, info));
+        }
+        let client = match self.lock().remote.clone() {
+            Some(client) => client,
+            None => {
+                let info = describe(ErrorCode::NotConfigured, "", "remote client is missing");
+                return Ok(self.hold_audio(audio, history_id, info));
+            }
+        };
+        let probe = {
+            let mut guard = self.lock();
+            cached_health(
+                &mut guard.probe_cache,
+                &client,
+                Instant::now(),
+                Duration::from_millis(800),
+                true,
+            )
+        };
+        if probe.ok && probe.state == BackendState::Ready {
+            let recovered = self.flush_remote(&client);
+            match client.transcribe_pcm(
+                &audio.pcm,
+                audio.sample_rate_hz,
+                &legacy.language_hint.clone().unwrap_or_else(|| "zh".into()),
+                legacy.initial_prompt.as_deref(),
+                &legacy.hotwords,
+            ) {
+                Ok(text) => {
+                    self.note_asr_success();
+                    return Ok(DictateReport::Paste {
+                        transcript: smartvoice_asr::Transcript {
+                            text: text.text,
+                            detected_language: text.language,
+                            segments: Vec::new(),
+                        },
+                        recovered,
+                    });
+                }
+                Err(err) => return Ok(self.hold_audio(audio, history_id, err.info)),
+            }
+        }
+        let info = probe.error.unwrap_or_else(|| {
+            connect_info(
+                self.lock().asr_kind.display_name(),
+                &self.lock().asr_endpoint,
+                "health check failed",
+            )
+        });
+        Ok(self.hold_audio(audio, history_id, info))
+    }
+
+    pub fn test_connection(
+        &self,
+        kind: BackendKind,
+        endpoint: &str,
+        api_key: Option<&str>,
+        model: &str,
+        allow_cloud: bool,
+    ) -> TestReport {
+        let has_token = api_key.is_some_and(|key| !key.is_empty())
+            || self
+                .lock()
+                .asr_api_key
+                .as_deref()
+                .is_some_and(|key| !key.is_empty());
+        let key = api_key
+            .filter(|key| !key.is_empty())
+            .map(str::to_string)
+            .or_else(|| self.lock().asr_api_key.clone());
+        if let Err(info) = validate_asr_choice(kind, endpoint, has_token, allow_cloud) {
+            return failed_report(info);
+        }
+        if kind == BackendKind::WhisperInproc {
+            return TestReport {
+                ok: true,
+                steps: vec![TestStep {
+                    name: "本机模型".into(),
+                    ok: true,
+                    detail: model.to_string(),
+                }],
+                rtt_ms: 0,
+                error: None,
+            };
+        }
+        match OpenAiCompatClient::new(ClientConfig {
+            endpoint: endpoint.to_string(),
+            model: model.to_string(),
+            api_key: key,
+            timeout: Duration::from_secs(5),
+            temperature: self.lock().llm_temperature,
+            name: kind.display_name().into(),
+        }) {
+            Ok(client) => {
+                if kind == BackendKind::Ollama {
+                    client.test_llm(Duration::from_secs(5))
+                } else {
+                    client.test_asr(Duration::from_secs(5))
+                }
+            }
+            Err(info) => failed_report(info),
+        }
+    }
+
+    pub fn test_llm_connection(
+        &self,
+        endpoint: &str,
+        api_key: Option<&str>,
+        model: &str,
+    ) -> TestReport {
+        let key = api_key
+            .filter(|key| !key.is_empty())
+            .map(str::to_string)
+            .or_else(|| self.lock().llm_api_key.clone());
+        match OpenAiCompatClient::new(ClientConfig {
+            endpoint: endpoint.to_string(),
+            model: model.to_string(),
+            api_key: key,
+            timeout: self.lock().llm_timeout,
+            temperature: self.lock().llm_temperature,
+            name: "润色".into(),
+        }) {
+            Ok(client) => client.test_llm(self.lock().llm_timeout.max(Duration::from_secs(2))),
+            Err(info) => failed_report(info),
+        }
+    }
+
+    pub fn fallback_decide(
+        &self,
+        role: Role,
+        decision: FallbackDecision,
+        remember: bool,
+        search: &ModelSearch,
+    ) -> Result<FallbackEffects, BackendError> {
+        if role != Role::Asr || decision == FallbackDecision::OpenSettings {
+            let guard = self.lock();
+            return Ok(FallbackEffects {
+                report: FallbackDecideReport {
+                    state: guard.asr_machine.state,
+                    policy: guard.asr_machine.fallback_policy,
+                    processed: 0,
+                    notice: String::new(),
+                },
+                recovered: Vec::new(),
+            });
+        }
+        {
+            let mut guard = self.lock();
+            decide(&mut guard.asr_machine, decision, remember);
+        }
+        self.publish(Role::Asr, false);
+        let recovered = if decision == FallbackDecision::Local {
+            self.transcribe_pending_locally(search)?
+        } else {
+            Vec::new()
+        };
+        let processed = recovered.len() as u32;
+        let guard = self.lock();
+        Ok(FallbackEffects {
+            report: FallbackDecideReport {
+                state: guard.asr_machine.state,
+                policy: guard.asr_machine.fallback_policy,
+                processed,
+                notice: if decision == FallbackDecision::Local {
+                    "已改用本地 whisper。结果在历史中，未自动粘贴。".into()
+                } else {
+                    "录音已保存，可稍后在历史中重新识别。".into()
+                },
+            },
+            recovered,
+        })
+    }
+
+    /// Background probe. Recovered rows are for history only; nothing is pasted.
+    pub fn poll_remote(&self, search: &ModelSearch) -> Vec<RecoveredAudio> {
+        if !self.wants_health_poll() {
+            return Vec::new();
+        }
+        self.refresh_local_flag(search);
+        let Some(client) = self.lock().remote.clone() else {
+            return Vec::new();
+        };
+        let probe = client.health_timeout(Duration::from_millis(800));
+        if probe.ok && probe.state == BackendState::Ready {
+            {
+                let mut guard = self.lock();
+                guard.probe_cache.put(Instant::now(), probe);
+                guard.asr_machine.transition(MachineInput::PrimaryRecovered);
+                guard.asr_error = None;
+            }
+            self.publish(Role::Asr, false);
+            return self.flush_remote(&client);
+        }
+        if let Some(info) = probe.error {
+            self.apply(
+                Role::Asr,
+                MachineInput::HealthCheckFailed,
+                Some(info),
+                false,
+            );
+        }
+        Vec::new()
+    }
+
+    fn prime_remote(&self) {
+        let Some(client) = self.lock().remote.clone() else {
+            return;
+        };
+        let probe = client.health_timeout(Duration::from_secs(2));
+        {
+            let mut guard = self.lock();
+            guard.probe_cache.put(Instant::now(), probe.clone());
+        }
+        if probe.ok && probe.state == BackendState::Ready {
+            self.note_asr_success();
+            return;
+        }
+        let info = probe.error.unwrap_or_else(|| {
+            connect_info(
+                self.lock().asr_kind.display_name(),
+                &self.lock().asr_endpoint,
+                "health check failed",
+            )
+        });
+        self.apply(
+            Role::Asr,
+            MachineInput::RemoteUnreachable {
+                code: info.code,
+                detail: info.detail.clone(),
+            },
+            Some(info),
+            false,
+        );
+    }
+
+    fn refresh_local_flag(&self, search: &ModelSearch) {
+        let model = self.lock().fallback_model.clone();
+        let present = ggml_present(&model, search) || !self.lock().asr.resolves_models();
+        self.lock().asr_machine.local_whisper_available = present;
+    }
+
+    fn hold_audio(
+        &self,
+        audio: &AudioChunk,
+        history_id: &str,
+        info: BackendErrorInfo,
+    ) -> DictateReport {
+        let outcome = {
+            let mut guard = self.lock();
+            let inner = &mut *guard;
+            let outcome = note_unreachable(
+                &mut inner.asr_machine,
+                &mut inner.pending,
+                audio,
+                history_id,
+                info.clone(),
+            );
+            guard.asr_error = Some(if guard.asr_machine.last_error == Some(info.code) {
+                info.clone()
+            } else {
+                describe(
+                    guard.asr_machine.last_error.unwrap_or(ErrorCode::Connect),
+                    "",
+                    &info.detail,
+                )
+            });
+            outcome
+        };
+        self.publish(Role::Asr, false);
+        if outcome.state == BackendState::DegradedLocal {
+            if let Ok(transcript) = self.transcribe_local(audio) {
+                let path = outcome.push.item.path.clone();
+                self.lock().pending.take_history(history_id);
+                return DictateReport::Saved {
+                    transcript: transcript.text.clone(),
+                    refined: transcript.text,
+                    audio_path: Some(path),
+                    model: self.lock().fallback_model.clone(),
+                    notice: format!("已改用本地 whisper。{}", outcome.notice),
+                    dropped_history_ids: outcome.push.dropped_history_ids,
+                };
+            }
+        }
+        DictateReport::Saved {
+            transcript: String::new(),
+            refined: outcome.notice.clone(),
+            audio_path: Some(outcome.push.item.path),
+            model: "pending".into(),
+            notice: outcome.notice,
+            dropped_history_ids: outcome.push.dropped_history_ids,
+        }
+    }
+
+    fn transcribe_local(
+        &self,
+        audio: &AudioChunk,
+    ) -> Result<smartvoice_asr::Transcript, BackendError> {
+        let asr = self.lock().asr.clone();
+        let legacy = smartvoice_asr::AsrRequest {
+            language_hint: Some("zh".into()),
+            hotwords: Vec::new(),
+            initial_prompt: None,
+        };
+        let design = AsrRequest::from_capture(audio, &legacy);
+        block_on(asr.transcribe(design)).map(to_transcript)
+    }
+
+    fn transcribe_pending_locally(
+        &self,
+        search: &ModelSearch,
+    ) -> Result<Vec<RecoveredAudio>, BackendError> {
+        self.refresh_local_flag(search);
+        let items = self.lock().pending.drain();
+        let model = self.lock().fallback_model.clone();
+        let mut recovered = Vec::new();
+        for item in items {
+            let audio = match smartvoice_audio::load_wav(&item.path) {
+                Ok(audio) => audio,
+                Err(err) => {
+                    self.lock().pending.requeue(item);
+                    return Err(BackendError::failed(describe(
+                        ErrorCode::BadResponse,
+                        "",
+                        &err.to_string(),
+                    )));
+                }
+            };
+            match self.transcribe_local(&audio) {
+                Ok(transcript) => recovered.push(RecoveredAudio {
+                    history_id: item.history_id,
+                    transcript: transcript.text,
+                    model: model.clone(),
+                    notice: "已改用本地 whisper。结果在历史中，未自动粘贴。".into(),
+                }),
+                Err(err) => {
+                    self.lock().pending.requeue(item);
+                    return Err(err);
+                }
+            }
+        }
+        Ok(recovered)
+    }
+
+    fn flush_remote(&self, client: &OpenAiCompatClient) -> Vec<RecoveredAudio> {
+        let items = self.lock().pending.drain();
+        let mut recovered = Vec::new();
+        for item in items {
+            let Ok(audio) = smartvoice_audio::load_wav(&item.path) else {
+                self.lock().pending.requeue(item);
+                continue;
+            };
+            match client.transcribe_pcm(&audio.pcm, audio.sample_rate_hz, "zh", None, &[]) {
+                Ok(text) => recovered.push(RecoveredAudio {
+                    history_id: item.history_id,
+                    transcript: text.text,
+                    model: client.model().to_string(),
+                    notice: "已重新连接。这段录音在历史中，未自动粘贴。".into(),
+                }),
+                Err(_) => self.lock().pending.requeue(item),
+            }
+        }
+        recovered
+    }
+
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|err| err.into_inner())
+    }
+}
+
+fn failed_report(info: BackendErrorInfo) -> TestReport {
+    TestReport {
+        ok: false,
+        steps: vec![TestStep {
+            name: "连通".into(),
+            ok: false,
+            detail: info.message_zh.clone(),
+        }],
+        rtt_ms: 0,
+        error: Some(info),
     }
 }
 
@@ -1108,9 +1756,16 @@ mod tests {
         assert_eq!(mgr.asr_model(), "whisper-base");
 
         let err = mgr
-            .switch(Role::Asr, BackendKind::LanServer, "qwen", None, &search)
+            .switch(
+                Role::Asr,
+                BackendKind::LanServer,
+                "qwen",
+                Some("http://192.168.1.50:30000/v1"),
+                &search,
+            )
             .unwrap_err();
-        assert_eq!(err.code(), Some(ErrorCode::SwitchFailed));
+        assert_eq!(err.code(), Some(ErrorCode::LanTokenRequired));
+        assert_eq!(err.to_string(), "局域网服务需要设置访问 token");
         assert_eq!(mgr.asr_model(), "whisper-base");
 
         let status = mgr

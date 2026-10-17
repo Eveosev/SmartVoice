@@ -1,49 +1,83 @@
 //! OpenAI-compatible polish adapter.
 //!
-//! PR #4 (experimental polish controls) is not merged. This wraps
-//! `OpenAiCompatibleBackend` on main: same URL, model, 3s timeout, and
-//! `polish()` request body.
+//! Timeout and temperature come from settings (defaults 3s and 0.2, the same
+//! values the previous client hardcoded). A failure still returns `LlmError`
+//! so dictation keeps the pre-polish text.
 
-use std::sync::Mutex;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use smartvoice_llm::{OpenAiCompatibleBackend, PolishRequest};
+use smartvoice_llm::LlmError;
 
 use crate::error::BackendError;
+use crate::openai_http::{ClientConfig, OpenAiCompatClient};
 use crate::traits::{BackendHealth, LlmBackend, PrepareOpts};
 use crate::types::{BackendId, BackendKind, BackendState, ChatRequest, ChatResult};
 
 pub struct OllamaLlm {
     id: BackendId,
-    inner: Mutex<OpenAiCompatibleBackend>,
+    kind: BackendKind,
+    config: ClientConfig,
 }
 
 impl OllamaLlm {
     pub fn new(endpoint: &str, model: &str) -> Self {
+        Self::with_settings(
+            endpoint,
+            model,
+            Duration::from_secs(3),
+            0.2,
+            None,
+            BackendKind::Ollama,
+        )
+    }
+
+    pub fn with_settings(
+        endpoint: &str,
+        model: &str,
+        timeout: Duration,
+        temperature: f32,
+        api_key: Option<String>,
+        kind: BackendKind,
+    ) -> Self {
         Self {
-            id: BackendId::new(BackendKind::Ollama, model),
-            inner: Mutex::new(OpenAiCompatibleBackend {
-                base_url: endpoint.to_string(),
+            id: BackendId::new(kind, model),
+            kind,
+            config: ClientConfig {
+                endpoint: endpoint.to_string(),
                 model: model.to_string(),
-                timeout: Duration::from_secs(3),
-            }),
+                api_key,
+                timeout,
+                temperature,
+                name: kind.display_name().to_string(),
+            },
         }
     }
 
-    /// `GET {endpoint}/models`. Used by explicit prepare / retry, not by dictate.
+    fn client(&self) -> Result<OpenAiCompatClient, BackendError> {
+        OpenAiCompatClient::new(self.config.clone()).map_err(BackendError::failed)
+    }
+
+    /// `GET /health`, then `GET /v1/models`. Used by explicit prepare / retry, not by dictate.
     pub fn probe_models(endpoint: &str, timeout: Duration) -> Result<(), String> {
-        let base = endpoint.trim().trim_end_matches('/');
-        if base.is_empty() {
-            return Err("empty endpoint".into());
+        let client = OpenAiCompatClient::new(ClientConfig {
+            endpoint: endpoint.to_string(),
+            model: String::new(),
+            api_key: None,
+            timeout,
+            temperature: 0.2,
+            name: "Ollama".into(),
+        })
+        .map_err(|err| err.message_zh)?;
+        let probe = client.health_timeout(timeout);
+        if probe.ok {
+            Ok(())
+        } else {
+            Err(probe
+                .error
+                .map(|err| err.message_zh)
+                .unwrap_or_else(|| "unreachable".into()))
         }
-        let url = format!("{base}/models");
-        let agent = ureq::AgentBuilder::new().timeout(timeout).build();
-        agent
-            .get(&url)
-            .call()
-            .map(|_| ())
-            .map_err(|err| err.to_string())
     }
 }
 
@@ -54,7 +88,7 @@ impl LlmBackend for OllamaLlm {
     }
 
     fn kind(&self) -> BackendKind {
-        BackendKind::Ollama
+        self.kind
     }
 
     async fn health(&self) -> BackendHealth {
@@ -75,14 +109,16 @@ impl LlmBackend for OllamaLlm {
     }
 
     async fn chat(&self, req: ChatRequest) -> Result<ChatResult, BackendError> {
-        let polish = PolishRequest {
-            transcript: req.transcript,
-            entity_cards: req.entity_cards,
-            system_prompt: req.system_prompt,
-            extra_context: req.extra_context,
+        let user = match req.extra_context.as_deref() {
+            Some(ctx) if !ctx.trim().is_empty() => {
+                format!("{}\n\n[周围文本]\n{}", req.transcript, ctx.trim())
+            }
+            _ => req.transcript.clone(),
         };
-        let guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
-        let response = guard.polish(&polish)?;
+        let response = self
+            .client()?
+            .chat(&req.system_prompt, &user)
+            .map_err(|err| BackendError::Llm(LlmError::Request(err.info.message_zh)))?;
         Ok(ChatResult {
             text: response.text,
             model: response.model,

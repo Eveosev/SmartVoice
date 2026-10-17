@@ -32,24 +32,48 @@ pub enum MachineInput {
     SelectExistingOrRemote,
     DownloadStarted,
     DownloadVerified,
-    DownloadFailed { code: ErrorCode, detail: String },
+    DownloadFailed {
+        code: ErrorCode,
+        detail: String,
+    },
     HealthReady,
-    LoadFailed { code: ErrorCode, detail: String },
+    LoadFailed {
+        code: ErrorCode,
+        detail: String,
+    },
     IdleTimeout,
     Unload,
     HotkeyOrPrewarm,
     HealthCheckFailed,
-    RequestFailed { code: ErrorCode, detail: String },
+    RequestFailed {
+        code: ErrorCode,
+        detail: String,
+    },
     BackoffElapsed,
     RetryNow,
     ConsiderFallback,
-    UserChoseLocal { remember: bool },
-    UserChoseRetryLater { remember: bool },
+    UserChoseLocal {
+        remember: bool,
+    },
+    UserChoseRetryLater {
+        remember: bool,
+    },
     PrimaryRecovered,
     UserSwitchModel,
     ClearConfig,
-    ModelMissing { searched: usize },
-    SidecarCrashed { now_ms: u64 },
+    ModelMissing {
+        searched: usize,
+    },
+    SidecarCrashed {
+        now_ms: u64,
+    },
+    /// An active probe or transcribe against a user-supplied URL failed.
+    /// Unlike a background health tick, this enters `unavailable` immediately
+    /// so the UI can ask before any local fallback.
+    RemoteUnreachable {
+        code: ErrorCode,
+        detail: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -193,6 +217,9 @@ impl Machine {
                 self.clear_error();
             }
             (_, MachineInput::SidecarCrashed { now_ms }) => self.on_crash(now_ms),
+            (_, MachineInput::RemoteUnreachable { code, detail }) => {
+                self.enter_unavailable(code, detail);
+            }
             (_, MachineInput::LoadFailed { code, detail }) => self.enter_unavailable(code, detail),
             (_, MachineInput::RequestFailed { code, detail }) => {
                 self.enter_unavailable(code, detail)
