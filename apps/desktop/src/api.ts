@@ -35,6 +35,11 @@ export type Settings = {
   asr_confidence_weighting: boolean;
   polish_timeout_secs: number;
   polish_temperature: number;
+  /** Recording HUD. Persisted in settings and mirrored to local prefs. */
+  overlay_enabled: boolean;
+  overlay_show_idle: boolean;
+  overlay_locked: boolean;
+  overlay_positions: Record<string, { x: number; y: number }>;
 };
 
 export type HistoryRecord = {
@@ -255,6 +260,44 @@ export const api = {
   finish: () => invoke<unknown>("finish_dictation"),
   ensureModel: () => invoke<ModelStatus>("ensure_model"),
 };
+
+export type OverlayPrefs = {
+  overlay_enabled: boolean;
+  overlay_show_idle: boolean;
+  overlay_locked: boolean;
+  overlay_positions: Settings["overlay_positions"];
+  reset?: boolean;
+};
+
+export async function publishOverlayPrefs(settings: Settings, extra?: { reset?: boolean }): Promise<void> {
+  const payload: OverlayPrefs = {
+    overlay_enabled: settings.overlay_enabled,
+    overlay_show_idle: settings.overlay_show_idle,
+    overlay_locked: settings.overlay_locked,
+    overlay_positions: settings.overlay_positions,
+    reset: Boolean(extra?.reset),
+  };
+  try {
+    if (typeof window !== "undefined" && window.__SV_MOCK_INVOKE__) return;
+    const { emit } = await import("@tauri-apps/api/event");
+    await emit("overlay-prefs", payload);
+  } catch {
+    /* browser preview */
+  }
+}
+
+export async function listenOverlayPrefs(cb: (prefs: OverlayPrefs) => void): Promise<() => void> {
+  try {
+    if (typeof window !== "undefined" && window.__SV_MOCK_INVOKE__) return () => {};
+    const { listen } = await import("@tauri-apps/api/event");
+    const un = await listen<OverlayPrefs>("overlay-prefs", (event) => cb(event.payload));
+    return () => {
+      un();
+    };
+  } catch {
+    return () => {};
+  }
+}
 
 export async function listenKb(cb: (reason: string) => void): Promise<() => void> {
   try {

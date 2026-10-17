@@ -3,12 +3,18 @@ import { isTheme, persistTheme, readStoredTheme, type ThemeChoice } from "./them
 
 const PREFS_KEY = "smartvoice.ui-prefs";
 
+export type OverlayPoint = { x: number; y: number };
+
 export type UiPrefs = {
   theme: ThemeChoice;
   encrypt_local_data: boolean;
   asr_confidence_weighting: boolean;
   polish_timeout_secs: number;
   polish_temperature: number;
+  overlay_enabled: boolean;
+  overlay_show_idle: boolean;
+  overlay_locked: boolean;
+  overlay_positions: Record<string, OverlayPoint>;
 };
 
 export const defaultUiPrefs = (): UiPrefs => ({
@@ -17,7 +23,24 @@ export const defaultUiPrefs = (): UiPrefs => ({
   asr_confidence_weighting: false,
   polish_timeout_secs: 3,
   polish_temperature: 0.2,
+  overlay_enabled: true,
+  overlay_show_idle: false,
+  overlay_locked: false,
+  overlay_positions: {},
 });
+
+function readPositions(value: unknown): Record<string, OverlayPoint> | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const positions: Record<string, OverlayPoint> = {};
+  for (const [key, point] of Object.entries(value)) {
+    if (!key || !point || typeof point !== "object") continue;
+    const x = (point as { x?: unknown }).x;
+    const y = (point as { y?: unknown }).y;
+    if (typeof x !== "number" || typeof y !== "number" || !Number.isFinite(x) || !Number.isFinite(y)) continue;
+    positions[key] = { x, y };
+  }
+  return positions;
+}
 
 function clamp(value: unknown, min: number, max: number, fallback: number): number {
   const n = typeof value === "number" ? value : Number(value);
@@ -38,6 +61,10 @@ export function loadUiPrefs(): UiPrefs {
         typeof parsed.asr_confidence_weighting === "boolean" ? parsed.asr_confidence_weighting : false,
       polish_timeout_secs: clamp(parsed.polish_timeout_secs, 1, 10, 3),
       polish_temperature: clamp(parsed.polish_temperature, 0, 1.5, 0.2),
+      overlay_enabled: typeof parsed.overlay_enabled === "boolean" ? parsed.overlay_enabled : true,
+      overlay_show_idle: typeof parsed.overlay_show_idle === "boolean" ? parsed.overlay_show_idle : false,
+      overlay_locked: typeof parsed.overlay_locked === "boolean" ? parsed.overlay_locked : false,
+      overlay_positions: readPositions(parsed.overlay_positions) ?? {},
     };
   } catch {
     return base;
@@ -81,6 +108,10 @@ export const fallbackSettings = (): Settings => {
     asr_confidence_weighting: false,
     polish_timeout_secs: 3,
     polish_temperature: 0.2,
+    overlay_enabled: true,
+    overlay_show_idle: false,
+    overlay_locked: false,
+    overlay_positions: {},
   };
 };
 
@@ -117,6 +148,10 @@ export function hydrateSettings(raw: unknown): Settings {
       1.5,
       prefs.polish_temperature,
     ),
+    overlay_enabled: typeof obj.overlay_enabled === "boolean" ? obj.overlay_enabled : prefs.overlay_enabled,
+    overlay_show_idle: typeof obj.overlay_show_idle === "boolean" ? obj.overlay_show_idle : prefs.overlay_show_idle,
+    overlay_locked: typeof obj.overlay_locked === "boolean" ? obj.overlay_locked : prefs.overlay_locked,
+    overlay_positions: readPositions(obj.overlay_positions) ?? prefs.overlay_positions,
   };
 }
 
@@ -127,6 +162,10 @@ export function prefsFromSettings(settings: Settings): UiPrefs {
     asr_confidence_weighting: settings.asr_confidence_weighting,
     polish_timeout_secs: settings.polish_timeout_secs,
     polish_temperature: settings.polish_temperature,
+    overlay_enabled: settings.overlay_enabled,
+    overlay_show_idle: settings.overlay_show_idle,
+    overlay_locked: settings.overlay_locked,
+    overlay_positions: settings.overlay_positions,
   };
 }
 
@@ -142,6 +181,10 @@ export function backendSettings(settings: Settings): Record<string, unknown> {
     llm_enabled: settings.llm_enabled,
     llm_base_url: settings.llm_base_url,
     llm_model: settings.llm_model,
+    overlay_enabled: settings.overlay_enabled,
+    overlay_show_idle: settings.overlay_show_idle,
+    overlay_locked: settings.overlay_locked,
+    overlay_positions: settings.overlay_positions,
   };
 }
 

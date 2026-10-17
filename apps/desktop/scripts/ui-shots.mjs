@@ -200,6 +200,10 @@ for (const theme of themes) {
               asr_confidence_weighting: false,
               polish_timeout_secs: 3,
               polish_temperature: 0.2,
+              overlay_enabled: true,
+              overlay_show_idle: false,
+              overlay_locked: false,
+              overlay_positions: {},
             };
           case "save_settings":
             return null;

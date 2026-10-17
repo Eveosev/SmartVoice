@@ -7,9 +7,15 @@
     <script>
       (function () {
         try {
+          document.documentElement.setAttribute("data-overlay", "");
+          var params = new URLSearchParams(location.search);
+          if (params.get("sheet") === "1") document.documentElement.setAttribute("data-sheet", "");
+          if (params.get("demo") === "1") document.documentElement.setAttribute("data-demo", "");
+          var query = params.get("theme");
           var stored = localStorage.getItem("smartvoice.theme");
-          if (stored === "light" || stored === "dark") {
-            document.documentElement.setAttribute("data-theme", stored);
+          var choice = query || stored || "system";
+          if (choice === "light" || choice === "dark") {
+            document.documentElement.setAttribute("data-theme", choice);
           }
         } catch (e) {}
       })();

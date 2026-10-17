@@ -1,9 +1,11 @@
 import type { ThemeChoice } from "../../../../theme";
 import { persistTheme } from "../../../../theme";
+import { Button } from "../../../../ui/Button";
 import { Chip } from "../../../../ui/Chip";
 import { Segmented } from "../../../../ui/Segmented";
 import { Select } from "../../../../ui/Select";
 import { SettingsGroup, SettingsRow, SaveBar } from "../../../../ui/Settings";
+import { Switch } from "../../../../ui/Switch";
 import { ensureOption } from "../../../../format";
 import { useApp } from "../../state";
 
@@ -25,7 +27,7 @@ export function General() {
     <>
       <header className="page-head">
         <h1>通用</h1>
-        <p className="sub">语言、麦克风和外观</p>
+        <p className="sub">语言、麦克风、外观和录音浮窗</p>
       </header>
       <SettingsGroup label="听写">
         <SettingsRow title="识别语言" hint="转写时传给本地模型的语言提示">
@@ -50,6 +52,39 @@ export function General() {
         </SettingsRow>
         <SettingsRow title="自动粘贴" hint="转写完成后写入当前光标。密码框会自动跳过。">
           <Chip tone="accent">已开启</Chip>
+        </SettingsRow>
+      </SettingsGroup>
+      <SettingsGroup label="录音浮窗">
+        <SettingsRow title="显示录音浮窗" hint="听写时在屏幕上显示深色胶囊，不抢占当前应用的焦点">
+          <Switch
+            label="显示录音浮窗"
+            checked={settings.overlay_enabled}
+            onChange={(overlay_enabled) => void app.applyOverlay({ overlay_enabled })}
+          />
+        </SettingsRow>
+        <SettingsRow title="空闲时显示" hint="关闭后空闲时隐藏；打开后缩成一个小圆点">
+          <Switch
+            label="空闲时显示"
+            checked={settings.overlay_show_idle}
+            disabled={!settings.overlay_enabled}
+            onChange={(overlay_show_idle) => void app.applyOverlay({ overlay_show_idle })}
+          />
+        </SettingsRow>
+        <SettingsRow title="锁定位置" hint="锁定后不能拖动胶囊">
+          <Switch
+            label="锁定位置"
+            checked={settings.overlay_locked}
+            disabled={!settings.overlay_enabled}
+            onChange={(overlay_locked) => void app.applyOverlay({ overlay_locked })}
+          />
+        </SettingsRow>
+        <SettingsRow title="重置浮窗位置" hint="回到当前屏幕底部居中，距底边 80 像素">
+          <Button
+            disabled={!settings.overlay_enabled}
+            onClick={() => void app.applyOverlay({ overlay_positions: {} }, { reset: true })}
+          >
+            重置位置
+          </Button>
         </SettingsRow>
       </SettingsGroup>
       <SettingsGroup label="外观">

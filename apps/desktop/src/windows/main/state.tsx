@@ -3,7 +3,9 @@ import {
   api,
   inTauri,
   listenKb,
+  listenOverlayPrefs,
   listenState,
+  publishOverlayPrefs,
   type EntityCard,
   type HistoryRecord,
   type MicInfo,
@@ -40,6 +42,7 @@ type AppStateValue = {
   settings: Settings | null;
   patchSettings: (partial: Partial<Settings>) => void;
   saveSettings: () => Promise<void>;
+  applyOverlay: (partial: Partial<Settings>, options?: { reset?: boolean }) => Promise<void>;
   busy: boolean;
   history: HistoryRecord[];
   logs: Record<string, RetrievalLogEntry[]>;
@@ -161,6 +164,7 @@ export function AppState({ children }: { children: ReactNode }) {
     setBusy(true);
     try {
       await api.saveSettings(settings);
+      await publishOverlayPrefs(settings);
       toast("设置已保存");
       await loadSettings();
     } catch (err) {
@@ -169,6 +173,45 @@ export function AppState({ children }: { children: ReactNode }) {
       setBusy(false);
     }
   }, [loadSettings, settings, toast]);
+
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+  const applyOverlay = useCallback(
+    async (partial: Partial<Settings>, options?: { reset?: boolean }) => {
+      const prev = settingsRef.current;
+      if (!prev) return;
+      const next = { ...prev, ...partial };
+      settingsRef.current = next;
+      setSettings(next);
+      try {
+        await api.saveSettings(next);
+        await publishOverlayPrefs(next, { reset: options?.reset });
+      } catch (err) {
+        toast(formatError(err));
+      }
+    },
+    [toast],
+  );
+
+  useEffect(() => {
+    let stop = () => {};
+    void listenOverlayPrefs((prefs) => {
+      setSettings((prev) =>
+        prev
+          ? {
+              ...prev,
+              overlay_enabled: prefs.overlay_enabled,
+              overlay_show_idle: prefs.overlay_show_idle,
+              overlay_locked: prefs.overlay_locked,
+              overlay_positions: prefs.overlay_positions ?? prev.overlay_positions,
+            }
+          : prev,
+      );
+    }).then((unlisten) => {
+      stop = unlisten;
+    });
+    return () => stop();
+  }, []);
 
   const toggleRecord = useCallback(async () => {
     setBusy(true);
@@ -213,6 +256,7 @@ export function AppState({ children }: { children: ReactNode }) {
       settings,
       patchSettings,
       saveSettings,
+      applyOverlay,
       busy,
       history,
       logs,
@@ -237,6 +281,7 @@ export function AppState({ children }: { children: ReactNode }) {
       settings,
       patchSettings,
       saveSettings,
+      applyOverlay,
       busy,
       history,
       logs,
