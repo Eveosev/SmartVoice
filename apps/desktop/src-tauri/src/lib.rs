@@ -59,6 +59,16 @@ fn emit_state(app: &AppHandle, extra: Option<UiState>) {
     let _ = app.emit("dictation-state", state);
 }
 
+/// Restore the main window. Not used by the hotkey tap or the dictation worker.
+fn show_main(app: &AppHandle) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let _ = window.unminimize();
+    let _ = window.show();
+    let _ = window.set_focus();
+}
+
 /// Window flags for the recording HUD. `setup` runs on the main thread.
 /// The dictation worker must not call AppKit, TSM, or HIToolbox.
 fn configure_overlay(app: &AppHandle) {
@@ -510,15 +520,26 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     TrayIconBuilder::with_id("smartvoice")
         .icon(icon)
         .menu(&menu)
-        .show_menu_on_left_click(true)
+        .show_menu_on_left_click(false)
         .tooltip("SmartVoice")
-        .on_menu_event(|app, event| match event.id.as_ref() {
-            "show" => {
-                if let Some(w) = app.get_webview_window("main") {
-                    let _ = w.show();
-                    let _ = w.set_focus();
+        .on_tray_icon_event(|tray, event| {
+            if let tauri::tray::TrayIconEvent::Click {
+                button: tauri::tray::MouseButton::Left,
+                button_state: tauri::tray::MouseButtonState::Up,
+                ..
+            } = event
+            {
+                let app = tray.app_handle();
+                match app.get_webview_window("main") {
+                    Some(window) if window.is_visible().unwrap_or(false) => {
+                        let _ = window.hide();
+                    }
+                    _ => show_main(app),
                 }
             }
+        })
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "show" => show_main(app),
             "record" => {
                 let state = app.state::<AppState>();
                 let recording = state
@@ -608,6 +629,15 @@ pub fn run() {
             engine: Mutex::new(engine),
             hotkeys: HotkeyWatcher::new(),
         })
+        .on_window_event(|window, event| {
+            if window.label() != "main" {
+                return;
+            }
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
         .setup(|app| {
             setup_tray(app.handle())?;
             configure_overlay(app.handle());
@@ -647,6 +677,14 @@ pub fn run() {
             backend_retry_now,
             backend_switch
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running SmartVoice");
+        .build(tauri::generate_context!())
+        .expect("error while running SmartVoice")
+        .run(|app, event| {
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = event {
+                show_main(app);
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = (app, event);
+        });
 }
