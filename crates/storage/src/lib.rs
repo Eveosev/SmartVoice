@@ -20,6 +20,34 @@ fn default_llm_model() -> String {
     "qwen2.5:3b".into()
 }
 
+fn default_asr_backend() -> String {
+    "whisper_inproc".into()
+}
+
+fn default_llm_backend() -> String {
+    "ollama".into()
+}
+
+fn default_fallback_policy() -> String {
+    "ask".into()
+}
+
+fn default_fallback_model() -> String {
+    "whisper-base".into()
+}
+
+fn default_pending_max() -> u32 {
+    20
+}
+
+fn default_polish_timeout() -> u64 {
+    3
+}
+
+fn default_polish_temperature() -> f32 {
+    0.2
+}
+
 fn default_true() -> bool {
     true
 }
@@ -73,6 +101,41 @@ pub struct AppSettings {
     pub llm_base_url: String,
     #[serde(default = "default_llm_model")]
     pub llm_model: String,
+    /// `whisper_inproc` (default), `lan_server`, or `cloud_openai`.
+    #[serde(default = "default_asr_backend")]
+    pub asr_backend: String,
+    #[serde(default)]
+    pub asr_endpoint: String,
+    #[serde(default)]
+    pub asr_remote_model: String,
+    /// `ask` (default) / `always` / `never`.
+    #[serde(default = "default_fallback_policy")]
+    pub fallback_policy: String,
+    #[serde(default = "default_fallback_model")]
+    pub fallback_model: String,
+    #[serde(default = "default_pending_max")]
+    pub pending_max_items: u32,
+    /// Cloud ASR stays blocked until the user turns this on.
+    #[serde(default)]
+    pub allow_cloud_audio_upload: bool,
+    #[serde(default = "default_llm_backend")]
+    pub llm_backend: String,
+    /// Polish request timeout. Default 3s, same as the previous hardcoded client.
+    #[serde(default = "default_polish_timeout")]
+    pub polish_timeout_secs: u64,
+    /// Polish temperature. Default 0.2, same as the previous hardcoded body.
+    #[serde(default = "default_polish_temperature")]
+    pub polish_temperature: f32,
+    /// Inbound only. Never written to settings.json.
+    #[serde(default, skip_serializing)]
+    pub asr_api_key: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub llm_api_key: Option<String>,
+    /// True when the keychain has a secret. Not a secret itself.
+    #[serde(default)]
+    pub asr_has_key: bool,
+    #[serde(default)]
+    pub llm_has_key: bool,
     /// Recording HUD. On by default; the window stays hidden until a session starts.
     #[serde(default = "default_true")]
     pub overlay_enabled: bool,
@@ -99,6 +162,20 @@ impl Default for AppSettings {
             llm_enabled: false,
             llm_base_url: default_llm_base_url(),
             llm_model: default_llm_model(),
+            asr_backend: default_asr_backend(),
+            asr_endpoint: String::new(),
+            asr_remote_model: String::new(),
+            fallback_policy: default_fallback_policy(),
+            fallback_model: default_fallback_model(),
+            pending_max_items: default_pending_max(),
+            allow_cloud_audio_upload: false,
+            llm_backend: default_llm_backend(),
+            polish_timeout_secs: default_polish_timeout(),
+            polish_temperature: default_polish_temperature(),
+            asr_api_key: None,
+            llm_api_key: None,
+            asr_has_key: false,
+            llm_has_key: false,
             overlay_enabled: true,
             overlay_show_idle: false,
             overlay_locked: false,
@@ -276,6 +353,23 @@ impl Database {
         }
     }
 
+    pub fn update_history_body(
+        &self,
+        id: &str,
+        transcript: &str,
+        refined: &str,
+        model: &str,
+    ) -> Result<bool, StorageError> {
+        let changed = self
+            .conn
+            .execute(
+                "UPDATE history SET transcript = ?1, refined_text = ?2, model = ?3 WHERE id = ?4",
+                params![transcript, refined, model, id],
+            )
+            .map_err(|e| StorageError::Db(e.to_string()))?;
+        Ok(changed > 0)
+    }
+
     pub fn update_refined_text(&self, id: &str, refined: &str) -> Result<bool, StorageError> {
         let n = self
             .conn
@@ -398,11 +492,38 @@ mod tests {
         assert!(!loaded.llm_enabled);
         assert_eq!(loaded.llm_base_url, "http://127.0.0.1:11434/v1");
         assert_eq!(loaded.llm_model, "qwen2.5:3b");
+        assert!(!loaded.llm_enabled);
+        assert_eq!(loaded.asr_backend, "whisper_inproc");
+        assert_eq!(loaded.fallback_policy, "ask");
+        assert!(!loaded.allow_cloud_audio_upload);
+        assert_eq!(loaded.pending_max_items, 20);
+        assert_eq!(loaded.polish_timeout_secs, 3);
+        assert_eq!(loaded.polish_temperature, 0.2);
+        assert!(loaded.asr_api_key.is_none());
         assert_eq!(loaded.hotkey, "F8");
         assert!(loaded.overlay_enabled);
         assert!(!loaded.overlay_show_idle);
         assert!(!loaded.overlay_locked);
         assert!(loaded.overlay_positions.is_empty());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn settings_json_never_contains_an_api_key() {
+        let path =
+            std::env::temp_dir().join(format!("sv-settings-secret-{}.json", std::process::id()));
+        let settings = AppSettings {
+            asr_api_key: Some("super-secret-token".into()),
+            llm_api_key: Some("llm-secret-token".into()),
+            asr_has_key: true,
+            ..AppSettings::default()
+        };
+        settings.save(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("super-secret-token"));
+        assert!(!text.contains("llm-secret-token"));
+        assert!(!text.contains("asr_api_key"));
+        assert!(text.contains("asr_has_key"));
         let _ = std::fs::remove_file(&path);
     }
 

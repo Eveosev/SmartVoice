@@ -140,6 +140,56 @@ impl BackendError {
     }
 }
 
+/// `连接不上「{name}」（{api_url}）：{reason}` from §11 `E_CONNECT`.
+pub fn connect_info(name: &str, api_url: &str, reason: &str) -> BackendErrorInfo {
+    let reason = reason.trim();
+    let message_zh = if name.is_empty() {
+        format!("连接不上（{api_url}）：{reason}")
+    } else {
+        format!("连接不上「{name}」（{api_url}）：{reason}")
+    };
+    BackendErrorInfo {
+        code: ErrorCode::Connect,
+        message_zh,
+        detail: redact_secrets(reason),
+        actions: actions_for(ErrorCode::Connect),
+    }
+}
+
+/// §11 `E_AUTH`. The status code stays in `detail`, not the notification line.
+pub fn auth_info(name: &str, status: u16) -> BackendErrorInfo {
+    let mut info = describe(ErrorCode::Auth, "", &format!("{name} HTTP {status}"));
+    if !name.is_empty() {
+        info.detail = format!("{name} HTTP {status}");
+    }
+    info
+}
+
+pub fn redact_secrets(text: &str) -> String {
+    let mut out = text.to_string();
+    for marker in ["Bearer ", "bearer "] {
+        let mut search_from = 0;
+        while search_from < out.len() {
+            let Some(rel) = out[search_from..].find(marker) else {
+                break;
+            };
+            let start = search_from + rel;
+            let value_at = start + marker.len();
+            let end = out[value_at..]
+                .find(|ch: char| ch.is_whitespace() || ch == '"' || ch == '\'')
+                .map(|rel| value_at + rel)
+                .unwrap_or(out.len());
+            if end > value_at {
+                out.replace_range(value_at..end, "•••");
+                search_from = value_at + "•••".len();
+            } else {
+                search_from = value_at;
+            }
+        }
+    }
+    out
+}
+
 pub fn describe(code: ErrorCode, subject: &str, detail: &str) -> BackendErrorInfo {
     let message_zh = match code {
         ErrorCode::NotConfigured => "还没设置识别模型".into(),
@@ -260,6 +310,24 @@ mod tests {
         );
         let info = describe(ErrorCode::SwitchFailed, "", "kept whisper");
         assert_eq!(info.message_zh, "切换失败，已保留原来的模型");
+        let connect = connect_info(
+            "3090 服务器",
+            "http://192.168.1.50:30000/v1",
+            "connection refused",
+        );
+        assert_eq!(
+            connect.message_zh,
+            "连接不上「3090 服务器」（http://192.168.1.50:30000/v1）：connection refused"
+        );
+        assert_eq!(connect.code, ErrorCode::Connect);
+        assert_eq!(
+            auth_info("云端接口", 401).message_zh,
+            "API Key 无效或没有权限"
+        );
+        assert_eq!(
+            redact_secrets("Authorization: Bearer super-secret-token failed"),
+            "Authorization: Bearer ••• failed"
+        );
         assert_eq!(info.actions, vec![UserAction::ViewDetails]);
         assert_eq!(
             serde_json::to_string(&UserAction::UseLocalAsr).unwrap(),

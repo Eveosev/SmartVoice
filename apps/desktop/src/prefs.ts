@@ -80,6 +80,16 @@ export function saveUiPrefs(prefs: UiPrefs) {
   }
 }
 
+function asrBackend(value: unknown): Settings["asr_backend"] {
+  if (value === "lan_server" || value === "cloud_openai" || value === "whisper_inproc") return value;
+  return "whisper_inproc";
+}
+
+function fallbackPolicy(value: unknown): Settings["fallback_policy"] {
+  if (value === "always" || value === "never" || value === "ask") return value;
+  return "ask";
+}
+
 function text(value: unknown, fallback: string): string {
   return typeof value === "string" && value.trim() && value !== "undefined" ? value : fallback;
 }
@@ -103,6 +113,16 @@ export const fallbackSettings = (): Settings => {
     llm_enabled: false,
     llm_base_url: "http://127.0.0.1:11434/v1",
     llm_model: "qwen2.5:3b",
+    asr_backend: "whisper_inproc",
+    asr_endpoint: "",
+    asr_remote_model: "",
+    fallback_policy: "ask",
+    fallback_model: "whisper-base",
+    pending_max_items: 20,
+    allow_cloud_audio_upload: false,
+    llm_backend: "ollama",
+    asr_has_key: false,
+    llm_has_key: false,
     theme: prefs.theme,
     encrypt_local_data: false,
     asr_confidence_weighting: false,
@@ -129,6 +149,16 @@ export function hydrateSettings(raw: unknown): Settings {
     llm_enabled: typeof obj.llm_enabled === "boolean" ? obj.llm_enabled : false,
     llm_base_url: text(obj.llm_base_url, fallback.llm_base_url),
     llm_model: text(obj.llm_model, fallback.llm_model),
+    asr_backend: asrBackend(obj.asr_backend),
+    asr_endpoint: typeof obj.asr_endpoint === "string" ? obj.asr_endpoint : "",
+    asr_remote_model: typeof obj.asr_remote_model === "string" ? obj.asr_remote_model : "",
+    fallback_policy: fallbackPolicy(obj.fallback_policy),
+    fallback_model: text(obj.fallback_model, fallback.fallback_model),
+    pending_max_items: clamp(obj.pending_max_items, 1, 20, 20),
+    allow_cloud_audio_upload: obj.allow_cloud_audio_upload === true,
+    llm_backend: text(obj.llm_backend, "ollama"),
+    asr_has_key: obj.asr_has_key === true,
+    llm_has_key: obj.llm_has_key === true,
     theme: isTheme(obj.theme) ? obj.theme : prefs.theme,
     encrypt_local_data:
       typeof obj.encrypt_local_data === "boolean" ? obj.encrypt_local_data : prefs.encrypt_local_data,
@@ -181,6 +211,18 @@ export function backendSettings(settings: Settings): Record<string, unknown> {
     llm_enabled: settings.llm_enabled,
     llm_base_url: settings.llm_base_url,
     llm_model: settings.llm_model,
+    asr_backend: settings.asr_backend,
+    asr_endpoint: settings.asr_endpoint,
+    asr_remote_model: settings.asr_remote_model,
+    fallback_policy: settings.fallback_policy,
+    fallback_model: settings.fallback_model,
+    pending_max_items: settings.pending_max_items,
+    allow_cloud_audio_upload: settings.allow_cloud_audio_upload,
+    llm_backend: settings.llm_backend,
+    polish_timeout_secs: settings.polish_timeout_secs,
+    polish_temperature: settings.polish_temperature,
+    asr_has_key: settings.asr_has_key,
+    llm_has_key: settings.llm_has_key,
     overlay_enabled: settings.overlay_enabled,
     overlay_show_idle: settings.overlay_show_idle,
     overlay_locked: settings.overlay_locked,
@@ -189,12 +231,13 @@ export function backendSettings(settings: Settings): Record<string, unknown> {
 }
 
 export function commandSettings(settings: Settings): Record<string, unknown> {
-  return {
+  const body: Record<string, unknown> = {
     ...backendSettings(settings),
     theme: settings.theme,
     encrypt_local_data: settings.encrypt_local_data,
     asr_confidence_weighting: settings.asr_confidence_weighting,
-    polish_timeout_secs: settings.polish_timeout_secs,
-    polish_temperature: settings.polish_temperature,
   };
+  if (typeof settings.asr_api_key === "string") body.asr_api_key = settings.asr_api_key;
+  if (typeof settings.llm_api_key === "string") body.llm_api_key = settings.llm_api_key;
+  return body;
 }

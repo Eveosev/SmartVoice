@@ -2,8 +2,8 @@ use std::sync::{mpsc, Arc, Mutex};
 
 use smartvoice_core::{
     detect_hardware, known_key_names, BackendKind, BackendStatus, DictationOutcome, DictationPhase,
-    Engine, HardwareInfo, HotkeyAction, HotkeyEvent, KeyEventKind, Role, Settings, APP_NAME,
-    STATUS_EVENT,
+    Engine, FallbackDecideReport, FallbackDecision, HardwareInfo, HotkeyAction, HotkeyEvent,
+    KeyEventKind, Role, Settings, TestReport, APP_NAME, STATUS_EVENT,
 };
 use smartvoice_hotkey::{HotkeyWatcher, KeyBinding};
 use smartvoice_kb::{
@@ -138,12 +138,17 @@ fn finish_locked(app: &AppHandle) -> Result<DictationOutcome, String> {
         .filter(|row| row.action == "rewrite" || row.action == "inject")
         .map(|row| row.surface)
         .collect();
+    let notice = out.notice.clone();
     emit_state(
         app,
         Some(UiState {
             phase: DictationPhase::Idle,
-            last_text: Some(out.record.refined_text.clone()),
-            error: None,
+            last_text: if notice.is_some() {
+                None
+            } else {
+                Some(out.record.refined_text.clone())
+            },
+            error: notice,
             hotkey_ok: HotkeyWatcher::probe().is_ok(),
             applied_cards,
         }),
@@ -157,8 +162,7 @@ fn get_settings(state: State<AppState>) -> Result<Settings, String> {
         .engine
         .lock()
         .map_err(|e| e.to_string())?
-        .settings
-        .clone())
+        .settings_view())
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -483,6 +487,37 @@ fn backend_retry_now(state: State<AppState>, role: Role) -> Result<(), String> {
 }
 
 #[tauri::command(rename_all = "snake_case")]
+fn backend_test_connection(
+    state: State<AppState>,
+    kind: BackendKind,
+    endpoint: String,
+    api_key: Option<String>,
+    model: String,
+    allow_cloud: bool,
+) -> Result<TestReport, String> {
+    Ok(state
+        .engine
+        .lock()
+        .map_err(|e| e.to_string())?
+        .backend_test_connection(kind, &endpoint, api_key.as_deref(), &model, allow_cloud))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn backend_fallback_decide(
+    state: State<AppState>,
+    role: Role,
+    decision: FallbackDecision,
+    remember: bool,
+) -> Result<FallbackDecideReport, String> {
+    state
+        .engine
+        .lock()
+        .map_err(|e| e.to_string())?
+        .backend_fallback_decide(role, decision, remember)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
 fn backend_switch(
     state: State<AppState>,
     role: Role,
@@ -491,7 +526,7 @@ fn backend_switch(
     endpoint: Option<String>,
     api_key: Option<String>,
 ) -> Result<BackendStatus, String> {
-    // Keychain storage is a later milestone. Never log or persist the secret.
+    // Secrets go through save_settings into the keychain. Never log the value.
     drop(api_key);
     state
         .engine
@@ -558,6 +593,25 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         })
         .build(app)?;
     Ok(())
+}
+
+/// Re-probe a user-supplied endpoint. Never focuses a window.
+fn setup_backend_poll(app: &AppHandle) {
+    let handle = app.clone();
+    std::thread::Builder::new()
+        .name("smartvoice-backend-poll".into())
+        .spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            let state = handle.state::<AppState>();
+            let Ok(mut engine) = state.engine.try_lock() else {
+                continue;
+            };
+            if !engine.wants_backend_poll() {
+                continue;
+            }
+            engine.poll_asr();
+        })
+        .expect("backend poll");
 }
 
 fn setup_backend_events(app: &AppHandle) {
@@ -643,6 +697,7 @@ pub fn run() {
             configure_overlay(app.handle());
             setup_hotkeys(app.handle());
             setup_backend_events(app.handle());
+            setup_backend_poll(app.handle());
             emit_state(app.handle(), None);
             Ok(())
         })
@@ -675,7 +730,9 @@ pub fn run() {
             backend_prepare,
             backend_unload,
             backend_retry_now,
-            backend_switch
+            backend_switch,
+            backend_test_connection,
+            backend_fallback_decide
         ])
         .build(tauri::generate_context!())
         .expect("error while running SmartVoice")

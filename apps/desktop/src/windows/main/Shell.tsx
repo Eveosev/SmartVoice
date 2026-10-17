@@ -1,7 +1,8 @@
-import { phaseLabel, sourceLabel } from "../../api";
+import { backendKindLabel, phaseLabel, sourceLabel } from "../../api";
 import { displayText } from "../../format";
+import { FallbackCard } from "../../ui/FallbackCard";
 import { IconBook, IconCpu, IconFlask, IconHistory, IconHome, IconKey, IconSliders } from "../../ui/icons";
-import { phaseTone, StatusDot } from "../../ui/StatusDot";
+import { backendDot, phaseTone, StatusDot, StatusMark } from "../../ui/StatusDot";
 import { ToastProvider } from "../../ui/Toast";
 import { Advanced } from "./pages/settings/Advanced";
 import { General } from "./pages/settings/General";
@@ -64,6 +65,18 @@ function StatusFoot() {
       </div>
     );
   }
+  const asr = app.asrStatus;
+  if (asr) {
+    const spec = backendDot(asr.state);
+    return (
+      <div className="sidebar-foot" data-backend-state={asr.state}>
+        <StatusMark state={asr.state} />
+        <span className="label">
+          {backendKindLabel(asr.kind)} · {spec.label}
+        </span>
+      </div>
+    );
+  }
   const status = app.modelStatus;
   if (!status || !status.present) {
     return (
@@ -114,6 +127,14 @@ function Frame() {
         <StatusFoot />
       </aside>
       <main className="shell-main" data-page={app.page}>
+        {app.asrStatus?.state === "awaiting_fallback_confirm" ? (
+          <FallbackCard
+            showSettings
+            busy={app.busy}
+            message={app.asrStatus.error?.message_zh || "连接不上所选后端"}
+            onDecide={(decision, remember) => void app.decideFallback(decision, remember)}
+          />
+        ) : null}
         {app.page === "home" ? <Home /> : null}
         {app.page === "history" ? <History /> : null}
         {app.page === "dict" ? <Dictionary /> : null}

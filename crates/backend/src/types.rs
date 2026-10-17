@@ -37,6 +37,64 @@ pub enum FallbackPolicy {
     Never,
 }
 
+impl FallbackPolicy {
+    pub fn parse(value: &str) -> Self {
+        match value.trim() {
+            "always" => Self::Always,
+            "never" => Self::Never,
+            _ => Self::Ask,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::Always => "always",
+            Self::Never => "never",
+        }
+    }
+}
+
+/// `backend_fallback_decide` decision. `open_settings` does not change the machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FallbackDecision {
+    Local,
+    RetryLater,
+    OpenSettings,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct TestStep {
+    pub name: String,
+    pub ok: bool,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct TestReport {
+    pub ok: bool,
+    pub steps: Vec<TestStep>,
+    pub rtt_ms: u64,
+    pub error: Option<BackendErrorInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct FallbackDecideReport {
+    pub state: BackendState,
+    pub policy: FallbackPolicy,
+    pub processed: u32,
+    pub notice: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveredAudio {
+    pub history_id: String,
+    pub transcript: String,
+    pub model: String,
+    pub notice: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BackendKind {
@@ -48,6 +106,31 @@ pub enum BackendKind {
 }
 
 impl BackendKind {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim() {
+            "whisper_inproc" => Some(Self::WhisperInproc),
+            "mlx_sidecar" => Some(Self::MlxSidecar),
+            "lan_server" => Some(Self::LanServer),
+            "cloud_openai" => Some(Self::CloudOpenai),
+            "ollama" => Some(Self::Ollama),
+            _ => None,
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::WhisperInproc => "本机 whisper",
+            Self::MlxSidecar => "本机 MLX",
+            Self::LanServer => "局域网服务",
+            Self::CloudOpenai => "云端接口",
+            Self::Ollama => "Ollama",
+        }
+    }
+
+    pub fn is_user_url(self) -> bool {
+        matches!(self, Self::LanServer | Self::CloudOpenai)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::WhisperInproc => "whisper_inproc",

@@ -2,11 +2,16 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import {
   api,
   inTauri,
+  listenBackendStatus,
   listenKb,
   listenOverlayPrefs,
   listenState,
   publishOverlayPrefs,
+  type BackendKindName,
+  type BackendStateName,
+  type BackendStatus,
   type EntityCard,
+  type FallbackDecisionName,
   type HistoryRecord,
   type MicInfo,
   type ModelSpec,
@@ -55,6 +60,8 @@ type AppStateValue = {
   hotkeyOk: boolean;
   tauri: boolean;
   modelStatus: ModelStatus | null;
+  asrStatus: BackendStatus | null;
+  decideFallback: (decision: FallbackDecisionName, remember: boolean) => Promise<void>;
   lastText: string | null;
   refreshHistory: () => Promise<void>;
   toggleRecord: () => Promise<void>;
@@ -64,6 +71,78 @@ type AppStateValue = {
 };
 
 const AppContext = createContext<AppStateValue | null>(null);
+
+function queryValue(name: string): string | null {
+  try {
+    return new URLSearchParams(location.search).get(name);
+  } catch {
+    return null;
+  }
+}
+
+function previewState(): BackendStateName | null {
+  if (queryValue("fallback") === "1") return "awaiting_fallback_confirm";
+  switch (queryValue("dot")) {
+    case "ready":
+      return "ready";
+    case "loading":
+      return "loading";
+    case "downloading":
+      return "downloading";
+    case "unavailable":
+      return "unavailable";
+    case "awaiting":
+      return "awaiting_fallback_confirm";
+    case "degraded":
+      return "degraded_local";
+    case "idle":
+      return "idle_unloaded";
+    case "unconfigured":
+      return "unconfigured";
+    default:
+      return null;
+  }
+}
+
+function previewKind(): BackendKindName {
+  const value = queryValue("preview");
+  if (value === "cloud" || value === "cloud_openai") return "cloud_openai";
+  if (value === "whisper" || value === "whisper_inproc") return "whisper_inproc";
+  if (previewState() === "ready" && !value) return "whisper_inproc";
+  return "lan_server";
+}
+
+const previewAsrStatus: BackendStatus | null = (() => {
+  const state = previewState();
+  if (!state) return null;
+  return {
+    role: "asr",
+    backend_id: "preview",
+    kind: previewKind(),
+    state,
+    model: "whisper-1",
+    progress: state === "downloading" ? 0.4 : null,
+    eta_ms: null,
+    eta_is_estimate: false,
+    error:
+      state === "ready" || state === "unconfigured" || state === "idle_unloaded"
+        ? null
+        : {
+            code: "E_CONNECT",
+            message_zh: "连接不上「局域网服务」（http://192.168.1.20:8000/v1）：connection refused",
+            detail: "connection refused",
+            actions: ["use_local_asr", "retry_later", "open_settings"],
+          },
+    retry_in_ms: null,
+    fallback_active: state === "degraded_local",
+    updated_at: "",
+    seq: 1,
+  };
+})();
+
+function previewLocked(): boolean {
+  return previewAsrStatus != null;
+}
 
 export function AppState({ children }: { children: ReactNode }) {
   const toast = useToast();
@@ -80,6 +159,7 @@ export function AppState({ children }: { children: ReactNode }) {
   const [hotkeyOk, setHotkeyOk] = useState(false);
   const [tauri, setTauri] = useState(false);
   const [modelStatus, setModelStatus] = useState<ModelStatus | null>(null);
+  const [asrStatus, setAsrStatus] = useState<BackendStatus | null>(previewAsrStatus);
   const [lastText, setLastText] = useState<string | null>(null);
   const [page, setPage] = useState<PageId>(pageFromLocation);
 
@@ -143,9 +223,22 @@ export function AppState({ children }: { children: ReactNode }) {
     }).then((unlisten) => {
       stopKb = unlisten;
     });
+    let stopBackend = () => {};
+    void api.backendStatus("asr").then((rows) => {
+      if (previewLocked()) return;
+      const asr = rows.find((row) => row.role === "asr");
+      if (asr) setAsrStatus(asr);
+    });
+    void listenBackendStatus((status) => {
+      if (previewLocked() || status.role !== "asr") return;
+      setAsrStatus(status);
+    }).then((unlisten) => {
+      stopBackend = unlisten;
+    });
     return () => {
       stop();
       stopKb();
+      stopBackend();
     };
   }, [loadModel, loadSettings, refreshHistory, toast]);
 
@@ -229,6 +322,39 @@ export function AppState({ children }: { children: ReactNode }) {
     }
   }, [phase.kind, refreshHistory, toast]);
 
+  const decideFallback = useCallback(
+    async (decision: FallbackDecisionName, remember: boolean) => {
+      if (decision === "open_settings") setPage("model");
+      setBusy(true);
+      try {
+        await api.fallbackDecide(decision, remember);
+        if (!previewLocked()) {
+          const [next, rows] = await Promise.all([api.settings(), api.backendStatus("asr")]);
+          setSettings(next);
+          const asr = rows.find((row) => row.role === "asr");
+          if (asr) setAsrStatus(asr);
+        } else if (decision !== "open_settings") {
+          setAsrStatus((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  state: decision === "local" ? "degraded_local" : "unavailable",
+                  error: null,
+                }
+              : prev,
+          );
+        }
+        if (decision === "local") toast("已切到本地 whisper，结果在历史里");
+        if (decision === "retry_later") toast("稍后再试，录音已保留");
+      } catch (err) {
+        toast(formatError(err));
+      } finally {
+        setBusy(false);
+      }
+    },
+    [toast],
+  );
+
   const downloadModel = useCallback(async () => {
     setBusy(true);
     try {
@@ -269,6 +395,8 @@ export function AppState({ children }: { children: ReactNode }) {
       hotkeyOk,
       tauri,
       modelStatus,
+      asrStatus,
+      decideFallback,
       lastText,
       refreshHistory,
       toggleRecord,
@@ -294,6 +422,8 @@ export function AppState({ children }: { children: ReactNode }) {
       hotkeyOk,
       tauri,
       modelStatus,
+      asrStatus,
+      decideFallback,
       lastText,
       refreshHistory,
       toggleRecord,

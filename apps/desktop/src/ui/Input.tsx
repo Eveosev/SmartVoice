@@ -10,9 +10,23 @@ type Props = {
   compact?: boolean;
   multiline?: boolean;
   plain?: boolean;
+  secret?: boolean;
 };
 
-export function Input({ label, value, onChange, placeholder, error, disabled, id, wide, compact, multiline, plain }: Props) {
+export function Input({
+  label,
+  value,
+  onChange,
+  placeholder,
+  error,
+  disabled,
+  id,
+  wide,
+  compact,
+  multiline,
+  plain,
+  secret,
+}: Props) {
   const className = ["field", wide ? "wide" : "", compact ? "field-compact" : "", error ? "has-error" : ""]
     .filter(Boolean)
     .join(" ");
@@ -29,7 +43,8 @@ export function Input({ label, value, onChange, placeholder, error, disabled, id
     <input
       id={id}
       className={className}
-      type="text"
+      type={secret ? "password" : "text"}
+      autoComplete={secret ? "off" : undefined}
       value={value}
       placeholder={placeholder}
       disabled={disabled}

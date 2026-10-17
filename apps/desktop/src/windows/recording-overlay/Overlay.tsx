@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { api, listenState, publishOverlayPrefs, type Phase, type Settings } from "../../api";
+import { api, listenBackendStatus, listenState, publishOverlayPrefs, type Phase, type Settings } from "../../api";
 import { displayText } from "../../format";
+import { FallbackCard } from "../../ui/FallbackCard";
 import { HighlightedText } from "../../ui/Highlight";
 import { StatusDot } from "../../ui/StatusDot";
 import type { Anchor, HudMode } from "./geometry";
@@ -11,9 +12,13 @@ type Visual =
   | { mode: "dot" }
   | { mode: "capsule"; kind: "recording" | "transcribing" | "downloading"; elapsed: number | null }
   | { mode: "error"; message: string }
-  | { mode: "card"; text: string; marks: string[] };
+  | { mode: "card"; text: string; marks: string[] }
+  | { mode: "confirm"; message: string };
 
-type Preview = "idle" | "dot" | "recording" | "transcribing" | "downloading" | "done" | "error";
+type Preview = "idle" | "dot" | "recording" | "transcribing" | "downloading" | "done" | "error" | "confirm";
+
+const CONFIRM_PREVIEW =
+  "连接不上「局域网服务」（http://192.168.1.20:8000/v1）：connection refused";
 
 const DEMO: Preview[] = ["recording", "transcribing", "downloading", "done", "error", "dot"];
 
@@ -35,7 +40,8 @@ function queryPreview(): Preview | null {
       value === "transcribing" ||
       value === "downloading" ||
       value === "done" ||
-      value === "error"
+      value === "error" ||
+      value === "confirm"
     ) {
       return value;
     }
@@ -124,6 +130,14 @@ function HudFace({
           <StatusDot tone="busy" pulse />
           <span className="hud-ellipsis">模型加载中，说完会自动识别</span>
         </>
+      ) : visual.mode === "confirm" ? (
+        <FallbackCard
+          compact
+          message={visual.message}
+          onDecide={(decision, remember) => {
+            void api.fallbackDecide(decision, remember);
+          }}
+        />
       ) : visual.mode === "error" ? (
         <>
           <StatusDot tone="danger" />
@@ -161,6 +175,8 @@ function previewVisual(preview: Preview, elapsed: number | null): Visual {
       return { mode: "capsule", kind: "downloading", elapsed: null };
     case "error":
       return { mode: "error", message: "识别失败，录音已保存" };
+    case "confirm":
+      return { mode: "confirm", message: CONFIRM_PREVIEW };
     case "done":
       return { mode: "card", text: "通富微电今天发布了三季度财报", marks: ["通富微电"] };
   }
@@ -201,6 +217,7 @@ export function Overlay() {
   const [elapsed, setElapsed] = useState(0);
   const [done, setDone] = useState<{ text: string; marks: string[] } | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [confirm, setConfirm] = useState<string | null>(forced === "confirm" ? CONFIRM_PREVIEW : null);
   const started = useRef(Date.now());
   const positionsRef = useRef(positions);
   positionsRef.current = positions;
@@ -241,6 +258,22 @@ export function Overlay() {
       } else if (state.phase.kind === "idle" && state.last_text) {
         setError(null);
         setDone({ text: state.last_text, marks: state.applied_cards ?? [] });
+      }
+    }).then((unlisten) => {
+      stop = unlisten;
+    });
+    return () => stop();
+  }, [demo, forced, sheet]);
+
+  useEffect(() => {
+    if (sheet || forced || demo) return;
+    let stop = () => {};
+    void listenBackendStatus((status) => {
+      if (status.role !== "asr") return;
+      if (status.state === "awaiting_fallback_confirm") {
+        setConfirm(status.error?.message_zh || "连接不上所选后端");
+      } else {
+        setConfirm(null);
       }
     }).then((unlisten) => {
       stop = unlisten;
@@ -319,11 +352,12 @@ export function Overlay() {
     if (phase.kind === "recording") return { mode: "capsule", kind: "recording", elapsed };
     if (phase.kind === "transcribing") return { mode: "capsule", kind: "transcribing", elapsed };
     if (phase.kind === "downloading") return { mode: "capsule", kind: "downloading", elapsed: null };
+    if (confirm) return { mode: "confirm", message: confirm };
     if (error) return { mode: "error", message: error };
     if (done) return { mode: "card", text: done.text, marks: done.marks };
     if (showIdle) return { mode: "dot" };
     return { mode: "hidden" };
-  }, [done, elapsed, enabled, error, phase.kind, showIdle]);
+  }, [confirm, done, elapsed, enabled, error, phase.kind, showIdle]);
 
   const shown: Visual = forced ? previewVisual(forced, queryElapsed()) : demo ? previewVisual(demoPreview, null) : liveVisual;
   const placeMode: HudMode = shown.mode === "hidden" ? "capsule" : shown.mode === "capsule" ? "capsule" : shown.mode;
