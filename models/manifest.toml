@@ -8,23 +8,37 @@ schema_version = 1
 id = "whisper-tiny"
 family = "whisper.cpp"
 role = "asr"
+service = "asr"
+engine = "whisper.cpp"
 tier = "ci"
 format = "ggml"
 filename = "ggml-tiny.bin"
 url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin"
 sha1 = "bd577a113a864445d4c299885e0cb97d4ba92b5f"
+display_name = "whisper.cpp tiny"
+variant = "极速版"
+min_mem_gb = 1
+lang_label = "多语种"
+capabilities = ["离线兜底", "标点"]
 notes = "Smallest multilingual model. Used in CI. ~75 MiB."
 
 [[models]]
 id = "whisper-base"
 family = "whisper.cpp"
 role = "asr"
+service = "asr"
+engine = "whisper.cpp"
 tier = "cpu"
 format = "ggml"
 filename = "ggml-base.bin"
 url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin"
 sha1 = "465707469ff3a37a2b9b8d8f89f2f99de7299dac"
 default = true
+display_name = "whisper.cpp base"
+variant = "均衡版"
+min_mem_gb = 2
+lang_label = "多语种"
+capabilities = ["离线兜底", "标点"]
 notes = "Default CPU-friendly ASR (M1). ~142 MiB."
 
 [[models]]
@@ -42,31 +56,57 @@ notes = "Better quality than base, heavier. ~466 MiB."
 id = "whisper-large-v3-turbo"
 family = "whisper.cpp"
 role = "asr"
+service = "asr"
+engine = "whisper.cpp"
 tier = "gpu-or-apple"
 format = "ggml"
 filename = "ggml-large-v3-turbo.bin"
 url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin"
 sha1 = ""
-notes = "Optional upgrade on Apple Silicon / GPU."
+size_bytes = 1624252416
+display_name = "whisper.cpp large-v3-turbo"
+variant = "均衡版"
+min_mem_gb = 6
+lang_label = "99 语种"
+capabilities = ["离线兜底", "标点", "不依赖服务进程"]
+fallback = true
+notes = "Optional upgrade on Apple Silicon / GPU. Local fallback when a remote ASR endpoint is down."
 
 [[models]]
 id = "sensevoice-small"
 family = "sensevoice"
 role = "asr"
+service = "asr"
+engine = "sherpa-onnx"
 tier = "cpu"
 format = "onnx"
 source = "https://github.com/k2-fsa/sherpa-onnx"
 sha1 = ""
-notes = "Optional Chinese-strong ASR via sherpa-onnx (M2+)."
+size_bytes = 966367641
+display_name = "SenseVoice-Small"
+variant = "极速版"
+min_mem_gb = 4
+lang_label = "中/英/日/韩/粤"
+capabilities = ["情绪标签", "事件检测"]
+notes = "Optional Chinese-strong ASR via sherpa-onnx (M2+). No packaged download URL yet."
 
 [[models]]
 id = "qwen2.5-3b"
 family = "text-llm"
 role = "polish"
+service = "llm"
+engine = "ollama"
 tier = "cpu-gpu"
 format = "gguf"
 source = "https://huggingface.co/Qwen"
 sha1 = ""
+size_bytes = 2147483648
+display_name = "Qwen2.5-3B"
+variant = "均衡版"
+min_mem_gb = 6
+context_tokens = 32768
+lang_label = "32K 上下文"
+capabilities = ["润色", "标点修复", "词典改写"]
 notes = "Default small text model for polish/translate/ask (M2)."
 
 [[models]]
@@ -81,3 +121,145 @@ notes = """
 Optional backend (tier b). SmartVoice does not embed weights.
 Talk to a local server via OpenAI-compatible API.
 """
+
+[[models]]
+id = "qwen3-asr-0.6b"
+family = "sglang-omni"
+role = "asr"
+service = "asr"
+engine = "sglang-omni"
+format = "mlx"
+size_bytes = 1288490188
+display_name = "Qwen3-ASR-0.6B"
+variant = "极速版"
+min_mem_gb = 4
+lang_label = "中/英/粤 + 30 语种"
+capabilities = ["流式识别", "热词偏置", "标点", "时间戳"]
+notes = "Dev default once the MLX sidecar is packaged. Weights are not in this repo."
+
+[[models]]
+id = "qwen3-asr-1.7b"
+family = "sglang-omni"
+role = "asr"
+service = "asr"
+engine = "sglang-omni"
+format = "mlx"
+size_bytes = 3650722201
+display_name = "Qwen3-ASR-1.7B"
+variant = "高精度版"
+min_mem_gb = 8
+lang_label = "中/英/粤 + 30 语种"
+capabilities = ["长音频", "热词偏置", "标点", "噪声鲁棒"]
+notes = "Higher quality Qwen3-ASR. Sidecar runtime is a later milestone."
+
+[[models]]
+id = "qwen3-asr-1.7b-q4"
+family = "sglang-omni"
+role = "asr"
+service = "asr"
+engine = "sglang-omni"
+format = "mlx"
+size_bytes = 1181116006
+display_name = "Qwen3-ASR-1.7B"
+variant = "4-bit 量化"
+min_mem_gb = 6
+lang_label = "中/英/粤 + 30 语种"
+capabilities = ["长音频", "热词偏置"]
+notes = "Quantized Qwen3-ASR. No download URL in this repo yet."
+
+[[models]]
+id = "qwen3-1.7b"
+family = "text-llm"
+role = "polish"
+service = "llm"
+engine = "sglang-omni"
+format = "mlx"
+size_bytes = 1181116006
+display_name = "Qwen3-1.7B"
+variant = "极速版"
+min_mem_gb = 6
+context_tokens = 32768
+lang_label = "32K 上下文"
+capabilities = ["润色", "标点修复", "词典改写"]
+fallback = true
+notes = "Small local polish model. Runtime packaging is deferred."
+
+[[models]]
+id = "qwen3-4b"
+family = "text-llm"
+role = "polish"
+service = "llm"
+engine = "sglang-omni"
+format = "mlx"
+size_bytes = 2576980377
+display_name = "Qwen3-4B"
+variant = "均衡版"
+min_mem_gb = 8
+context_tokens = 32768
+lang_label = "32K 上下文"
+capabilities = ["润色", "改写语气", "翻译", "指令模式"]
+notes = "Balanced local polish model."
+
+[[models]]
+id = "qwen3-8b"
+family = "text-llm"
+role = "polish"
+service = "llm"
+engine = "sglang-omni"
+format = "mlx"
+size_bytes = 5046586572
+display_name = "Qwen3-8B"
+variant = "高精度版"
+min_mem_gb = 16
+context_tokens = 32768
+lang_label = "32K 上下文"
+capabilities = ["润色", "长文改写", "翻译"]
+notes = "Larger local polish model."
+
+[[models]]
+id = "qwen3-0.6b"
+family = "text-llm"
+role = "polish"
+service = "llm"
+engine = "sglang-omni"
+format = "mlx"
+size_bytes = 536870912
+display_name = "Qwen3-0.6B"
+variant = "极速版"
+min_mem_gb = 4
+context_tokens = 32768
+lang_label = "32K 上下文"
+capabilities = ["标点修复", "轻量润色"]
+notes = "Smallest local polish model."
+
+[[models]]
+id = "cosyvoice2-0.5b"
+family = "tts"
+role = "tts"
+service = "tts"
+engine = "planned"
+format = "planned"
+planned = true
+size_bytes = 1073741824
+display_name = "CosyVoice2-0.5B"
+variant = "均衡版"
+min_mem_gb = 6
+lang_label = "中/英/日/韩/粤"
+capabilities = ["朗读回放", "零样本音色", "流式合成"]
+notes = "Planned TTS. No engine in this release."
+
+[[models]]
+id = "kokoro-82m"
+family = "tts"
+role = "tts"
+service = "tts"
+engine = "planned"
+format = "planned"
+planned = true
+size_bytes = 322122547
+display_name = "Kokoro-82M"
+variant = "极速版"
+min_mem_gb = 2
+lang_label = "英/中"
+capabilities = ["朗读回放", "低延迟"]
+notes = "Planned TTS. No engine in this release."

@@ -213,11 +213,32 @@ fn part_path(dest: &Path) -> PathBuf {
     dest.with_file_name(name)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadTick {
+    Continue,
+    Pause,
+}
+
 /// Reuse a valid existing file; otherwise download into the platform (or env) dir.
 pub fn ensure_model(
     id: &str,
     search: &ModelSearch,
     mut on_progress: impl FnMut(u64, Option<u64>),
+) -> Result<PathBuf, AsrError> {
+    pull_model(id, search, |received, total| {
+        on_progress(received, total);
+        DownloadTick::Continue
+    })
+}
+
+/// Same as [`ensure_model`], but the callback can pause the transfer.
+///
+/// A pause flushes the `.part` file and returns [`AsrError::Paused`]. The next
+/// pull starts over. HTTP range resume is deferred.
+pub fn pull_model(
+    id: &str,
+    search: &ModelSearch,
+    mut on_progress: impl FnMut(u64, Option<u64>) -> DownloadTick,
 ) -> Result<PathBuf, AsrError> {
     let spec = find_model(id).ok_or_else(|| AsrError::ModelMissing(id.into()))?;
     if let Some((path, _)) = resolve_model(&spec, search) {
@@ -256,7 +277,11 @@ pub fn ensure_model(
         file.write_all(&buf[..n])
             .map_err(|e| AsrError::Download(e.to_string()))?;
         received += n as u64;
-        on_progress(received, total);
+        if on_progress(received, total) == DownloadTick::Pause {
+            file.flush()
+                .map_err(|e| AsrError::Download(e.to_string()))?;
+            return Err(AsrError::Paused);
+        }
     }
     file.flush()
         .map_err(|e| AsrError::Download(e.to_string()))?;
@@ -323,18 +348,14 @@ mod tests {
         size: Option<u64>,
         sha256: Option<&str>,
     ) -> ModelSpec {
-        ModelSpec {
-            id: "fixture".into(),
-            family: "test".into(),
-            role: "asr".into(),
-            filename: Some(filename.into()),
-            url: None,
-            sha1: sha1.map(str::to_string),
-            sha256: sha256.map(str::to_string),
-            size_bytes: size,
-            is_default: false,
-            notes: None,
-        }
+        let mut spec: ModelSpec =
+            toml::from_str("id = \"fixture\"\nfamily = \"test\"\nrole = \"asr\"\n")
+                .expect("fixture spec");
+        spec.filename = Some(filename.into());
+        spec.sha1 = sha1.map(str::to_string);
+        spec.sha256 = sha256.map(str::to_string);
+        spec.size_bytes = size;
+        spec
     }
 
     fn write(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {

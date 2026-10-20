@@ -1,9 +1,10 @@
 use std::sync::{mpsc, Arc, Mutex};
 
 use smartvoice_core::{
-    detect_hardware, known_key_names, BackendKind, BackendStatus, DictationOutcome, DictationPhase,
-    Engine, FallbackDecideReport, FallbackDecision, HardwareInfo, HotkeyAction, HotkeyEvent,
-    KeyEventKind, Role, Settings, TestReport, APP_NAME, STATUS_EVENT,
+    detect_hardware, known_key_names, BackendKind, BackendStatus, CatalogModel, DictationOutcome,
+    DictationPhase, DownloadSnap, EndpointView, Engine, FallbackDecideReport, FallbackDecision,
+    HardwareInfo, HostInfo, HotkeyAction, HotkeyEvent, KeyEventKind, Role, Settings, TestReport,
+    APP_NAME, STATUS_EVENT,
 };
 use smartvoice_hotkey::{HotkeyWatcher, KeyBinding};
 use smartvoice_kb::{
@@ -11,6 +12,7 @@ use smartvoice_kb::{
     RetrievalLogEntry,
 };
 use smartvoice_storage::HistoryRecord;
+use smartvoice_storage::StoredEndpoint;
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
@@ -537,6 +539,159 @@ fn backend_switch(
 }
 
 #[tauri::command(rename_all = "snake_case")]
+fn host_info(state: State<AppState>) -> Result<HostInfo, String> {
+    Ok(state.engine.lock().map_err(|e| e.to_string())?.host_info())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn model_catalog(state: State<AppState>) -> Result<Vec<CatalogModel>, String> {
+    Ok(state
+        .engine
+        .lock()
+        .map_err(|e| e.to_string())?
+        .model_catalog())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn start_model(state: State<AppState>, id: String) -> Result<(), String> {
+    state
+        .engine
+        .lock()
+        .map_err(|e| e.to_string())?
+        .start_model(&id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn stop_model(state: State<AppState>, id: String) -> Result<(), String> {
+    state
+        .engine
+        .lock()
+        .map_err(|e| e.to_string())?
+        .stop_model(&id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn reload_model(state: State<AppState>, id: String) -> Result<(), String> {
+    state
+        .engine
+        .lock()
+        .map_err(|e| e.to_string())?
+        .reload_model(&id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn set_default_model(state: State<AppState>, service: String, id: String) -> Result<(), String> {
+    state
+        .engine
+        .lock()
+        .map_err(|e| e.to_string())?
+        .set_default_model(&service, &id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn delete_model(state: State<AppState>, id: String) -> Result<(), String> {
+    state
+        .engine
+        .lock()
+        .map_err(|e| e.to_string())?
+        .delete_model_file(&id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn verify_model(state: State<AppState>, id: String) -> Result<smartvoice_asr::ModelStatus, String> {
+    state
+        .engine
+        .lock()
+        .map_err(|e| e.to_string())?
+        .verify_model(&id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn download_model(app: AppHandle, state: State<AppState>, id: String) -> Result<(), String> {
+    let engine = state.engine.lock().map_err(|e| e.to_string())?;
+    engine
+        .spawn_download(&id, move |snap: DownloadSnap| {
+            let _ = app.emit("model-download", snap);
+        })
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn pause_download(state: State<AppState>, id: String) -> Result<(), String> {
+    state
+        .engine
+        .lock()
+        .map_err(|e| e.to_string())?
+        .pause_download(&id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn list_endpoints(
+    state: State<AppState>,
+    service: Option<String>,
+) -> Result<Vec<EndpointView>, String> {
+    Ok(state
+        .engine
+        .lock()
+        .map_err(|e| e.to_string())?
+        .list_endpoints(service.as_deref()))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn upsert_endpoint(
+    state: State<AppState>,
+    endpoint: StoredEndpoint,
+) -> Result<EndpointView, String> {
+    state
+        .engine
+        .lock()
+        .map_err(|e| e.to_string())?
+        .upsert_endpoint(endpoint)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn delete_endpoint(state: State<AppState>, id: String) -> Result<(), String> {
+    state
+        .engine
+        .lock()
+        .map_err(|e| e.to_string())?
+        .delete_endpoint(&id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn set_endpoint_secret(
+    state: State<AppState>,
+    id: String,
+    secret: String,
+) -> Result<EndpointView, String> {
+    state
+        .engine
+        .lock()
+        .map_err(|e| e.to_string())?
+        .set_endpoint_secret(&id, &secret)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn test_endpoint(state: State<AppState>, id: String) -> Result<EndpointView, String> {
+    state
+        .engine
+        .lock()
+        .map_err(|e| e.to_string())?
+        .test_endpoint(&id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
 fn app_info() -> serde_json::Value {
     serde_json::json!({
         "name": APP_NAME,
@@ -732,7 +887,22 @@ pub fn run() {
             backend_retry_now,
             backend_switch,
             backend_test_connection,
-            backend_fallback_decide
+            backend_fallback_decide,
+            host_info,
+            model_catalog,
+            start_model,
+            stop_model,
+            reload_model,
+            set_default_model,
+            delete_model,
+            verify_model,
+            download_model,
+            pause_download,
+            list_endpoints,
+            upsert_endpoint,
+            delete_endpoint,
+            set_endpoint_secret,
+            test_endpoint
         ])
         .build(tauri::generate_context!())
         .expect("error while running SmartVoice")

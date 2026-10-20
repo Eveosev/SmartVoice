@@ -11,6 +11,26 @@ pub const KEYCHAIN_SERVICE: &str = "SmartVoice";
 pub const ASR_KEY_ACCOUNT: &str = "asr-api-key";
 pub const LLM_KEY_ACCOUNT: &str = "llm-api-key";
 
+/// Keychain account for one saved endpoint. The secret itself never leaves Rust.
+pub fn endpoint_account(id: &str) -> String {
+    format!("endpoint:{id}")
+}
+
+/// Short mask for the models page. The result is a suffix, never the full secret.
+pub fn secret_hint(secret: &str) -> String {
+    let trimmed = secret.trim();
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() < 8 {
+        return "••••".into();
+    }
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    if trimmed.len() >= 3 && trimmed[..3].eq_ignore_ascii_case("sk-") {
+        format!("sk-…{tail}")
+    } else {
+        format!("…{tail}")
+    }
+}
+
 pub trait SecretStore: Send + Sync {
     fn get(&self, account: &str) -> Result<Option<String>, String>;
     fn set(&self, account: &str, secret: &str) -> Result<(), String>;
@@ -158,6 +178,18 @@ mod tests {
         assert!(store.has(LLM_KEY_ACCOUNT));
         store.delete(LLM_KEY_ACCOUNT).unwrap();
         assert_eq!(store.get(LLM_KEY_ACCOUNT).unwrap(), None);
+    }
+
+    #[test]
+    fn hint_keeps_only_a_suffix() {
+        let full = "sk-live-secret-abcd";
+        let hint = secret_hint(full);
+        assert_eq!(hint, "sk-…abcd");
+        assert!(!hint.contains("live"));
+        assert_ne!(hint, full);
+        assert_eq!(secret_hint("lan-token-a91f"), "…a91f");
+        assert_eq!(secret_hint("short"), "••••");
+        assert!(!secret_hint("short").contains("short"));
     }
 
     #[test]

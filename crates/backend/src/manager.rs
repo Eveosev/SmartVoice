@@ -725,6 +725,7 @@ impl BackendManager {
     fn note_asr_error(&self, err: &AsrError, searched: usize) {
         let info = info_for_asr(err, searched);
         let input = match err {
+            AsrError::Paused => return,
             AsrError::NotConfigured => MachineInput::ClearConfig,
             AsrError::ModelMissing(_) => MachineInput::ModelMissing { searched },
             AsrError::HashMismatch(_, _, _) => MachineInput::DownloadFailed {
@@ -1406,7 +1407,7 @@ mod tests {
     use crate::traits::{AsrCaps, BackendHealth, LlmBackend, PrepareOpts};
     use crate::types::{ChatRequest, ChatResult};
     use async_trait::async_trait;
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
     use std::sync::mpsc;
 
     struct MockAsr {
@@ -1557,9 +1558,12 @@ mod tests {
     }
 
     fn scratch() -> std::path::PathBuf {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!(
-            "smartvoice-bm-{}-{}",
+            "smartvoice-bm-{}-{}-{}",
             std::process::id(),
+            n,
             Instant::now().elapsed().as_nanos()
         ));
         let _ = std::fs::remove_dir_all(&root);

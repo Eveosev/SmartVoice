@@ -2,9 +2,14 @@
 //!
 //! hold hotkey → capture 16 kHz PCM → local whisper.cpp → insert text → history.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+mod catalog;
+
+pub use catalog::{CatalogModel, DownloadSnap, EndpointView};
 
 use serde::{Deserialize, Serialize};
 use smartvoice_asr::{
@@ -28,8 +33,9 @@ use thiserror::Error;
 use uuid::Uuid;
 
 pub use smartvoice_backend::{
-    detect_hardware, BackendKind, BackendState, BackendStatus, FallbackDecideReport,
-    FallbackDecision, FallbackPolicy, HardwareInfo, Role, StatusListener, TestReport, STATUS_EVENT,
+    detect_hardware, host_info, BackendKind, BackendState, BackendStatus, FallbackDecideReport,
+    FallbackDecision, FallbackPolicy, HardwareInfo, HostInfo, Role, StatusListener, TestReport,
+    STATUS_EVENT,
 };
 pub use smartvoice_hotkey::{
     known_key_names, HotkeyAction, HotkeyError, HotkeyEvent, KeyEventKind,
@@ -57,6 +63,8 @@ pub enum CoreError {
     Kb(#[from] smartvoice_kb::KbError),
     #[error("not found: {0}")]
     NotFound(String),
+    #[error("{0}")]
+    Message(String),
 }
 
 pub use smartvoice_kb::{
@@ -129,6 +137,8 @@ pub struct Engine {
     last_asr: Option<AsrRequest>,
     backends: BackendManager,
     secrets: Arc<dyn SecretStore>,
+    downloads: Arc<Mutex<BTreeMap<String, catalog::DownloadJob>>>,
+    endpoint_health: Mutex<BTreeMap<String, catalog::EndpointHealth>>,
 }
 
 impl Engine {
@@ -172,6 +182,8 @@ impl Engine {
             last_asr: None,
             backends,
             secrets,
+            downloads: Arc::new(Mutex::new(BTreeMap::new())),
+            endpoint_health: Mutex::new(BTreeMap::new()),
         };
         if engine.settings.asr_backend != "whisper_inproc" {
             let profile = engine.profile();
@@ -813,6 +825,7 @@ impl Default for Session {
 mod tests {
     use super::*;
     use smartvoice_asr::resolve_initial_prompt;
+    use smartvoice_backend::SecretStore;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::Arc;
 
@@ -1001,6 +1014,51 @@ mod tests {
             assert_eq!(st.path, engine.paths.models_dir.join("ggml-base.bin"));
             assert_eq!(st.source, smartvoice_asr::ModelSource::Missing);
         }
+    }
+
+    #[test]
+    fn endpoint_secret_never_lands_in_settings_json() {
+        let paths = unique_paths();
+        let settings_path = paths.settings_path.clone();
+        let secrets = Arc::new(smartvoice_backend::MemorySecretStore::new());
+        let mut engine = Engine::open_with_secrets(paths, None, secrets.clone()).unwrap();
+        let view = engine
+            .upsert_endpoint(smartvoice_storage::StoredEndpoint {
+                id: "e1".into(),
+                service: "asr".into(),
+                kind: "lan".into(),
+                name: "3090".into(),
+                base_url: "http://192.168.1.42:8000/v1".into(),
+                auth: "lan_token".into(),
+                remote_model: "Qwen3-ASR-1.7B".into(),
+                primary: true,
+            })
+            .unwrap();
+        assert!(view.secret_hint.is_none());
+        assert_eq!(engine.settings.asr_backend, "whisper_inproc");
+        let saved = engine
+            .set_endpoint_secret("e1", "sk-live-secret-abcd")
+            .unwrap();
+        assert_eq!(saved.secret_hint.as_deref(), Some("sk-…abcd"));
+        assert!(saved.secret_set);
+        assert_eq!(engine.settings.asr_backend, "lan_server");
+        let json = std::fs::read_to_string(&settings_path).unwrap();
+        assert!(!json.contains("sk-live-secret-abcd"));
+        assert!(!json.contains("sk-…abcd"));
+        assert_eq!(
+            secrets.get("endpoint:e1").unwrap().as_deref(),
+            Some("sk-live-secret-abcd")
+        );
+        let catalog = engine.model_catalog();
+        assert!(catalog
+            .iter()
+            .any(|row| row.id == "whisper-base" && row.service == "asr"));
+        assert!(catalog
+            .iter()
+            .any(|row| row.service == "tts" && row.planned));
+        let info = engine.host_info();
+        assert!(!info.chip.is_empty());
+        assert!(engine.start_model("qwen3-asr-0.6b").is_err());
     }
 
     #[test]

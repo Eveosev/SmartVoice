@@ -1,4 +1,4 @@
-import type { Settings } from "./api";
+import { normalizeStoredEndpoints, type Settings } from "./api";
 import { isTheme, persistTheme, readStoredTheme, type ThemeChoice } from "./theme";
 
 const PREFS_KEY = "smartvoice.ui-prefs";
@@ -132,6 +132,11 @@ export const fallbackSettings = (): Settings => {
     overlay_show_idle: false,
     overlay_locked: false,
     overlay_positions: {},
+    asr_enabled: true,
+    tts_enabled: false,
+    asr_warmup: true,
+    llm_warmup: false,
+    endpoints: [],
   };
 };
 
@@ -182,6 +187,11 @@ export function hydrateSettings(raw: unknown): Settings {
     overlay_show_idle: typeof obj.overlay_show_idle === "boolean" ? obj.overlay_show_idle : prefs.overlay_show_idle,
     overlay_locked: typeof obj.overlay_locked === "boolean" ? obj.overlay_locked : prefs.overlay_locked,
     overlay_positions: readPositions(obj.overlay_positions) ?? prefs.overlay_positions,
+    asr_enabled: typeof obj.asr_enabled === "boolean" ? obj.asr_enabled : true,
+    tts_enabled: obj.tts_enabled === true,
+    asr_warmup: typeof obj.asr_warmup === "boolean" ? obj.asr_warmup : true,
+    llm_warmup: obj.llm_warmup === true,
+    endpoints: normalizeStoredEndpoints(obj.endpoints),
   };
 }
 
@@ -227,6 +237,11 @@ export function backendSettings(settings: Settings): Record<string, unknown> {
     overlay_show_idle: settings.overlay_show_idle,
     overlay_locked: settings.overlay_locked,
     overlay_positions: settings.overlay_positions,
+    asr_enabled: settings.asr_enabled,
+    tts_enabled: settings.tts_enabled,
+    asr_warmup: settings.asr_warmup,
+    llm_warmup: settings.llm_warmup,
+    endpoints: settings.endpoints,
   };
 }
 

@@ -1,0 +1,224 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<title>SmartVoice · 模型与后端（设计稿）</title>
+<style>
+:root{--bg:#FAF6EE;--bg-sidebar:#F3EDE2;--surface:#FFFDF8;--surface-2:#F6F0E6;--control:#EFE7DA;--border:#E6DCCB;--border-strong:#D6C8B2;--fg:#2B2520;--fg-2:#5E544A;--muted:#8C8173;--accent:#C2410C;--accent-hover:#A8380A;--accent-soft:#FBE7D6;--accent-fg:#fff;--amber:#D97706;--amber-soft:#FCEFD3;--success:#4D7C0F;--success-soft:#E6F0D5;--danger:#B91C1C;--danger-soft:#FBE2DD;--info:#2563EB;--shadow-1:0 1px 2px rgba(80,55,30,.06),0 2px 8px rgba(80,55,30,.05);--shadow-2:0 12px 40px rgba(40,24,10,.28);
+--font-sans:"PingFang SC","Noto Sans CJK SC","Noto Sans SC",system-ui,sans-serif;--font-mono:ui-monospace,"SF Mono",Menlo,monospace}
+[data-theme=dark]{--bg:#11140F;--bg-sidebar:#0D100B;--surface:#1B2118;--surface-2:#151A13;--control:#151A13;--border:#2C3528;--border-strong:#3D5A2A;--fg:#E8EFE3;--fg-2:#C3CEBD;--muted:#9AA894;--accent:#7CB342;--accent-hover:#8BC34A;--accent-soft:#2A3B1F;--accent-fg:#0E130B;--amber:#E0B44E;--amber-soft:#3A3018;--success:#7CB342;--success-soft:#22301A;--danger:#E85D4C;--danger-soft:#3B1D1A;--info:#6FA8DC;--shadow-1:0 1px 2px rgba(0,0,0,.4);--shadow-2:0 16px 48px rgba(0,0,0,.55)}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:14px/21px var(--font-sans);height:100vh;overflow:hidden}
+.app{display:grid;grid-template-columns:184px 248px 1fr;height:100vh}
+.nav{background:var(--bg-sidebar);border-right:1px solid var(--border);padding:18px 10px}
+.brand{font-weight:600;font-size:15px;padding:0 10px 16px;display:flex;gap:8px;align-items:center}.logo{width:22px;height:22px;border-radius:6px;background:var(--accent);display:inline-block}
+.nav a{display:block;padding:8px 12px;border-radius:8px;color:var(--fg-2);font-size:13px;margin-bottom:2px}.nav a.on{background:var(--accent-soft);color:var(--accent);font-weight:600}
+.side{background:var(--surface-2);border-right:1px solid var(--border);padding:20px 16px;overflow:auto}
+.ov{font-size:11px;letter-spacing:.04em;font-weight:500;color:var(--muted);margin:18px 2px 8px}
+.card0{background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:12px 14px}
+.dot{width:8px;height:8px;border-radius:50%;display:inline-block;background:var(--success);margin-right:6px;vertical-align:1px}.dot.off{background:var(--muted)}.dot.bad{background:var(--danger)}.dot.warn{background:var(--amber)}
+.st-t{font-weight:600}.st-s{font-size:12px;color:var(--muted);margin-top:2px}
+.url{display:flex;gap:6px;align-items:center;justify-content:space-between;background:var(--control);border-radius:8px;padding:8px 10px;font:12px/16px var(--font-mono);color:var(--fg)}
+.url span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.icon-btn{width:22px;height:22px;border-radius:5px;border:1px solid var(--border-strong);background:var(--surface);color:var(--muted);display:grid;place-items:center;flex:none;padding:0}
+.icon-btn svg{width:13px;height:13px;display:block}
+.note{font-size:12px;color:var(--muted);margin-top:6px;line-height:17px}
+.seg{display:flex;background:var(--control);border-radius:8px;padding:3px;gap:2px}.seg span{flex:1;text-align:center;font-size:13px;padding:5px 8px;border-radius:6px;color:var(--fg-2);white-space:nowrap}.seg span.on{background:var(--surface);color:var(--fg);font-weight:600;box-shadow:var(--shadow-1)}
+.kv{display:flex;justify-content:space-between;gap:8px;font-size:13px;padding:5px 2px;color:var(--fg-2)}.kv b{color:var(--fg);font-weight:500;font-variant-numeric:tabular-nums;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.main{padding:24px 28px;overflow:auto}
+.top{display:flex;justify-content:space-between;align-items:center;gap:16px}
+h1{font-size:22px;line-height:30px;margin:0;font-weight:600}.sub{color:var(--muted);font-size:13px;margin:4px 0 0}
+.svc{width:auto}.svc i{font-style:normal;font-size:10px;background:var(--amber-soft);color:var(--amber);padding:0 5px;border-radius:999px;margin-left:4px}
+.grp{display:flex;align-items:baseline;gap:8px;margin:22px 0 10px;font-weight:600}.grp small{color:var(--muted);font-weight:400}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.mc{background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:14px 16px;box-shadow:var(--shadow-1);display:flex;flex-direction:column;gap:8px;min-height:150px}
+.mc.run{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent) inset,var(--shadow-1)}
+.h{display:flex;align-items:center;gap:8px;min-width:0}.nm{font-weight:600;font-size:15px}.var{font-size:12px;color:var(--fg-2);white-space:nowrap}
+.badges{margin-left:auto;display:flex;gap:6px;flex:none}
+.badge{font-size:12px;padding:1px 9px;border-radius:999px;white-space:nowrap;display:inline-flex;align-items:center}.b-def{background:var(--accent-soft);color:var(--accent)}.b-run{background:var(--success-soft);color:var(--success)}.b-plan{background:var(--amber-soft);color:var(--amber)}.b-bad{background:var(--danger-soft);color:var(--danger)}.b-fb{background:var(--surface-2);color:var(--info);border:1px solid var(--border)}
+.meta{font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
+.chips{display:flex;gap:6px;flex-wrap:wrap}.chip{font-size:12px;padding:1px 9px;border-radius:999px;background:var(--surface-2);border:1px solid var(--border);color:var(--fg-2)}
+.act{display:flex;align-items:center;gap:8px;margin-top:auto}
+.btn{font:13px var(--font-sans);border-radius:8px;padding:6px 14px;border:1px solid var(--border-strong);background:var(--surface);color:var(--fg);display:inline-flex;align-items:center;gap:6px}.btn svg{width:12px;height:12px;flex:none}.btn.p{background:var(--accent);border-color:var(--accent);color:var(--accent-fg);font-weight:600}.btn.g{border-color:transparent;background:none;color:var(--fg-2)}.btn.d{color:var(--danger);border-color:var(--danger)}
+.btn[disabled]{opacity:.45}
+.ic{margin-left:auto;display:flex;gap:4px}.ic button{width:28px;height:28px;border:0;border-radius:7px;background:transparent;color:var(--muted);display:grid;place-items:center;padding:0}.ic svg{width:15px;height:15px}
+.prog{flex:1;height:6px;border-radius:99px;background:var(--control);overflow:hidden;min-width:48px}.prog i{display:block;height:100%;background:var(--accent);width:42%}
+.ep{font:12px/16px var(--font-mono);background:var(--control);border-radius:6px;padding:4px 8px;color:var(--fg-2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}.stats div{background:var(--surface-2);border-radius:8px;padding:6px 8px;font-size:11px;color:var(--muted);min-width:0}.stats b{display:block;margin-top:1px;font-size:13px;line-height:18px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--fg);font-variant-numeric:tabular-nums}
+.banner{display:flex;gap:10px;align-items:flex-start;background:var(--danger-soft);border:1px solid color-mix(in srgb,var(--danger) 55%,var(--border));color:var(--fg);border-radius:12px;padding:10px 14px;margin-top:16px;font-size:13px}.banner b{color:var(--danger)}.banner .btns{margin-left:auto;display:flex;gap:8px;flex:none}
+.plan{background:var(--amber-soft);border:1px dashed var(--amber);border-radius:12px;padding:10px 14px;margin-top:16px;font-size:13px}
+.mask{position:fixed;inset:0;background:rgba(28,18,10,.58);display:grid;place-items:center;z-index:5}
+[data-theme=dark] .mask{background:rgba(0,0,0,.72)}
+.dlg{width:440px;max-width:calc(100vw - 48px);background:var(--surface);border:1px solid var(--border);border-radius:14px;box-shadow:var(--shadow-2);padding:20px 22px}.dlg h3{margin:0 0 6px;font-size:16px}.dlg p{margin:0 0 10px;color:var(--fg-2);font-size:13px}
+.dlg .row{display:flex;gap:8px;justify-content:flex-end;margin-top:14px;flex-wrap:wrap}.chk{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--muted)}
+.wm{position:fixed;right:12px;bottom:8px;font-size:11px;color:var(--muted)}
+</style>
+</head>
+<body>
+<div class="app" id="app"></div>
+<script>
+const I = {
+  copy: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="5.5" y="5.5" width="7" height="7" rx="1.4"/><path d="M10.5 5.5V4.2A1.2 1.2 0 0 0 9.3 3H4.2A1.2 1.2 0 0 0 3 4.2v5.1a1.2 1.2 0 0 0 1.2 1.2h1.3"/></svg>',
+  play: '<svg viewBox="0 0 16 16" fill="currentColor"><path d="M5.2 3.6v8.8l7-4.4-7-4.4Z"/></svg>',
+  down: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M8 3v7"/><path d="M5.2 7.6 8 10.4 10.8 7.6"/><path d="M3.5 13h9"/></svg>',
+  refresh: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M13 8a5 5 0 1 1-1.4-3.4"/><path d="M13 3.2V6H10.2"/></svg>',
+  trash: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M3.5 4.5h9"/><path d="M6.2 4.5V3.4h3.6v1.1"/><path d="M4.6 4.5l.6 8.2h5.6l.6-8.2"/></svg>',
+  box: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="2.5" y="2.5" width="11" height="11" rx="2"/></svg>',
+  tick: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="2.5" y="2.5" width="11" height="11" rx="2"/><path d="M5 8.2 7.1 10.2 11 6"/></svg>'
+};
+const q = new URLSearchParams(location.search);
+const theme = q.get("theme") || "light";
+const svc = q.get("svc") || "asr";
+const src = q.get("src") || "local";
+const down = q.get("down") === "1" || (src === "lan" && q.get("down") !== "0");
+const dlg = q.get("dialog") === "1";
+document.documentElement.dataset.theme = theme;
+
+const chips = (list) => list.map((item) => `<span class="chip">${item}</span>`).join("");
+const local = {
+  asr: {
+    port: 8080,
+    engine: "sglang-omni (MLX)",
+    running: "Qwen3-ASR-0.6B",
+    dl: [
+      { n: "Qwen3-ASR-0.6B", v: "极速版", b: "run", def: 1, m: "1.2 GB · 建议 4 GB 内存 · 中/英/粤 + 30 语种", c: ["流式识别", "热词偏置", "标点", "时间戳"] },
+      { n: "Qwen3-ASR-1.7B", v: "高精度版", m: "3.4 GB · 建议 8 GB 内存 · 中/英/粤 + 30 语种", c: ["长音频", "热词偏置", "标点", "噪声鲁棒"] },
+      { n: "whisper.cpp large-v3-turbo", v: "均衡版", fb: 1, m: "1.6 GB · 建议 6 GB 内存 · 99 语种", c: ["离线兜底", "标点", "不依赖服务进程"] }
+    ],
+    av: [
+      { n: "SenseVoice-Small", v: "极速版", m: "0.9 GB · 建议 4 GB 内存 · 中/英/日/韩/粤", c: ["情绪标签", "事件检测"], prog: 1 },
+      { n: "Qwen3-ASR-1.7B", v: "4-bit 量化", m: "1.1 GB · 建议 6 GB 内存 · 中/英/粤 + 30 语种", c: ["长音频", "热词偏置"] }
+    ],
+    fb: { n: "whisper.cpp large-v3-turbo", v: "均衡版", fb: 1, m: "1.6 GB · 建议 6 GB 内存 · 99 语种", c: ["离线兜底", "标点", "不依赖服务进程"] }
+  },
+  llm: {
+    port: 8081,
+    engine: "sglang-omni (MLX)",
+    running: "Qwen3-1.7B",
+    dl: [
+      { n: "Qwen3-1.7B", v: "极速版", b: "run", def: 1, m: "1.1 GB · 建议 6 GB 内存 · 32K 上下文", c: ["润色", "标点修复", "词典改写"] },
+      { n: "Qwen3-4B", v: "均衡版", m: "2.4 GB · 建议 8 GB 内存 · 32K 上下文", c: ["润色", "改写语气", "翻译", "指令模式"] }
+    ],
+    av: [
+      { n: "Qwen3-8B", v: "高精度版", m: "4.7 GB · 建议 16 GB 内存 · 32K 上下文", c: ["润色", "长文改写", "翻译"] },
+      { n: "Qwen3-0.6B", v: "极速版", m: "0.5 GB · 建议 4 GB 内存 · 32K 上下文", c: ["标点修复", "轻量润色"] }
+    ],
+    remote: { n: "远程 OpenAI 兼容", m: "在「局域网 / 云端」中配置 · 任意兼容 /v1/chat/completions 的服务" },
+    fb: { n: "Qwen3-1.7B", v: "极速版", fb: 1, m: "1.1 GB · 建议 6 GB 内存 · 32K 上下文", c: ["润色", "标点修复", "词典改写"] }
+  },
+  tts: {
+    port: 8082,
+    engine: "未启动",
+    running: null,
+    dl: [],
+    av: [
+      { n: "CosyVoice2-0.5B", v: "均衡版", plan: 1, m: "1.0 GB · 建议 6 GB 内存 · 中/英/日/韩/粤", c: ["朗读回放", "零样本音色", "流式合成"] },
+      { n: "Kokoro-82M", v: "极速版", plan: 1, m: "0.3 GB · 建议 2 GB 内存 · 英/中", c: ["朗读回放", "低延迟"] }
+    ],
+    fb: null
+  }
+};
+const remote = {
+  lan: {
+    t: "局域网",
+    url: "http://192.168.1.42:8000/v1",
+    host: "RTX 3090 工作站",
+    auth: "LAN Token 已设置",
+    key: "…a91f",
+    model: { asr: "Qwen3-ASR-1.7B", llm: "Qwen3-8B", tts: "CosyVoice2-0.5B" }
+  },
+  cloud: {
+    t: "云端",
+    url: "https://api.example.com/v1",
+    host: "云端服务（示例）",
+    auth: "API Key 存于钥匙串",
+    key: "sk-…abcd",
+    model: { asr: "Qwen3-ASR-1.7B", llm: "Qwen3-8B", tts: "CosyVoice2-0.5B" }
+  }
+};
+const svcName = { asr: "语音识别 ASR", llm: "润色 LLM", tts: "语音合成 TTS" }[svc];
+const L = local[svc];
+
+function badges(x) {
+  const bits = [];
+  if (x.def) bits.push('<span class="badge b-def">默认</span>');
+  if (x.b === "run") bits.push('<span class="badge b-run"><span class="dot"></span>运行中</span>');
+  if (x.fb) bits.push('<span class="badge b-fb">本地兜底</span>');
+  if (x.plan) bits.push('<span class="badge b-plan">规划中</span>');
+  if (!bits.length) return "";
+  return `<span class="badges">${bits.join("")}</span>`;
+}
+function card(x) {
+  let act;
+  if (x.plan) act = `<button class="btn" disabled>${I.down} 下载</button><span class="meta">TTS 尚未接入产品</span>`;
+  else if (x.prog) act = `<button class="btn g">暂停</button><div class="prog"><i></i></div><span class="meta">42% · 380 MB / 0.9 GB · 6.1 MB/s</span>`;
+  else if (x.av) act = `<button class="btn p">${I.down} 下载</button>`;
+  else if (x.b === "run") act = `<button class="btn">${I.play} 重新加载</button><button class="btn g">停止</button><div class="ic"><button title="校验">${I.refresh}</button><button title="删除">${I.trash}</button></div>`;
+  else act = `<button class="btn p">${I.play} 启动</button>${x.def ? "" : '<button class="btn g">设为默认</button>'}<div class="ic"><button title="校验">${I.refresh}</button><button title="删除">${I.trash}</button></div>`;
+  return `<div class="mc ${x.b === "run" ? "run" : ""}"><div class="h"><span class="nm">${x.n}</span><span class="var">${x.v}</span>${badges(x)}</div><div class="meta">${x.m}</div><div class="chips">${chips(x.c)}</div><div class="act">${act}</div></div>`;
+}
+function rcard(r, primary) {
+  const dead = down && r.t === "局域网";
+  const model = r.model[svc] || r.model.asr;
+  const mark = primary
+    ? (dead ? '<span class="badge b-bad"><span class="dot bad"></span>不可达</span>' : '<span class="badge b-run"><span class="dot"></span>已连接</span>')
+    : '<span class="badge b-def">备用</span>';
+  const health = dead ? "15:31 失败（连接超时 3 s）" : "15:33 正常";
+  const lat = dead ? "—" : (r.t === "云端" ? "212 ms" : "38 ms");
+  return `<div class="mc ${primary && !dead ? "run" : ""}"><div class="h"><span class="nm">${r.host}</span><span class="var">${r.t}端点</span><span class="badges">${mark}</span></div>
+<div class="ep">${r.url}</div>
+<div class="stats"><div>认证<b>${r.key}</b></div><div>延迟<b>${lat}</b></div><div>模型<b>${model}</b></div></div>
+<div class="meta">${r.auth} · 上次健康检查 ${health}</div>
+<div class="act"><button class="btn ${primary ? "" : "p"}">测试连接</button><button class="btn g">编辑</button>${primary ? "" : '<button class="btn g">设为主用</button>'}<div class="ic"><button title="删除">${I.trash}</button></div></div></div>`;
+}
+
+let status, dotc = "", sentence;
+if (svc === "tts") {
+  status = "未接入";
+  dotc = "warn";
+  sentence = "语音合成还在规划中。下面的布局和模型仅作示例，暂不可下载。";
+} else if (src === "local") {
+  status = "推理服务运行中";
+  sentence = `${L.running} 正在本机运行，SmartVoice 和其他应用都可以通过本地接口调用。`;
+} else {
+  const r = remote[src];
+  if (down && src === "lan") {
+    status = "局域网服务不可达";
+    dotc = "bad";
+    sentence = "192.168.1.42 连接超时。听写会先暂停，需要你确认后才会切到本机兜底。";
+  } else {
+    status = `已连接${r.t}服务`;
+    sentence = `${svcName}当前由${r.host}提供，延迟 ${r.t === "云端" ? "212 ms" : "38 ms"}。`;
+  }
+}
+const ep = svc === "tts" ? "http://127.0.0.1:8082/v1" : src === "local" ? `http://127.0.0.1:${L.port}/v1` : remote[src].url;
+const sourceOn = (key) => (svc === "tts" ? key === "local" : key === src);
+const side = `<div class="ov" style="margin-top:0">后端来源</div><div class="seg">${[["local","本机"],["lan","局域网"],["cloud","云端"]].map(([k,v]) => `<span class="${sourceOn(k) ? "on" : ""}">${v}</span>`).join("")}</div>
+<div class="ov">服务状态</div><div class="card0"><div class="st-t"><span class="dot ${dotc}"></span>${status}</div><div class="st-s">${svc === "tts" ? "—" : src === "local" ? L.running + " · " + L.engine : remote[src].host}</div></div>
+<div class="ov">OpenAI 兼容接口</div><div class="url"><span>${ep}</span><span class="icon-btn" title="复制">${I.copy}</span></div>
+<div class="note">${src === "local" || svc === "tts" ? "只监听本机（127.0.0.1），API Key 可填任意非空值。局域网共享需在「高级」里开启并设置 Token。" : src === "lan" ? "局域网服务用 LAN Token 鉴权，Token 存在系统钥匙串里。" : "API Key 存在系统钥匙串里，不会写进配置文件。"}</div>
+${src === "local" || svc === "tts" ? `<div class="ov">本机</div><div class="kv">芯片<b>Apple M4 Pro</b></div><div class="kv">内存<b>24 GB</b></div><div class="kv">可用空间<b>458 GB</b></div><div class="kv">加速<b>Metal (MLX)</b></div><div class="kv">模型目录<b style="font:11px var(--font-mono)">~/…/SmartVoice/models</b></div>` : `<div class="ov">本机兜底</div><div class="kv">兜底模型<b>${svc === "llm" ? "Qwen3-1.7B" : "whisper.cpp turbo"}</b></div><div class="kv">切换方式<b>需确认</b></div><div class="kv">就绪<b>已下载</b></div>`}
+<div class="ov">开关</div><div class="kv">启用${svc === "asr" ? "识别服务" : svc === "llm" ? "润色" : "朗读回放"}<b>${svc === "tts" ? "关" : "开"}</b></div><div class="kv">启动时预热<b>${svc === "asr" ? "开" : "关"}</b></div>`;
+
+let body;
+if (svc === "tts" || src === "local") {
+  body = (svc === "tts" ? `<div class="plan"><b style="color:var(--amber)">规划中</b> · TTS 还没有接入产品。这里只示意卡片布局，按钮全部置灰；接入后会用同一套 OpenAI 兼容 /v1/audio/speech 接口。</div>` : "") +
+    `<div class="grp">已下载 <small>${L.dl.length}</small></div>` +
+    (L.dl.length ? `<div class="grid">${L.dl.map(card).join("")}</div>` : `<div class="card0 meta">还没有已下载的模型。</div>`) +
+    `<div class="grp">可下载 <small>${L.av.length}</small></div><div class="grid">${L.av.map((x) => card({ ...x, av: 1 })).join("")}</div>`;
+  if (svc === "llm") {
+    body += `<div class="grp">远程服务 <small>1</small></div><div class="grid"><div class="mc"><div class="h"><span class="nm">${L.remote.n}</span><span class="var">局域网 / 云端</span></div><div class="meta">${L.remote.m}</div><div class="chips">${chips(["润色", "翻译", "指令模式"])}</div><div class="act"><button class="btn">+ 添加端点</button></div></div></div>`;
+  }
+} else {
+  const r = remote[src];
+  const spare = remote[src === "lan" ? "cloud" : "lan"];
+  const banner = down && src === "lan" ? `<div class="banner"><span class="dot bad" style="margin-top:6px"></span><div><b>局域网服务不可达</b><br>http://192.168.1.42:8000/v1 连接超时（3 s，已重试 2 次）。听写已暂停，不会自动切换。</div><div class="btns"><button class="btn">重试</button><button class="btn p">切到本机兜底…</button></div></div>` : "";
+  body = banner + `<div class="grp">主用端点 <small>1</small></div><div class="grid">${rcard(r, true)}${rcard(spare, false)}</div>
+  <div class="grp">本机兜底 <small>1</small></div><div class="grid">${card(L.fb)}<div class="mc"><div class="h"><span class="nm">兜底策略</span></div><div class="meta">主用端点不可达时：</div><div class="seg"><span class="on">先问我</span><span>自动切换</span><span>不切换</span></div><div class="meta">默认「先问我」。切换后顶部会一直提示，直到你切回主用端点。</div></div></div>`;
+}
+const dialog = dlg ? `<div class="mask"><div class="dlg" role="dialog" aria-modal="true"><h3>切到本机兜底识别？</h3><p>局域网 ASR 服务（192.168.1.42）现在连不上。本次听写可以改用本机的 <b>whisper.cpp large-v3-turbo</b>，速度和准确率可能不如原来的 Qwen3-ASR-1.7B。</p><p class="meta">音频只在本机处理，不会上传。</p><label class="chk">${I.box} 本次会话不再询问</label><div class="row"><button class="btn g">取消听写</button><button class="btn">重试局域网</button><button class="btn p">用本机兜底</button></div></div></div>` : "";
+document.getElementById("app").innerHTML = `<nav class="nav"><div class="brand"><span class="logo"></span>SmartVoice</div>${["首页","历史","词典","通用","模型与后端","热键","高级"].map((x) => `<a class="${x === "模型与后端" ? "on" : ""}">${x}</a>`).join("")}</nav>
+<aside class="side">${side}</aside><main class="main"><div class="top"><div><h1>模型与后端</h1></div><div class="seg svc">${[["asr","ASR 识别"],["llm","LLM 润色"],["tts","TTS 朗读"]].map(([k,v]) => `<span class="${k === svc ? "on" : ""}">${v}${k === "tts" ? "<i>规划中</i>" : ""}</span>`).join("")}</div></div>
+<p class="sub">${sentence}</p>${body}</main>${dialog}<div class="wm">设计稿 · 示例数据</div>`;
+</script>
+</body>
+</html>

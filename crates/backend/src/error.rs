@@ -283,6 +283,7 @@ pub fn info_for_asr(err: &smartvoice_asr::AsrError, searched: usize) -> BackendE
         smartvoice_asr::AsrError::Download(detail) => {
             describe(ErrorCode::DownloadNetwork, "", detail)
         }
+        smartvoice_asr::AsrError::Paused => describe(ErrorCode::DownloadNetwork, "", "paused"),
         smartvoice_asr::AsrError::Inference(detail) => BackendErrorInfo {
             code: ErrorCode::Timeout,
             message_zh: "本地识别失败".into(),

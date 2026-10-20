@@ -53,6 +53,79 @@ export type Settings = {
   overlay_show_idle: boolean;
   overlay_locked: boolean;
   overlay_positions: Record<string, { x: number; y: number }>;
+  asr_enabled: boolean;
+  tts_enabled: boolean;
+  asr_warmup: boolean;
+  llm_warmup: boolean;
+  endpoints: StoredEndpoint[];
+};
+
+export type ServiceId = "asr" | "llm" | "tts";
+export type SourceId = "local" | "lan" | "cloud";
+
+export type StoredEndpoint = {
+  id: string;
+  service: ServiceId | string;
+  kind: "lan" | "cloud" | string;
+  name: string;
+  base_url: string;
+  auth: "lan_token" | "api_key" | "none" | string;
+  remote_model: string;
+  primary: boolean;
+};
+
+export type EndpointView = StoredEndpoint & {
+  secret_set: boolean;
+  secret_hint: string | null;
+  latency_ms: number | null;
+  last_check_at: number | null;
+  last_error: string | null;
+  last_check_text: string | null;
+};
+
+export type CatalogModel = {
+  id: string;
+  service: ServiceId | string;
+  display_name: string;
+  variant: string;
+  size_bytes: number | null;
+  min_mem_gb: number | null;
+  lang_label: string;
+  context_tokens: number | null;
+  capabilities: string[];
+  planned: boolean;
+  family: string;
+  engine: string;
+  is_default: boolean;
+  is_fallback: boolean;
+  present: boolean;
+  verified: boolean;
+  running: boolean;
+  download_state: string | null;
+  download_bytes: number;
+  download_total: number | null;
+  download_bps: number;
+  download_error: string | null;
+};
+
+export type HostInfo = {
+  chip: string;
+  mem_bytes: number | null;
+  free_disk_bytes: number | null;
+  accel: string;
+  models_dir: string;
+  arch: string;
+  os: string;
+  apple_silicon: boolean;
+};
+
+export type DownloadSnap = {
+  id: string;
+  bytes: number;
+  total: number | null;
+  bps: number;
+  state: string;
+  error: string | null;
 };
 
 export type HistoryRecord = {
@@ -296,7 +369,130 @@ export const api = {
       decision,
       remember,
     }),
+  hostInfo: () => invoke<unknown>("host_info").then(normalizeHost).catch(() => null),
+  modelCatalog: () => invoke<unknown>("model_catalog").then(normalizeCatalog).catch(() => []),
+  startModel: (id: string) => invoke<void>("start_model", { id }),
+  stopModel: (id: string) => invoke<void>("stop_model", { id }),
+  reloadModel: (id: string) => invoke<void>("reload_model", { id }),
+  setDefaultModel: (service: string, id: string) => invoke<void>("set_default_model", { service, id }),
+  deleteModel: (id: string) => invoke<void>("delete_model", { id }),
+  verifyModel: (id: string) => invoke<ModelStatus>("verify_model", { id }),
+  downloadModel: (id: string) => invoke<void>("download_model", { id }),
+  pauseDownload: (id: string) => invoke<void>("pause_download", { id }),
+  endpoints: (service?: string | null) =>
+    invoke<unknown>("list_endpoints", { service: service ?? null }).then(normalizeEndpoints).catch(() => []),
+  upsertEndpoint: (endpoint: StoredEndpoint) => invoke<EndpointView>("upsert_endpoint", { endpoint }),
+  deleteEndpoint: (id: string) => invoke<void>("delete_endpoint", { id }),
+  setEndpointSecret: (id: string, secret: string) => invoke<EndpointView>("set_endpoint_secret", { id, secret }),
+  testEndpoint: (id: string) => invoke<EndpointView>("test_endpoint", { id }),
+  retryBackend: (role: BackendRole) => invoke<void>("backend_retry_now", { role }),
 };
+
+function asText(value: unknown, fallback = ""): string {
+  return typeof value === "string" ? value : fallback;
+}
+
+function asBool(value: unknown): boolean {
+  return value === true;
+}
+
+function asNum(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+export function normalizeHost(raw: unknown): HostInfo | null {
+  if (!raw || typeof raw !== "object") return null;
+  const row = raw as Partial<HostInfo>;
+  return {
+    chip: asText(row.chip, "—"),
+    mem_bytes: asNum(row.mem_bytes),
+    free_disk_bytes: asNum(row.free_disk_bytes),
+    accel: asText(row.accel, "CPU"),
+    models_dir: asText(row.models_dir),
+    arch: asText(row.arch),
+    os: asText(row.os),
+    apple_silicon: asBool(row.apple_silicon),
+  };
+}
+
+export function normalizeCatalog(raw: unknown): CatalogModel[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.flatMap((item) => {
+    if (!item || typeof item !== "object") return [];
+    const row = item as Partial<CatalogModel>;
+    if (typeof row.id !== "string" || !row.id.trim()) return [];
+    return [
+      {
+        id: row.id,
+        service: row.service === "llm" || row.service === "tts" ? row.service : "asr",
+        display_name: asText(row.display_name, row.id),
+        variant: asText(row.variant),
+        size_bytes: asNum(row.size_bytes),
+        min_mem_gb: asNum(row.min_mem_gb),
+        lang_label: asText(row.lang_label),
+        context_tokens: asNum(row.context_tokens),
+        capabilities: Array.isArray(row.capabilities)
+          ? row.capabilities.filter((cap): cap is string => typeof cap === "string" && cap.trim().length > 0)
+          : [],
+        planned: asBool(row.planned),
+        family: asText(row.family),
+        engine: asText(row.engine),
+        is_default: asBool(row.is_default),
+        is_fallback: asBool(row.is_fallback),
+        present: asBool(row.present),
+        verified: asBool(row.verified),
+        running: asBool(row.running),
+        download_state: typeof row.download_state === "string" ? row.download_state : null,
+        download_bytes: asNum(row.download_bytes) ?? 0,
+        download_total: asNum(row.download_total),
+        download_bps: asNum(row.download_bps) ?? 0,
+        download_error: typeof row.download_error === "string" ? row.download_error : null,
+      },
+    ];
+  });
+}
+
+export function normalizeEndpoints(raw: unknown): EndpointView[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.flatMap((item) => {
+    if (!item || typeof item !== "object") return [];
+    const row = item as Partial<EndpointView>;
+    if (typeof row.id !== "string" || !row.id.trim()) return [];
+    if (typeof row.base_url !== "string") return [];
+    return [
+      {
+        id: row.id,
+        service: row.service === "llm" || row.service === "tts" ? row.service : "asr",
+        kind: row.kind === "cloud" ? "cloud" : "lan",
+        name: asText(row.name, "端点"),
+        base_url: row.base_url,
+        auth: asText(row.auth, "lan_token"),
+        remote_model: asText(row.remote_model),
+        primary: asBool(row.primary),
+        secret_set: asBool(row.secret_set),
+        secret_hint: typeof row.secret_hint === "string" && row.secret_hint.trim() ? row.secret_hint : null,
+        latency_ms: asNum(row.latency_ms),
+        last_check_at: asNum(row.last_check_at),
+        last_error: typeof row.last_error === "string" && row.last_error.trim() ? row.last_error : null,
+        last_check_text:
+          typeof row.last_check_text === "string" && row.last_check_text.trim() ? row.last_check_text : null,
+      },
+    ];
+  });
+}
+
+export function normalizeStoredEndpoints(raw: unknown): StoredEndpoint[] {
+  return normalizeEndpoints(raw).map((row) => ({
+    id: row.id,
+    service: row.service,
+    kind: row.kind,
+    name: row.name,
+    base_url: row.base_url,
+    auth: row.auth,
+    remote_model: row.remote_model,
+    primary: row.primary,
+  }));
+}
 
 export type OverlayPrefs = {
   overlay_enabled: boolean;
@@ -412,6 +608,19 @@ export type BackendStatus = {
   updated_at: string;
   seq: number;
 };
+
+export async function listenModelDownload(cb: (snap: DownloadSnap) => void): Promise<() => void> {
+  try {
+    if (typeof window !== "undefined" && window.__SV_MOCK_INVOKE__) return () => {};
+    const { listen } = await import("@tauri-apps/api/event");
+    const un = await listen<DownloadSnap>("model-download", (event) => cb(event.payload));
+    return () => {
+      un();
+    };
+  } catch {
+    return () => {};
+  }
+}
 
 export async function listenBackendStatus(cb: (status: BackendStatus) => void): Promise<() => void> {
   try {
