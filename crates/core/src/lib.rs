@@ -2,14 +2,17 @@
 //!
 //! hold hotkey → capture 16 kHz PCM → local whisper.cpp → insert text → history.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 mod catalog;
 
-pub use catalog::{CatalogModel, DownloadSnap, EndpointView};
+pub use catalog::{
+    build_catalog, CatalogModel, CatalogQuery, DownloadSnap, EndpointProbe, EndpointView,
+    VerifyTarget,
+};
 
 use serde::{Deserialize, Serialize};
 use smartvoice_asr::{
@@ -18,8 +21,7 @@ use smartvoice_asr::{
 };
 use smartvoice_audio::{list_input_devices, AudioCapture, AudioChunk, AudioDeviceInfo};
 use smartvoice_backend::{
-    BackendManager, BackendProfile, DictateReport, OsSecretStore, SecretStore, ASR_KEY_ACCOUNT,
-    LLM_KEY_ACCOUNT,
+    BackendProfile, DictateReport, OsSecretStore, SecretStore, ASR_KEY_ACCOUNT, LLM_KEY_ACCOUNT,
 };
 use smartvoice_hotkey::{HotkeyWatcher, KeyBinding};
 use smartvoice_inject::{default_injector, FocusKind, Injector};
@@ -33,9 +35,9 @@ use thiserror::Error;
 use uuid::Uuid;
 
 pub use smartvoice_backend::{
-    detect_hardware, host_info, BackendKind, BackendState, BackendStatus, FallbackDecideReport,
-    FallbackDecision, FallbackPolicy, HardwareInfo, HostInfo, Role, StatusListener, TestReport,
-    STATUS_EVENT,
+    detect_hardware, host_info, BackendKind, BackendManager, BackendState, BackendStatus,
+    FallbackDecideReport, FallbackDecision, FallbackPolicy, HardwareInfo, HostInfo, Role,
+    StatusListener, TestReport, STATUS_EVENT,
 };
 pub use smartvoice_hotkey::{
     known_key_names, HotkeyAction, HotkeyError, HotkeyEvent, KeyEventKind,
@@ -139,6 +141,10 @@ pub struct Engine {
     secrets: Arc<dyn SecretStore>,
     downloads: Arc<Mutex<BTreeMap<String, catalog::DownloadJob>>>,
     endpoint_health: Mutex<BTreeMap<String, catalog::EndpointHealth>>,
+    /// Account → secret. `None` means we already looked and the keychain was empty.
+    secret_cache: Mutex<BTreeMap<String, Option<String>>>,
+    /// Models the user verified. The catalog grid does not hash on its own.
+    verified_ids: Mutex<BTreeSet<String>>,
 }
 
 impl Engine {
@@ -184,6 +190,8 @@ impl Engine {
             secrets,
             downloads: Arc::new(Mutex::new(BTreeMap::new())),
             endpoint_health: Mutex::new(BTreeMap::new()),
+            secret_cache: Mutex::new(BTreeMap::new()),
+            verified_ids: Mutex::new(BTreeSet::new()),
         };
         if engine.settings.asr_backend != "whisper_inproc" {
             let profile = engine.profile();
@@ -211,8 +219,8 @@ impl Engine {
     pub fn save_settings(&mut self, mut settings: AppSettings) -> Result<(), CoreError> {
         self.absorb_secret(&mut settings.asr_api_key, ASR_KEY_ACCOUNT)?;
         self.absorb_secret(&mut settings.llm_api_key, LLM_KEY_ACCOUNT)?;
-        settings.asr_has_key = self.secrets.has(ASR_KEY_ACCOUNT);
-        settings.llm_has_key = self.secrets.has(LLM_KEY_ACCOUNT);
+        settings.asr_has_key = self.load_secret(ASR_KEY_ACCOUNT).is_some();
+        settings.llm_has_key = self.load_secret(LLM_KEY_ACCOUNT).is_some();
         settings.asr_api_key = None;
         settings.llm_api_key = None;
         let previous = self.settings.clone();
@@ -230,9 +238,49 @@ impl Engine {
         let mut settings = self.settings.clone();
         settings.asr_api_key = None;
         settings.llm_api_key = None;
-        settings.asr_has_key = self.secrets.has(ASR_KEY_ACCOUNT);
-        settings.llm_has_key = self.secrets.has(LLM_KEY_ACCOUNT);
+        settings.asr_has_key = self.load_secret(ASR_KEY_ACCOUNT).is_some();
+        settings.llm_has_key = self.load_secret(LLM_KEY_ACCOUNT).is_some();
         settings
+    }
+
+    pub fn secrets_handle(&self) -> Arc<dyn SecretStore> {
+        Arc::clone(&self.secrets)
+    }
+
+    fn peek_secret(&self, account: &str) -> Option<Option<String>> {
+        self.secret_cache
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(account).cloned())
+    }
+
+    fn remember_secret(&self, account: &str, value: Option<String>) {
+        let value = value.filter(|item| !item.is_empty());
+        if let Ok(mut guard) = self.secret_cache.lock() {
+            guard.insert(account.to_string(), value);
+        }
+    }
+
+    pub fn remember_secrets(&self, pairs: &[(String, Option<String>)]) {
+        for (account, value) in pairs {
+            self.remember_secret(account, value.clone());
+        }
+    }
+
+    /// Keychain read on a miss. The models page uses [`peek_secret`] so the first
+    /// paint does not wait on the keychain.
+    fn load_secret(&self, account: &str) -> Option<String> {
+        if let Some(cached) = self.peek_secret(account) {
+            return cached;
+        }
+        let value = self
+            .secrets
+            .get(account)
+            .ok()
+            .flatten()
+            .filter(|item| !item.is_empty());
+        self.remember_secret(account, value.clone());
+        value
     }
 
     pub fn list_history(&self, limit: u32) -> Result<Vec<HistoryRecord>, CoreError> {
@@ -338,6 +386,10 @@ impl Engine {
 
     pub fn list_models() -> Vec<ModelSpec> {
         listed_asr_models()
+    }
+
+    pub fn model_search_dir(&self) -> PathBuf {
+        self.model_search().download_dir()
     }
 
     fn model_search(&self) -> ModelSearch {
@@ -567,6 +619,10 @@ impl Engine {
         } else {
             self.secrets.set(account, &value)
         };
+        if result.is_ok() {
+            let cached = if value.is_empty() { None } else { Some(value) };
+            self.remember_secret(account, cached);
+        }
         result.map_err(|err| CoreError::Storage(smartvoice_storage::StorageError::Io(err)))
     }
 
@@ -1014,6 +1070,26 @@ mod tests {
             assert_eq!(st.path, engine.paths.models_dir.join("ggml-base.bin"));
             assert_eq!(st.source, smartvoice_asr::ModelSource::Missing);
         }
+    }
+
+    #[test]
+    fn catalog_lists_large_file_without_hashing() {
+        let paths = unique_paths();
+        std::fs::create_dir_all(&paths.models_dir).unwrap();
+        let file = paths.models_dir.join("ggml-base.bin");
+        std::fs::write(&file, vec![1u8; 32 * 1024 * 1024]).unwrap();
+        let engine = Engine::open_with_paths(paths, None).unwrap();
+        let started = std::time::Instant::now();
+        let catalog = engine.model_catalog();
+        let ms = started.elapsed().as_millis();
+        eprintln!("MEASURE model_catalog_32mib_ms={ms}");
+        let row = catalog
+            .iter()
+            .find(|row| row.id == "whisper-base")
+            .expect("whisper-base");
+        assert!(row.present);
+        assert!(!row.verified);
+        assert!(ms < 200, "catalog took {ms}ms");
     }
 
     #[test]

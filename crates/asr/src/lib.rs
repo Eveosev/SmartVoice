@@ -8,9 +8,9 @@ mod manifest;
 mod whisper;
 
 pub use download::{
-    check_existing, default_models_dir, ensure_model, model_path, platform_cache_models_dir,
-    pull_model, resolve_model, status_for, xdg_cache_models_dir, DownloadTick, ModelSearch,
-    ModelSource, ModelStatus,
+    check_existing, default_models_dir, ensure_model, file_present, model_path,
+    platform_cache_models_dir, pull_model, resolve_model, status_for, xdg_cache_models_dir,
+    DownloadTick, ModelSearch, ModelSource, ModelStatus,
 };
 pub use manifest::{
     catalog_specs, default_model_id, display_name_of, find_model, listed_asr_models, model_service,

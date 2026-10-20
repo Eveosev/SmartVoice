@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   api,
+  listenEndpoints,
   listenModelDownload,
   type BackendStatus,
   type CatalogModel,
@@ -18,6 +19,30 @@ import { useToast } from "../../../../ui/Toast";
 import { useApp } from "../../state";
 
 const SESSION_KEY = "smartvoice.fallback-session";
+
+const BLANK_HOST: HostInfo = {
+  chip: "",
+  mem_bytes: null,
+  free_disk_bytes: null,
+  accel: "",
+  models_dir: "",
+  arch: "",
+  os: "",
+  apple_silicon: false,
+};
+
+/** Last successful payload, so a second visit paints cards before the commands return. */
+const pageCache: {
+  catalog: CatalogModel[] | null;
+  endpoints: EndpointView[] | null;
+  host: HostInfo | null;
+  statuses: BackendStatus[] | null;
+} = {
+  catalog: null,
+  endpoints: null,
+  host: null,
+  statuses: null,
+};
 
 function queryValue(name: string): string | null {
   try {
@@ -138,6 +163,33 @@ function IconRefresh() {
   );
 }
 
+function SkeletonGrid({ label }: { label: string }) {
+  return (
+    <div className="m-grid" aria-busy="true" aria-label={label}>
+      <div className="m-skel" aria-hidden>
+        <b />
+        <span />
+        <span />
+      </div>
+      <div className="m-skel" aria-hidden>
+        <b />
+        <span />
+        <span />
+      </div>
+      <div className="m-skel" aria-hidden>
+        <b />
+        <span />
+        <span />
+      </div>
+    </div>
+  );
+}
+
+function secretCopy(endpoint: EndpointView): string {
+  if (endpoint.secret_known === false) return "…";
+  return endpoint.secret_hint || (endpoint.secret_set ? "••••" : "未设置");
+}
+
 function IconTrash() {
   return (
     <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" aria-hidden>
@@ -156,10 +208,10 @@ export function ModelBackend() {
   const lockedSource = queryValue("src");
   const [service, setService] = useState<ServiceId>(isService(lockedService) ? lockedService : "asr");
   const [source, setSource] = useState<SourceId>(isSource(lockedSource) ? lockedSource : "local");
-  const [catalog, setCatalog] = useState<CatalogModel[]>([]);
-  const [endpoints, setEndpoints] = useState<EndpointView[]>([]);
-  const [host, setHost] = useState<HostInfo | null>(null);
-  const [statuses, setStatuses] = useState<BackendStatus[]>([]);
+  const [catalog, setCatalog] = useState<CatalogModel[] | null>(pageCache.catalog);
+  const [endpoints, setEndpoints] = useState<EndpointView[] | null>(pageCache.endpoints);
+  const [host, setHost] = useState<HostInfo | null>(pageCache.host);
+  const [statuses, setStatuses] = useState<BackendStatus[]>(pageCache.statuses ?? []);
   const [snaps, setSnaps] = useState<Record<string, DownloadSnap>>({});
   const [dialog, setDialog] = useState(queryFlag("dialog"));
   const [rememberSession, setRememberSession] = useState(false);
@@ -168,38 +220,64 @@ export function ModelBackend() {
   const [pendingDelete, setPendingDelete] = useState<{ kind: "model" | "endpoint"; id: string; name: string } | null>(
     null,
   );
-  const [ready, setReady] = useState(false);
+  const [ready, setReady] = useState(pageCache.catalog !== null);
   const askedFallback = useRef(queryFlag("dialog"));
+  const patchSettings = app.patchSettings;
 
-  const reload = async () => {
-    const [rows, ends, info, states, nextSettings] = await Promise.all([
-      api.modelCatalog(),
-      api.endpoints(null),
-      api.hostInfo(),
-      api.backendStatus(null),
-      api.settings(),
-    ]);
-    setCatalog(rows);
-    setEndpoints(ends);
-    setHost(info);
-    setStatuses(states);
-    app.patchSettings(nextSettings);
-    setReady(true);
+  const reload = (includeSettings = true) => {
+    const catalogP = api.modelCatalog().then((rows) => {
+      pageCache.catalog = rows;
+      setCatalog(rows);
+      setReady(true);
+    });
+    const endsP = api.endpoints(null).then((rows) => {
+      pageCache.endpoints = rows;
+      setEndpoints(rows);
+    });
+    const hostP = api.hostInfo().then((info) => {
+      const next = info ?? BLANK_HOST;
+      pageCache.host = next;
+      setHost(next);
+    });
+    const statusP = api.backendStatus(null).then((rows) => {
+      pageCache.statuses = rows;
+      setStatuses(rows);
+    });
+    const settingsP = includeSettings
+      ? api.settings().then((next) => {
+          patchSettings(next);
+        })
+      : Promise.resolve();
+    return Promise.all([catalogP, endsP, hostP, statusP, settingsP]);
   };
 
   useEffect(() => {
-    let stop = () => {};
-    void reload();
+    let stopDownload = () => {};
+    let stopEndpoints = () => {};
+    void reload(false);
     void listenModelDownload((snap) => {
       setSnaps((prev) => ({ ...prev, [snap.id]: snap }));
       if (snap.state === "done" || snap.state === "error" || snap.state === "paused") {
-        void api.modelCatalog().then(setCatalog);
+        void api.modelCatalog().then((rows) => {
+          pageCache.catalog = rows;
+          setCatalog(rows);
+          setReady(true);
+        });
       }
     }).then((unlisten) => {
-      stop = unlisten;
+      stopDownload = unlisten;
     });
-    return () => stop();
-    // Settings refresh is intentional on mount; later saves call reload themselves.
+    void listenEndpoints((rows) => {
+      pageCache.endpoints = rows;
+      setEndpoints(rows);
+    }).then((unlisten) => {
+      stopEndpoints = unlisten;
+    });
+    return () => {
+      stopDownload();
+      stopEndpoints();
+    };
+    // First paint must not wait on these commands. Mutations call reload() themselves.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -208,13 +286,15 @@ export function ModelBackend() {
     setSource(sourceOf(settings, service));
   }, [settings, service, lockedSource]);
 
+  const catalogPending = catalog === null;
+  const endpointsPending = endpoints === null;
   const models = useMemo(
-    () => catalog.filter((row) => row.service === service).map((row) => applySnap(row, snaps[row.id])),
+    () => (catalog ?? []).filter((row) => row.service === service).map((row) => applySnap(row, snaps[row.id])),
     [catalog, service, snaps],
   );
   const downloaded = models.filter((row) => row.present || row.running);
   const available = models.filter((row) => !row.present && !row.running);
-  const serviceEndpoints = endpoints.filter((row) => row.service === service);
+  const serviceEndpoints = (endpoints ?? []).filter((row) => row.service === service);
   const primary = serviceEndpoints.find((row) => row.primary) ?? serviceEndpoints[0] ?? null;
   const roleStatus = statuses.find((row) => row.role === (service === "llm" ? "llm" : "asr")) ?? null;
   const unreachable =
@@ -240,7 +320,16 @@ export function ModelBackend() {
     setDialog(true);
   }, [app, roleStatus?.state, service, source]);
 
-  if (!settings) return null;
+  if (!settings) {
+    return (
+      <div className="models-page" data-models-ready="0">
+        <aside className="models-side" />
+        <section className="models-main">
+          <SkeletonGrid label="正在打开模型与后端" />
+        </section>
+      </div>
+    );
+  }
 
   const commit = async (partial: Partial<Settings>) => {
     const next = { ...settings, ...partial };
@@ -354,16 +443,16 @@ export function ModelBackend() {
           <>
             <div className="models-kicker">本机</div>
             <div className="models-kv">
-              芯片<b>{host?.chip || "—"}</b>
+              芯片<b>{host ? host.chip || "—" : <i className="m-skel-line" />}</b>
             </div>
             <div className="models-kv">
-              内存<b>{gb(host?.mem_bytes)}</b>
+              内存<b>{host ? gb(host.mem_bytes) : <i className="m-skel-line" />}</b>
             </div>
             <div className="models-kv">
-              可用空间<b>{gb(host?.free_disk_bytes)}</b>
+              可用空间<b>{host ? gb(host.free_disk_bytes) : <i className="m-skel-line" />}</b>
             </div>
             <div className="models-kv">
-              加速<b>{accelLabel(host)}</b>
+              加速<b>{host ? accelLabel(host) : <i className="m-skel-line" />}</b>
             </div>
             <div className="models-kv">
               模型目录<span className="path">{shortPath(host?.models_dir || settings.models_dir || "")}</span>
@@ -463,9 +552,11 @@ export function ModelBackend() {
         {service === "tts" || source === "local" ? (
           <>
             <div className="m-group">
-              已下载 <small>{downloaded.length}</small>
+              已下载 {catalogPending ? <small>…</small> : <small>{downloaded.length}</small>}
             </div>
-            {downloaded.length ? (
+            {catalogPending ? (
+              <SkeletonGrid label="正在加载已下载模型" />
+            ) : downloaded.length ? (
               <div className="m-grid">
                 {downloaded.map((model) => (
                   <ModelCard
@@ -487,9 +578,12 @@ export function ModelBackend() {
               <div className="m-empty">还没有已下载的模型。</div>
             )}
             <div className="m-group">
-              可下载 <small>{available.length}</small>
+              可下载 {catalogPending ? <small>…</small> : <small>{available.length}</small>}
             </div>
-            <div className="m-grid">
+            {catalogPending ? (
+              <SkeletonGrid label="正在加载可下载模型" />
+            ) : (
+              <div className="m-grid">
               {available.map((model) => (
                 <ModelCard
                   key={model.id}
@@ -506,6 +600,7 @@ export function ModelBackend() {
                 />
               ))}
             </div>
+            )}
             {service === "llm" ? (
               <>
                 <div className="m-group">
@@ -538,9 +633,11 @@ export function ModelBackend() {
         ) : (
           <>
             <div className="m-group">
-              主用端点 <small>{serviceEndpoints.length}</small>
+              主用端点 {endpointsPending ? <small>…</small> : <small>{serviceEndpoints.length}</small>}
             </div>
-            {serviceEndpoints.length ? (
+            {endpointsPending ? (
+              <SkeletonGrid label="正在加载端点" />
+            ) : serviceEndpoints.length ? (
               <div className="m-grid">
                 {serviceEndpoints.map((endpoint) => (
                   <EndpointCard
@@ -585,7 +682,13 @@ export function ModelBackend() {
               本机兜底 <small>{fallback ? 1 : 0}</small>
             </div>
             <div className="m-grid">
-              {fallback ? (
+              {catalogPending ? (
+                <div className="m-skel" aria-busy="true" aria-label="正在加载兜底模型">
+                  <b />
+                  <span />
+                  <span />
+                </div>
+              ) : fallback ? (
                 <ModelCard
                   model={{ ...fallback, running: false }}
                   planned={false}
@@ -940,7 +1043,7 @@ function EndpointCard({
       <div className="m-ep">{endpoint.base_url}</div>
       <div className="m-stats">
         <div>
-          认证<b>{endpoint.secret_hint || (endpoint.secret_set ? "••••" : "未设置")}</b>
+          认证<b>{secretCopy(endpoint)}</b>
         </div>
         <div>
           延迟<b>{latency}</b>
@@ -950,7 +1053,13 @@ function EndpointCard({
         </div>
       </div>
       <p className="m-meta">
-        {endpoint.auth === "api_key" ? "API Key 存于钥匙串" : endpoint.auth === "none" ? "无鉴权" : "LAN Token 已设置"}
+        {endpoint.secret_known === false
+          ? "正在读取钥匙串"
+          : endpoint.auth === "api_key"
+            ? "API Key 存于钥匙串"
+            : endpoint.auth === "none"
+              ? "无鉴权"
+              : "LAN Token 已设置"}
         {endpoint.last_check_text ? ` · 上次健康检查 ${endpoint.last_check_text}` : ""}
         {endpoint.last_error ? ` · ${endpoint.last_error}` : ""}
       </p>

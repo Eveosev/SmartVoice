@@ -48,6 +48,13 @@ fn ui(
     }
 }
 
+fn log_cmd(name: &str, started: std::time::Instant) {
+    eprintln!(
+        "smartvoice: {name} took {}ms",
+        started.elapsed().as_millis()
+    );
+}
+
 fn emit_kb(app: &AppHandle, reason: &str) {
     let _ = app.emit("kb-changed", serde_json::json!({ "reason": reason }));
 }
@@ -159,12 +166,15 @@ fn finish_locked(app: &AppHandle) -> Result<DictationOutcome, String> {
 }
 
 #[tauri::command(rename_all = "snake_case")]
-fn get_settings(state: State<AppState>) -> Result<Settings, String> {
-    Ok(state
+async fn get_settings(state: State<'_, AppState>) -> Result<Settings, String> {
+    let started = std::time::Instant::now();
+    let settings = state
         .engine
         .lock()
         .map_err(|e| e.to_string())?
-        .settings_view())
+        .settings_view();
+    log_cmd("get_settings", started);
+    Ok(settings)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -442,15 +452,18 @@ fn undo_rewrite(app: AppHandle, state: State<AppState>, history_id: String) -> R
 }
 
 #[tauri::command(rename_all = "snake_case")]
-fn backend_status(
-    state: State<AppState>,
+async fn backend_status(
+    state: State<'_, AppState>,
     role: Option<Role>,
 ) -> Result<Vec<BackendStatus>, String> {
-    Ok(state
+    let started = std::time::Instant::now();
+    let rows = state
         .engine
         .lock()
         .map_err(|e| e.to_string())?
-        .backend_statuses(role))
+        .backend_statuses(role);
+    log_cmd("backend_status", started);
+    Ok(rows)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -539,17 +552,33 @@ fn backend_switch(
 }
 
 #[tauri::command(rename_all = "snake_case")]
-fn host_info(state: State<AppState>) -> Result<HostInfo, String> {
-    Ok(state.engine.lock().map_err(|e| e.to_string())?.host_info())
-}
-
-#[tauri::command(rename_all = "snake_case")]
-fn model_catalog(state: State<AppState>) -> Result<Vec<CatalogModel>, String> {
-    Ok(state
+async fn host_info(state: State<'_, AppState>) -> Result<HostInfo, String> {
+    let started = std::time::Instant::now();
+    let dir = state
         .engine
         .lock()
         .map_err(|e| e.to_string())?
-        .model_catalog())
+        .model_search_dir();
+    let info = tauri::async_runtime::spawn_blocking(move || smartvoice_core::host_info(&dir))
+        .await
+        .map_err(|err| err.to_string())?;
+    log_cmd("host_info", started);
+    Ok(info)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn model_catalog(state: State<'_, AppState>) -> Result<Vec<CatalogModel>, String> {
+    let started = std::time::Instant::now();
+    let query = state
+        .engine
+        .lock()
+        .map_err(|e| e.to_string())?
+        .catalog_query();
+    let rows = tauri::async_runtime::spawn_blocking(move || smartvoice_core::build_catalog(query))
+        .await
+        .map_err(|err| err.to_string())?;
+    log_cmd("model_catalog", started);
+    Ok(rows)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -603,13 +632,44 @@ fn delete_model(state: State<AppState>, id: String) -> Result<(), String> {
 }
 
 #[tauri::command(rename_all = "snake_case")]
-fn verify_model(state: State<AppState>, id: String) -> Result<smartvoice_asr::ModelStatus, String> {
-    state
+async fn verify_model(app: AppHandle, id: String) -> Result<smartvoice_asr::ModelStatus, String> {
+    let started = std::time::Instant::now();
+    let target = app
+        .state::<AppState>()
         .engine
         .lock()
         .map_err(|e| e.to_string())?
-        .verify_model(&id)
-        .map_err(|e| e.to_string())
+        .verify_target(&id)
+        .map_err(|e| e.to_string())?;
+    let hashed = tauri::async_runtime::spawn_blocking(move || {
+        let result = smartvoice_asr::check_existing(&target.path, &target.spec);
+        (target, result)
+    })
+    .await
+    .map_err(|err| err.to_string())?;
+    let (target, result) = hashed;
+    let ok = result.is_ok();
+    let filename = target
+        .spec
+        .filename
+        .clone()
+        .unwrap_or_else(|| format!("{}.bin", target.id));
+    let status = smartvoice_asr::ModelStatus {
+        id: target.id.clone(),
+        path: target.path,
+        present: true,
+        verified: ok,
+        filename,
+        source: target.source,
+    };
+    app.state::<AppState>()
+        .engine
+        .lock()
+        .map_err(|e| e.to_string())?
+        .note_verified(&target.id, ok);
+    log_cmd("verify_model", started);
+    result.map_err(|err| err.to_string())?;
+    Ok(status)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -617,6 +677,11 @@ fn download_model(app: AppHandle, state: State<AppState>, id: String) -> Result<
     let engine = state.engine.lock().map_err(|e| e.to_string())?;
     engine
         .spawn_download(&id, move |snap: DownloadSnap| {
+            if snap.state == "done" {
+                if let Ok(engine) = app.state::<AppState>().engine.lock() {
+                    engine.mark_verified(&snap.id);
+                }
+            }
             let _ = app.emit("model-download", snap);
         })
         .map_err(|e| e.to_string())
@@ -633,15 +698,98 @@ fn pause_download(state: State<AppState>, id: String) -> Result<(), String> {
 }
 
 #[tauri::command(rename_all = "snake_case")]
-fn list_endpoints(
-    state: State<AppState>,
+async fn list_endpoints(
+    app: AppHandle,
+    state: State<'_, AppState>,
     service: Option<String>,
 ) -> Result<Vec<EndpointView>, String> {
-    Ok(state
-        .engine
-        .lock()
-        .map_err(|e| e.to_string())?
-        .list_endpoints(service.as_deref()))
+    let started = std::time::Instant::now();
+    let (views, missing, probes) = {
+        let engine = state.engine.lock().map_err(|e| e.to_string())?;
+        let views = engine.list_endpoints(service.as_deref());
+        let (missing, probes) = engine.endpoint_followup();
+        (views, missing, probes)
+    };
+    log_cmd("list_endpoints", started);
+    spawn_endpoint_refresh(&app, missing, probes);
+    Ok(views)
+}
+
+fn spawn_endpoint_refresh(app: &AppHandle, missing: Vec<String>, probes: Vec<String>) {
+    if missing.is_empty() && probes.is_empty() {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if !missing.is_empty() {
+            let secrets = app
+                .state::<AppState>()
+                .engine
+                .lock()
+                .ok()
+                .map(|engine| engine.secrets_handle());
+            if let Some(secrets) = secrets {
+                let accounts = missing;
+                let pairs = tauri::async_runtime::spawn_blocking(move || {
+                    accounts
+                        .into_iter()
+                        .map(|account| {
+                            let value = secrets
+                                .get(&account)
+                                .ok()
+                                .flatten()
+                                .filter(|item| !item.is_empty());
+                            (account, value)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await
+                .unwrap_or_default();
+                if let Ok(engine) = app.state::<AppState>().engine.lock() {
+                    engine.remember_secrets(&pairs);
+                    let _ = app.emit("endpoints-updated", engine.list_endpoints(None));
+                }
+            }
+        }
+        for id in probes {
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let job = {
+                    let state = app.state::<AppState>();
+                    let Ok(engine) = state.engine.lock() else {
+                        return;
+                    };
+                    let Ok(job) = engine.probe_job(&id) else {
+                        return;
+                    };
+                    job
+                };
+                let report = tauri::async_runtime::spawn_blocking(move || {
+                    let started = std::time::Instant::now();
+                    let report = smartvoice_core::BackendManager::probe_saved(
+                        job.llm,
+                        job.kind,
+                        &job.base_url,
+                        job.secret.as_deref(),
+                        &job.remote_model,
+                        job.allow_cloud,
+                        std::time::Duration::from_secs(2),
+                    );
+                    log_cmd("test_endpoint", started);
+                    report
+                })
+                .await;
+                let Ok(report) = report else {
+                    return;
+                };
+                if let Ok(engine) = app.state::<AppState>().engine.lock() {
+                    if engine.store_probe(&id, &report).is_ok() {
+                        let _ = app.emit("endpoints-updated", engine.list_endpoints(None));
+                    }
+                }
+            });
+        }
+    });
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -682,13 +830,37 @@ fn set_endpoint_secret(
 }
 
 #[tauri::command(rename_all = "snake_case")]
-fn test_endpoint(state: State<AppState>, id: String) -> Result<EndpointView, String> {
-    state
+async fn test_endpoint(app: AppHandle, id: String) -> Result<EndpointView, String> {
+    let started = std::time::Instant::now();
+    let job = app
+        .state::<AppState>()
         .engine
         .lock()
         .map_err(|e| e.to_string())?
-        .test_endpoint(&id)
-        .map_err(|e| e.to_string())
+        .probe_job(&id)
+        .map_err(|e| e.to_string())?;
+    let report = tauri::async_runtime::spawn_blocking(move || {
+        smartvoice_core::BackendManager::probe_saved(
+            job.llm,
+            job.kind,
+            &job.base_url,
+            job.secret.as_deref(),
+            &job.remote_model,
+            job.allow_cloud,
+            std::time::Duration::from_secs(2),
+        )
+    })
+    .await
+    .map_err(|err| err.to_string())?;
+    let view = app
+        .state::<AppState>()
+        .engine
+        .lock()
+        .map_err(|e| e.to_string())?
+        .store_probe(&id, &report)
+        .map_err(|e| e.to_string())?;
+    log_cmd("test_endpoint", started);
+    Ok(view)
 }
 
 #[tauri::command(rename_all = "snake_case")]

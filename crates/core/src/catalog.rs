@@ -2,14 +2,14 @@
 //!
 //! Secrets stay in the keychain. Views only carry [`secret_hint`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use smartvoice_asr::{
-    catalog_specs, check_existing, display_name_of, find_model, model_service, pull_model,
-    resolve_model, status_for, AsrError, DownloadTick, ModelSpec,
+    catalog_specs, check_existing, display_name_of, file_present, find_model, model_service,
+    pull_model, AsrError, DownloadTick, ModelSearch, ModelSpec,
 };
 use smartvoice_backend::{
     endpoint_account, secret_hint, BackendKind, BackendState, Role, ASR_KEY_ACCOUNT,
@@ -85,6 +85,34 @@ pub struct EndpointView {
     pub last_check_at: Option<i64>,
     pub last_error: Option<String>,
     pub last_check_text: Option<String>,
+    /// False when the keychain has not been read yet. The page must not block on it.
+    pub secret_known: bool,
+}
+
+#[derive(Clone)]
+pub struct CatalogQuery {
+    pub search: ModelSearch,
+    pub snaps: BTreeMap<String, DownloadSnap>,
+    pub asr_model: String,
+    pub llm_model: String,
+    pub fallback_model: String,
+    pub asr_enabled: bool,
+    pub llm_enabled: bool,
+    pub asr_local: bool,
+    pub asr_hot: bool,
+    pub llm_hot: bool,
+    pub verified: BTreeSet<String>,
+}
+
+#[derive(Clone)]
+pub struct EndpointProbe {
+    pub id: String,
+    pub llm: bool,
+    pub kind: BackendKind,
+    pub base_url: String,
+    pub secret: Option<String>,
+    pub remote_model: String,
+    pub allow_cloud: bool,
 }
 
 impl Engine {
@@ -93,14 +121,33 @@ impl Engine {
     }
 
     pub fn model_catalog(&self) -> Vec<CatalogModel> {
-        let snaps = self.download_snaps();
-        catalog_specs()
-            .into_iter()
-            .filter_map(|spec| {
-                let service = model_service(&spec)?.to_string();
-                Some(self.catalog_row(spec, service, &snaps))
+        build_catalog(self.catalog_query())
+    }
+
+    pub fn catalog_query(&self) -> CatalogQuery {
+        let rows = self.backends.statuses(None);
+        let hot = |role: Role| {
+            rows.iter().any(|row| {
+                row.role == role && matches!(row.state, BackendState::Ready | BackendState::Loading)
             })
-            .collect()
+        };
+        CatalogQuery {
+            search: self.model_search(),
+            snaps: self.download_snaps(),
+            asr_model: self.settings.model_id.clone(),
+            llm_model: self.settings.llm_model.clone(),
+            fallback_model: self.settings.fallback_model.clone(),
+            asr_enabled: self.settings.asr_enabled,
+            llm_enabled: self.settings.llm_enabled,
+            asr_local: self.settings.asr_backend == "whisper_inproc",
+            asr_hot: hot(Role::Asr),
+            llm_hot: hot(Role::Llm),
+            verified: self
+                .verified_ids
+                .lock()
+                .map(|guard| guard.clone())
+                .unwrap_or_default(),
+        }
     }
 
     pub fn list_endpoints(&self, service: Option<&str>) -> Vec<EndpointView> {
@@ -155,7 +202,9 @@ impl Engine {
             next.asr_backend = "whisper_inproc".into();
         }
         self.save_settings(next)?;
-        let _ = self.secrets.delete(&endpoint_account(id));
+        let account = endpoint_account(id);
+        let _ = self.secrets.delete(&account);
+        self.remember_secret(&account, None);
         if let Ok(mut health) = self.endpoint_health.lock() {
             health.remove(id);
         }
@@ -181,6 +230,14 @@ impl Engine {
             self.secrets.set(&account, secret)
         };
         result.map_err(CoreError::Message)?;
+        self.remember_secret(
+            &account,
+            if secret.is_empty() {
+                None
+            } else {
+                Some(secret.to_string())
+            },
+        );
         let mut next = self.settings.clone();
         self.apply_primary_fields(&mut next, &endpoint);
         self.save_settings(next)?;
@@ -194,7 +251,35 @@ impl Engine {
         Ok(self.endpoint_view(&stored))
     }
 
-    pub fn test_endpoint(&self, id: &str) -> Result<EndpointView, CoreError> {
+    /// Accounts the page has not read yet, and primary endpoints whose health is stale.
+    /// Neither the keychain nor the network is touched here.
+    pub fn endpoint_followup(&self) -> (Vec<String>, Vec<String>) {
+        let mut accounts = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut push = |account: String| {
+            if seen.insert(account.clone()) && self.peek_secret(&account).is_none() {
+                accounts.push(account);
+            }
+        };
+        for endpoint in &self.settings.endpoints {
+            push(endpoint_account(&endpoint.id));
+            if endpoint.service == "llm" {
+                push(LLM_KEY_ACCOUNT.to_string());
+            } else {
+                push(ASR_KEY_ACCOUNT.to_string());
+            }
+        }
+        let probes = self
+            .settings
+            .endpoints
+            .iter()
+            .filter(|endpoint| endpoint.primary && !self.health_is_fresh(&endpoint.id))
+            .map(|endpoint| endpoint.id.clone())
+            .collect();
+        (accounts, probes)
+    }
+
+    pub fn probe_job(&self, id: &str) -> Result<EndpointProbe, CoreError> {
         let endpoint = self
             .settings
             .endpoints
@@ -203,27 +288,33 @@ impl Engine {
             .cloned()
             .ok_or_else(|| CoreError::NotFound(id.to_string()))?;
         let secret = self.endpoint_secret(&endpoint);
-        let report = if endpoint.service == "llm" {
-            self.backends.test_llm_connection(
-                &endpoint.base_url,
-                secret.as_deref(),
-                &endpoint.remote_model,
-            )
-        } else {
-            let kind = if endpoint.kind == "cloud" {
+        Ok(EndpointProbe {
+            id: endpoint.id,
+            llm: endpoint.service == "llm",
+            kind: if endpoint.kind == "cloud" {
                 BackendKind::CloudOpenai
             } else {
                 BackendKind::LanServer
-            };
-            let allow = endpoint.kind != "cloud" || self.settings.allow_cloud_audio_upload;
-            self.backends.test_connection(
-                kind,
-                &endpoint.base_url,
-                secret.as_deref(),
-                &endpoint.remote_model,
-                allow,
-            )
-        };
+            },
+            base_url: endpoint.base_url,
+            secret,
+            remote_model: endpoint.remote_model,
+            allow_cloud: endpoint.kind != "cloud" || self.settings.allow_cloud_audio_upload,
+        })
+    }
+
+    pub fn store_probe(
+        &self,
+        id: &str,
+        report: &smartvoice_backend::TestReport,
+    ) -> Result<EndpointView, CoreError> {
+        let endpoint = self
+            .settings
+            .endpoints
+            .iter()
+            .find(|ep| ep.id == id)
+            .cloned()
+            .ok_or_else(|| CoreError::NotFound(id.to_string()))?;
         let error = if report.ok {
             None
         } else {
@@ -235,20 +326,32 @@ impl Engine {
                     .unwrap_or_else(|| "连接失败".into()),
             )
         };
-        let text = format!("{} {}", local_hm(), if report.ok { "正常" } else { "失败" });
         if let Ok(mut health) = self.endpoint_health.lock() {
             health.insert(
                 id.to_string(),
                 EndpointHealth {
                     latency_ms: if report.ok { Some(report.rtt_ms) } else { None },
                     checked_at: now_secs(),
-                    error: error.clone(),
-                    text: text.clone(),
+                    error,
+                    text: format!("{} {}", local_hm(), if report.ok { "正常" } else { "失败" }),
                 },
             );
         }
-        let _ = (error, text);
         Ok(self.endpoint_view(&endpoint))
+    }
+
+    pub fn test_endpoint(&self, id: &str) -> Result<EndpointView, CoreError> {
+        let job = self.probe_job(id)?;
+        let report = smartvoice_backend::BackendManager::probe_saved(
+            job.llm,
+            job.kind,
+            &job.base_url,
+            job.secret.as_deref(),
+            &job.remote_model,
+            job.allow_cloud,
+            Duration::from_secs(2),
+        );
+        self.store_probe(id, &report)
     }
 
     pub fn start_model(&mut self, id: &str) -> Result<(), CoreError> {
@@ -341,32 +444,88 @@ impl Engine {
         self.save_settings(next)
     }
 
+    fn model_is_running(&self, spec: &ModelSpec) -> bool {
+        let Some(service) = model_service(spec) else {
+            return false;
+        };
+        if spec.planned {
+            return false;
+        }
+        let rows = self.backends.statuses(None);
+        let hot = |role: Role| {
+            rows.iter().any(|row| {
+                row.role == role && matches!(row.state, BackendState::Ready | BackendState::Loading)
+            })
+        };
+        match service {
+            "asr" => {
+                self.settings.asr_enabled
+                    && self.settings.model_id == spec.id
+                    && self.settings.asr_backend == "whisper_inproc"
+                    && hot(Role::Asr)
+            }
+            "llm" => {
+                self.settings.llm_enabled && self.settings.llm_model == spec.id && hot(Role::Llm)
+            }
+            _ => false,
+        }
+    }
+
+    pub fn note_verified(&self, id: &str, ok: bool) {
+        if let Ok(mut verified) = self.verified_ids.lock() {
+            if ok {
+                verified.insert(id.to_string());
+            } else {
+                verified.remove(id);
+            }
+        }
+    }
+
+    /// Locate the file without hashing. The caller hashes outside the engine lock.
+    pub fn verify_target(&self, id: &str) -> Result<VerifyTarget, CoreError> {
+        let spec = require_spec(id)?;
+        let search = self.model_search();
+        let Some((path, source)) = file_present(&spec, &search) else {
+            self.note_verified(id, false);
+            return Err(CoreError::Message("模型文件不在本机".into()));
+        };
+        Ok(VerifyTarget {
+            id: id.to_string(),
+            path,
+            spec,
+            source,
+        })
+    }
+
+    pub fn mark_verified(&self, id: &str) {
+        self.note_verified(id, true);
+    }
+
     pub fn delete_model_file(&mut self, id: &str) -> Result<(), CoreError> {
         let spec = require_spec(id)?;
-        if self.row_running(&spec) {
+        if self.model_is_running(&spec) {
             return Err(CoreError::Message("请先停止这个模型".into()));
         }
         let search = self.model_search();
-        let status = status_for(id, &search)?;
-        if status.present {
-            std::fs::remove_file(&status.path)
-                .map_err(|err| CoreError::Message(err.to_string()))?;
+        if let Some((path, _)) = file_present(&spec, &search) {
+            std::fs::remove_file(&path).map_err(|err| CoreError::Message(err.to_string()))?;
+            let part = partial_path(&path);
+            if part.exists() {
+                let _ = std::fs::remove_file(part);
+            }
         }
-        let part = status.with_extension_part();
-        if part.exists() {
-            let _ = std::fs::remove_file(part);
+        if let Ok(mut verified) = self.verified_ids.lock() {
+            verified.remove(id);
         }
         Ok(())
     }
 
     pub fn verify_model(&self, id: &str) -> Result<smartvoice_asr::ModelStatus, CoreError> {
-        let spec = require_spec(id)?;
-        let search = self.model_search();
-        let Some((path, _)) = resolve_model(&spec, &search) else {
-            return Err(CoreError::Message("模型文件不在本机".into()));
-        };
-        check_existing(&path, &spec)?;
-        Ok(status_for(id, &search)?)
+        let target = self.verify_target(id)?;
+        let hashed = check_existing(&target.path, &target.spec);
+        self.note_verified(id, hashed.is_ok());
+        hashed.map_err(CoreError::from)?;
+        Ok(status_from_target(target))
     }
 
     pub fn spawn_download(
@@ -432,89 +591,9 @@ impl Engine {
         Ok(())
     }
 
-    fn catalog_row(
-        &self,
-        spec: ModelSpec,
-        service: String,
-        snaps: &BTreeMap<String, DownloadSnap>,
-    ) -> CatalogModel {
-        let search = self.model_search();
-        let status = status_for(&spec.id, &search).ok();
-        let present = status.as_ref().is_some_and(|row| row.present);
-        let verified = status.as_ref().is_some_and(|row| row.verified);
-        let snap = snaps.get(&spec.id);
-        let lang = spec
-            .lang_label
-            .clone()
-            .filter(|text| !text.is_empty())
-            .unwrap_or_else(|| {
-                spec.context_tokens
-                    .map(|tokens| format!("{}K 上下文", tokens / 1024))
-                    .unwrap_or_default()
-            });
-        let engine = spec
-            .engine
-            .clone()
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| spec.family.clone());
-        let display_name = display_name_of(&spec);
-        let is_default = (service == "asr" && self.settings.model_id == spec.id)
-            || (service == "llm" && self.settings.llm_model == spec.id);
-        let is_fallback = service == "asr" && self.settings.fallback_model == spec.id;
-        let running = self.row_running(&spec);
-        CatalogModel {
-            running,
-            is_default,
-            is_fallback,
-            id: spec.id,
-            display_name,
-            variant: spec.variant.unwrap_or_default(),
-            size_bytes: spec.size_bytes,
-            min_mem_gb: spec.min_mem_gb,
-            lang_label: lang,
-            context_tokens: spec.context_tokens,
-            capabilities: spec.capabilities,
-            planned: spec.planned,
-            family: spec.family,
-            engine,
-            service,
-            present,
-            verified,
-            download_state: snap.map(|row| row.state.clone()),
-            download_bytes: snap.map(|row| row.bytes).unwrap_or(0),
-            download_total: snap.and_then(|row| row.total),
-            download_bps: snap.map(|row| row.bps).unwrap_or(0),
-            download_error: snap.and_then(|row| row.error.clone()),
-        }
-    }
-
-    fn row_running(&self, spec: &ModelSpec) -> bool {
-        if spec.planned {
-            return false;
-        }
-        let rows = self.backends.statuses(None);
-        let hot = |role: Role| {
-            rows.iter().any(|row| {
-                row.role == role && matches!(row.state, BackendState::Ready | BackendState::Loading)
-            })
-        };
-        match model_service(spec) {
-            Some("asr") => {
-                self.settings.asr_enabled
-                    && self.settings.model_id == spec.id
-                    && self.settings.asr_backend == "whisper_inproc"
-                    && hot(Role::Asr)
-            }
-            Some("llm") => {
-                self.settings.llm_enabled && self.settings.llm_model == spec.id && hot(Role::Llm)
-            }
-            _ => false,
-        }
-    }
-
     fn require_present(&self, id: &str) -> Result<(), CoreError> {
-        let status = status_for(id, &self.model_search())?;
-        if status.present {
+        let spec = require_spec(id)?;
+        if file_present(&spec, &self.model_search()).is_some() {
             Ok(())
         } else {
             Err(CoreError::Message("请先下载这个模型".into()))
@@ -522,35 +601,69 @@ impl Engine {
     }
 
     fn endpoint_secret(&self, endpoint: &StoredEndpoint) -> Option<String> {
-        self.secrets
-            .get(&endpoint_account(&endpoint.id))
+        let account = endpoint_account(&endpoint.id);
+        if let Some(value) = self.load_secret(&account) {
+            return Some(value);
+        }
+        let role = if endpoint.service == "llm" {
+            LLM_KEY_ACCOUNT
+        } else {
+            ASR_KEY_ACCOUNT
+        };
+        let matches = if endpoint.service == "llm" {
+            endpoint.base_url == self.settings.llm_base_url
+        } else {
+            endpoint.base_url == self.settings.asr_endpoint
+        };
+        if !matches {
+            return None;
+        }
+        self.load_secret(role)
+    }
+
+    /// `(known, secret)`. Unknown means the keychain has not been consulted yet.
+    fn peek_endpoint_secret(&self, endpoint: &StoredEndpoint) -> (bool, Option<String>) {
+        let account = endpoint_account(&endpoint.id);
+        if let Some(value) = self.peek_secret(&account) {
+            if value.is_some() {
+                return (true, value);
+            }
+        } else {
+            return (false, None);
+        }
+        let role = if endpoint.service == "llm" {
+            LLM_KEY_ACCOUNT
+        } else {
+            ASR_KEY_ACCOUNT
+        };
+        let matches = if endpoint.service == "llm" {
+            endpoint.base_url == self.settings.llm_base_url
+        } else {
+            endpoint.base_url == self.settings.asr_endpoint
+        };
+        if !matches {
+            return (true, None);
+        }
+        match self.peek_secret(role) {
+            Some(value) => (true, value),
+            None => (false, None),
+        }
+    }
+
+    fn health_is_fresh(&self, id: &str) -> bool {
+        self.endpoint_health
+            .lock()
             .ok()
-            .flatten()
-            .filter(|value| !value.is_empty())
-            .or_else(|| {
-                let account = if endpoint.service == "llm" {
-                    LLM_KEY_ACCOUNT
-                } else {
-                    ASR_KEY_ACCOUNT
-                };
-                let matches = if endpoint.service == "llm" {
-                    endpoint.base_url == self.settings.llm_base_url
-                } else {
-                    endpoint.base_url == self.settings.asr_endpoint
-                };
-                if !matches {
-                    return None;
-                }
-                self.secrets
-                    .get(account)
-                    .ok()
-                    .flatten()
-                    .filter(|value| !value.is_empty())
+            .and_then(|guard| {
+                guard
+                    .get(id)
+                    .map(|row| now_secs().saturating_sub(row.checked_at) < 30)
             })
+            .unwrap_or(false)
     }
 
     fn endpoint_view(&self, endpoint: &StoredEndpoint) -> EndpointView {
-        let secret = self.endpoint_secret(endpoint);
+        let (secret_known, secret) = self.peek_endpoint_secret(endpoint);
         let health = self
             .endpoint_health
             .lock()
@@ -567,6 +680,7 @@ impl Engine {
             primary: endpoint.primary,
             secret_set: secret.is_some(),
             secret_hint: secret.as_deref().map(secret_hint),
+            secret_known,
             latency_ms: health.as_ref().and_then(|row| row.latency_ms),
             last_check_at: health.as_ref().map(|row| row.checked_at),
             last_error: health.as_ref().and_then(|row| row.error.clone()),
@@ -620,6 +734,104 @@ impl Engine {
             })
             .unwrap_or_default()
     }
+}
+
+#[derive(Clone)]
+pub struct VerifyTarget {
+    pub id: String,
+    pub path: std::path::PathBuf,
+    pub spec: ModelSpec,
+    pub source: smartvoice_asr::ModelSource,
+}
+
+fn status_from_target(target: VerifyTarget) -> smartvoice_asr::ModelStatus {
+    let filename = target
+        .spec
+        .filename
+        .clone()
+        .unwrap_or_else(|| format!("{}.bin", target.id));
+    smartvoice_asr::ModelStatus {
+        id: target.id,
+        path: target.path,
+        present: true,
+        verified: true,
+        filename,
+        source: target.source,
+    }
+}
+
+pub fn build_catalog(query: CatalogQuery) -> Vec<CatalogModel> {
+    catalog_specs()
+        .into_iter()
+        .filter_map(|spec| {
+            let service = model_service(&spec)?.to_string();
+            Some(catalog_row(spec, service, &query))
+        })
+        .collect()
+}
+
+fn catalog_row(spec: ModelSpec, service: String, query: &CatalogQuery) -> CatalogModel {
+    let present = file_present(&spec, &query.search).is_some();
+    let verified = present && query.verified.contains(&spec.id);
+    let snap = query.snaps.get(&spec.id);
+    let lang = spec
+        .lang_label
+        .clone()
+        .filter(|text| !text.is_empty())
+        .unwrap_or_else(|| {
+            spec.context_tokens
+                .map(|tokens| format!("{}K 上下文", tokens / 1024))
+                .unwrap_or_default()
+        });
+    let engine = spec
+        .engine
+        .clone()
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| spec.family.clone());
+    let display_name = display_name_of(&spec);
+    let running = !spec.planned
+        && match service.as_str() {
+            "asr" => {
+                query.asr_enabled && query.asr_model == spec.id && query.asr_local && query.asr_hot
+            }
+            "llm" => query.llm_enabled && query.llm_model == spec.id && query.llm_hot,
+            _ => false,
+        };
+    let is_default = (service == "asr" && query.asr_model == spec.id)
+        || (service == "llm" && query.llm_model == spec.id);
+    let is_fallback = service == "asr" && query.fallback_model == spec.id;
+    CatalogModel {
+        running,
+        is_default,
+        is_fallback,
+        id: spec.id,
+        display_name,
+        variant: spec.variant.unwrap_or_default(),
+        size_bytes: spec.size_bytes,
+        min_mem_gb: spec.min_mem_gb,
+        lang_label: lang,
+        context_tokens: spec.context_tokens,
+        capabilities: spec.capabilities,
+        planned: spec.planned,
+        family: spec.family,
+        engine,
+        service,
+        present,
+        verified,
+        download_state: snap.map(|row| row.state.clone()),
+        download_bytes: snap.map(|row| row.bytes).unwrap_or(0),
+        download_total: snap.and_then(|row| row.total),
+        download_bps: snap.map(|row| row.bps).unwrap_or(0),
+        download_error: snap.and_then(|row| row.error.clone()),
+    }
+}
+
+fn partial_path(path: &std::path::Path) -> std::path::PathBuf {
+    let name = path
+        .file_name()
+        .map(|item| format!("{}.part", item.to_string_lossy()))
+        .unwrap_or_else(|| "model.bin.part".into());
+    path.with_file_name(name)
 }
 
 fn require_spec(id: &str) -> Result<ModelSpec, CoreError> {
@@ -690,21 +902,6 @@ fn normalize_endpoint(endpoint: &mut StoredEndpoint) -> Result<(), CoreError> {
         return Err(CoreError::Message("请填写远端模型名".into()));
     }
     Ok(())
-}
-
-trait PartPath {
-    fn with_extension_part(&self) -> std::path::PathBuf;
-}
-
-impl PartPath for smartvoice_asr::ModelStatus {
-    fn with_extension_part(&self) -> std::path::PathBuf {
-        let name = self
-            .path
-            .file_name()
-            .map(|n| format!("{}.part", n.to_string_lossy()))
-            .unwrap_or_else(|| "model.bin.part".into());
-        self.path.with_file_name(name)
-    }
 }
 
 fn run_download(

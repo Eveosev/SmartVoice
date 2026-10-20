@@ -205,6 +205,24 @@ pub fn resolve_model(spec: &ModelSpec, search: &ModelSearch) -> Option<(PathBuf,
     None
 }
 
+/// Non-empty file in the search path. Does not hash. The models page uses this
+/// for the grid; [`check_existing`] runs only when the user clicks verify.
+pub fn file_present(spec: &ModelSpec, search: &ModelSearch) -> Option<(PathBuf, ModelSource)> {
+    for (source, dir) in search.candidates() {
+        let path = model_path(spec, &dir);
+        if non_empty_file(&path) {
+            return Some((path, source));
+        }
+    }
+    None
+}
+
+fn non_empty_file(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .map(|meta| meta.is_file() && meta.len() > 0)
+        .unwrap_or(false)
+}
+
 fn part_path(dest: &Path) -> PathBuf {
     let name = dest
         .file_name()
@@ -554,6 +572,24 @@ mod tests {
             s.settings_dir.as_deref(),
             Some(Path::new("/configured/models"))
         );
+    }
+
+    #[test]
+    fn present_file_does_not_require_a_matching_hash() {
+        let root = scratch();
+        let platform = root.join("p");
+        let xdg = root.join("x");
+        let path = write(&platform, "big.bin", b"not-the-official-bytes");
+        let spec = spec(
+            "big.bin",
+            Some("0123456789abcdef0123456789abcdef01234567"),
+            None,
+            None,
+        );
+        let search = search(None, None, &platform, &xdg);
+        assert!(check_existing(&path, &spec).is_err());
+        assert!(resolve_model(&spec, &search).is_none());
+        assert!(file_present(&spec, &search).is_some());
     }
 
     #[test]

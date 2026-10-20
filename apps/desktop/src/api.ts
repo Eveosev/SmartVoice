@@ -77,6 +77,8 @@ export type StoredEndpoint = {
 export type EndpointView = StoredEndpoint & {
   secret_set: boolean;
   secret_hint: string | null;
+  /** False while the keychain read is still in the background. Missing means known. */
+  secret_known: boolean;
   latency_ms: number | null;
   last_check_at: number | null;
   last_error: string | null;
@@ -471,6 +473,7 @@ export function normalizeEndpoints(raw: unknown): EndpointView[] {
         primary: asBool(row.primary),
         secret_set: asBool(row.secret_set),
         secret_hint: typeof row.secret_hint === "string" && row.secret_hint.trim() ? row.secret_hint : null,
+        secret_known: row.secret_known !== false,
         latency_ms: asNum(row.latency_ms),
         last_check_at: asNum(row.last_check_at),
         last_error: typeof row.last_error === "string" && row.last_error.trim() ? row.last_error : null,
@@ -608,6 +611,19 @@ export type BackendStatus = {
   updated_at: string;
   seq: number;
 };
+
+export async function listenEndpoints(cb: (rows: EndpointView[]) => void): Promise<() => void> {
+  try {
+    if (typeof window !== "undefined" && window.__SV_MOCK_INVOKE__) return () => {};
+    const { listen } = await import("@tauri-apps/api/event");
+    const un = await listen<unknown>("endpoints-updated", (event) => cb(normalizeEndpoints(event.payload)));
+    return () => {
+      un();
+    };
+  } catch {
+    return () => {};
+  }
+}
 
 export async function listenModelDownload(cb: (snap: DownloadSnap) => void): Promise<() => void> {
   try {

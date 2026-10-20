@@ -1062,50 +1062,86 @@ impl BackendManager {
         model: &str,
         allow_cloud: bool,
     ) -> TestReport {
-        let has_token = api_key.is_some_and(|key| !key.is_empty())
-            || self
-                .lock()
-                .asr_api_key
-                .as_deref()
-                .is_some_and(|key| !key.is_empty());
         let key = api_key
             .filter(|key| !key.is_empty())
             .map(str::to_string)
             .or_else(|| self.lock().asr_api_key.clone());
+        probe_remote(
+            false,
+            kind,
+            endpoint,
+            key.as_deref(),
+            model,
+            allow_cloud,
+            Duration::from_secs(5),
+        )
+    }
+
+    /// Saved-endpoint probe used by the models page. Caller supplies the secret.
+    pub fn probe_saved(
+        llm: bool,
+        kind: BackendKind,
+        endpoint: &str,
+        api_key: Option<&str>,
+        model: &str,
+        allow_cloud: bool,
+        timeout: Duration,
+    ) -> TestReport {
+        probe_remote(llm, kind, endpoint, api_key, model, allow_cloud, timeout)
+    }
+}
+
+fn probe_remote(
+    llm: bool,
+    kind: BackendKind,
+    endpoint: &str,
+    api_key: Option<&str>,
+    model: &str,
+    allow_cloud: bool,
+    timeout: Duration,
+) -> TestReport {
+    let has_token = api_key.is_some_and(|key| !key.is_empty());
+    if !llm {
         if let Err(info) = validate_asr_choice(kind, endpoint, has_token, allow_cloud) {
             return failed_report(info);
         }
-        if kind == BackendKind::WhisperInproc {
-            return TestReport {
-                ok: true,
-                steps: vec![TestStep {
-                    name: "本机模型".into(),
-                    ok: true,
-                    detail: model.to_string(),
-                }],
-                rtt_ms: 0,
-                error: None,
-            };
-        }
-        match OpenAiCompatClient::new(ClientConfig {
-            endpoint: endpoint.to_string(),
-            model: model.to_string(),
-            api_key: key,
-            timeout: Duration::from_secs(5),
-            temperature: self.lock().llm_temperature,
-            name: kind.display_name().into(),
-        }) {
-            Ok(client) => {
-                if kind == BackendKind::Ollama {
-                    client.test_llm(Duration::from_secs(5))
-                } else {
-                    client.test_asr(Duration::from_secs(5))
-                }
-            }
-            Err(info) => failed_report(info),
-        }
     }
+    if kind == BackendKind::WhisperInproc {
+        return TestReport {
+            ok: true,
+            steps: vec![TestStep {
+                name: "本机模型".into(),
+                ok: true,
+                detail: model.to_string(),
+            }],
+            rtt_ms: 0,
+            error: None,
+        };
+    }
+    match OpenAiCompatClient::new(ClientConfig {
+        endpoint: endpoint.to_string(),
+        model: model.to_string(),
+        api_key: api_key.filter(|key| !key.is_empty()).map(str::to_string),
+        timeout,
+        temperature: 0.0,
+        name: if llm {
+            "润色".into()
+        } else {
+            kind.display_name().into()
+        },
+    }) {
+        Ok(client) => {
+            if llm || kind == BackendKind::Ollama {
+                client.test_llm(timeout)
+            } else {
+                client.test_asr(timeout)
+            }
+        }
+        Err(info) => failed_report(info),
+    }
+}
 
+impl BackendManager {
     pub fn test_llm_connection(
         &self,
         endpoint: &str,

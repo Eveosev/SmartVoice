@@ -15,28 +15,54 @@ pub fn detect_hardware() -> HardwareInfo {
     }
 }
 
+struct FixedHost {
+    chip: String,
+    mem_bytes: Option<u64>,
+    accel: String,
+    arch: String,
+    os: String,
+    apple_silicon: bool,
+}
+
+/// Chip, total memory, and accelerator do not change while the process lives.
+fn fixed_host() -> &'static FixedHost {
+    use std::sync::OnceLock;
+    static HOST: OnceLock<FixedHost> = OnceLock::new();
+    HOST.get_or_init(|| {
+        let hw = detect_hardware();
+        let accel = if hw.apple_silicon {
+            "Metal".to_string()
+        } else if Path::new("/dev/nvidia0").exists()
+            || std::env::var("CUDA_VISIBLE_DEVICES")
+                .ok()
+                .is_some_and(|value| !value.trim().is_empty())
+        {
+            "CUDA".to_string()
+        } else {
+            "CPU".to_string()
+        };
+        FixedHost {
+            chip: chip_name(),
+            mem_bytes: hw.mem_bytes,
+            accel,
+            arch: hw.arch,
+            os: hw.os,
+            apple_silicon: hw.apple_silicon,
+        }
+    })
+}
+
 pub fn host_info(models_dir: &Path) -> HostInfo {
-    let hw = detect_hardware();
-    let accel = if hw.apple_silicon {
-        "Metal".to_string()
-    } else if Path::new("/dev/nvidia0").exists()
-        || std::env::var("CUDA_VISIBLE_DEVICES")
-            .ok()
-            .is_some_and(|value| !value.trim().is_empty())
-    {
-        "CUDA".to_string()
-    } else {
-        "CPU".to_string()
-    };
+    let fixed = fixed_host();
     HostInfo {
-        chip: chip_name(),
-        mem_bytes: hw.mem_bytes,
+        chip: fixed.chip.clone(),
+        mem_bytes: fixed.mem_bytes,
         free_disk_bytes: free_disk_bytes(models_dir),
-        accel,
+        accel: fixed.accel.clone(),
         models_dir: models_dir.display().to_string(),
-        arch: hw.arch,
-        os: hw.os,
-        apple_silicon: hw.apple_silicon,
+        arch: fixed.arch.clone(),
+        os: fixed.os.clone(),
+        apple_silicon: fixed.apple_silicon,
     }
 }
 
@@ -66,23 +92,47 @@ pub fn parse_cpuinfo_model(text: &str) -> Option<String> {
     None
 }
 
-fn free_disk_bytes(path: &Path) -> Option<u64> {
-    let target = if path.exists() {
-        path.to_path_buf()
+fn existing_ancestor(path: &Path) -> std::path::PathBuf {
+    let mut target = path.to_path_buf();
+    while !target.as_os_str().is_empty() && !target.exists() {
+        if !target.pop() {
+            break;
+        }
+    }
+    if target.as_os_str().is_empty() {
+        std::path::PathBuf::from(".")
     } else {
-        path.parent().unwrap_or(Path::new(".")).to_path_buf()
-    };
-    let output = std::process::Command::new("df")
-        .args(["-Pk", &target.display().to_string()])
-        .output()
-        .ok()?;
-    if !output.status.success() {
+        target
+    }
+}
+
+/// Available bytes via `statvfs`. This is one syscall, not a `df` process.
+#[cfg(unix)]
+fn free_disk_bytes(path: &Path) -> Option<u64> {
+    let target = existing_ancestor(path);
+    let text = target.to_string_lossy();
+    let c_path = std::ffi::CString::new(text.as_bytes()).ok()?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) } != 0 {
         return None;
     }
-    parse_df_available_bytes(&String::from_utf8_lossy(&output.stdout))
+    let frsize = blocks_to_u64(stat.f_frsize)?;
+    let avail = blocks_to_u64(stat.f_bavail)?;
+    Some(avail.saturating_mul(frsize))
+}
+
+/// `statvfs` field widths differ by OS. Widen first so the conversion stays portable.
+fn blocks_to_u64(value: impl Into<u128>) -> Option<u64> {
+    u64::try_from(value.into()).ok()
+}
+
+#[cfg(not(unix))]
+fn free_disk_bytes(_path: &Path) -> Option<u64> {
+    None
 }
 
 /// `df -Pk` available column, converted from 1 KiB blocks to bytes.
+#[cfg(test)]
 pub fn parse_df_available_bytes(text: &str) -> Option<u64> {
     let line = text.lines().nth(1)?;
     let cols: Vec<&str> = line.split_whitespace().collect();
