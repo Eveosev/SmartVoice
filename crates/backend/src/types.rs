@@ -262,6 +262,19 @@ pub struct HardwareInfo {
     pub mem_bytes: Option<u64>,
 }
 
+/// What the models page shows in the service column. Secrets are not included.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HostInfo {
+    pub chip: String,
+    pub mem_bytes: Option<u64>,
+    pub free_disk_bytes: Option<u64>,
+    pub accel: String,
+    pub models_dir: String,
+    pub arch: String,
+    pub os: String,
+    pub apple_silicon: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

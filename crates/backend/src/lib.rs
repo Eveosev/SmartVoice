@@ -30,7 +30,7 @@ pub use error::{
     auth_info, connect_info, describe, info_for_asr, redact_secrets, BackendError,
     BackendErrorInfo, ErrorCode, UserAction,
 };
-pub use hardware::detect_hardware;
+pub use hardware::{detect_hardware, host_info};
 pub use health::{CacheRead, HealthCache, ProgressThrottle, STATUS_PROGRESS_MIN_GAP};
 pub use manager::{
     BackendConfig, BackendManager, BackendProfile, DictateReport, FallbackEffects, SettingsPatch,
@@ -39,8 +39,8 @@ pub use manager::{
 pub use openai_http::{ClientConfig, OpenAiCompatClient};
 pub use runtime::block_on;
 pub use secrets::{
-    MemorySecretStore, OsSecretStore, SecretStore, ASR_KEY_ACCOUNT, KEYCHAIN_SERVICE,
-    LLM_KEY_ACCOUNT,
+    endpoint_account, secret_hint, MemorySecretStore, OsSecretStore, SecretStore, ASR_KEY_ACCOUNT,
+    KEYCHAIN_SERVICE, LLM_KEY_ACCOUNT,
 };
 pub use select::{select_backends, SelectedBackends};
 pub use state::{

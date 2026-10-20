@@ -57,6 +57,7 @@
   --amber: #d97706;
   --amber-soft: #fcefd3;
   --success: #4d7c0f;
+  --success-soft: #e6f0d5;
   --danger: #b91c1c;
   --danger-soft: #fbe2dd;
   --info: #2563eb;
@@ -87,6 +88,7 @@
   --amber: #d97706;
   --amber-soft: #fcefd3;
   --success: #4d7c0f;
+  --success-soft: #e6f0d5;
   --danger: #b91c1c;
   --danger-soft: #fbe2dd;
   --info: #2563eb;
@@ -117,6 +119,7 @@
     --amber: #e0b44e;
     --amber-soft: #3a3018;
     --success: #7cb342;
+    --success-soft: #22301a;
     --danger: #e85d4c;
     --danger-soft: #3b1d1a;
     --info: #6fa8dc;
@@ -147,6 +150,7 @@
   --amber: #e0b44e;
   --amber-soft: #3a3018;
   --success: #7cb342;
+  --success-soft: #22301a;
   --danger: #e85d4c;
   --danger-soft: #3b1d1a;
   --info: #6fa8dc;

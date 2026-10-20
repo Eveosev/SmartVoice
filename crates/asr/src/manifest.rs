@@ -28,6 +28,29 @@ pub struct ModelSpec {
     pub is_default: bool,
     #[serde(default)]
     pub notes: Option<String>,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub variant: Option<String>,
+    #[serde(default)]
+    pub min_mem_gb: Option<f32>,
+    /// Short language or context line shown on the model card.
+    #[serde(default)]
+    pub lang_label: Option<String>,
+    #[serde(default)]
+    pub context_tokens: Option<u32>,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub planned: bool,
+    /// `asr` | `llm` | `tts`. When omitted, derived from `role`.
+    #[serde(default)]
+    pub service: Option<String>,
+    #[serde(default)]
+    pub engine: Option<String>,
+    /// Local model used when a remote endpoint is unreachable.
+    #[serde(default)]
+    pub fallback: bool,
 }
 
 pub fn load_manifest() -> ManifestFile {
@@ -48,4 +71,35 @@ pub fn listed_asr_models() -> Vec<ModelSpec> {
         .into_iter()
         .filter(|m| m.role == "asr" && m.family == "whisper.cpp" && m.url.is_some())
         .collect()
+}
+
+/// `asr`, `llm`, or `tts` when this row belongs on the models page.
+pub fn model_service(spec: &ModelSpec) -> Option<&'static str> {
+    let raw = spec.service.as_deref().unwrap_or(match spec.role.as_str() {
+        "polish" | "llm" => "llm",
+        "tts" => "tts",
+        "asr" => "asr",
+        _ => "",
+    });
+    match raw {
+        "asr" => Some("asr"),
+        "llm" => Some("llm"),
+        "tts" => Some("tts"),
+        _ => None,
+    }
+}
+
+pub fn catalog_specs() -> Vec<ModelSpec> {
+    load_manifest()
+        .models
+        .into_iter()
+        .filter(|spec| model_service(spec).is_some())
+        .collect()
+}
+
+pub fn display_name_of(spec: &ModelSpec) -> String {
+    spec.display_name
+        .clone()
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| spec.id.clone())
 }

@@ -126,8 +126,8 @@ function Frame() {
         </nav>
         <StatusFoot />
       </aside>
-      <main className="shell-main" data-page={app.page}>
-        {app.asrStatus?.state === "awaiting_fallback_confirm" ? (
+      <main className={app.page === "model" ? "shell-main is-flush" : "shell-main"} data-page={app.page}>
+        {app.page !== "model" && app.asrStatus?.state === "awaiting_fallback_confirm" ? (
           <FallbackCard
             showSettings
             busy={app.busy}

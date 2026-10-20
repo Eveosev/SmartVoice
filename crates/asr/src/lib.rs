@@ -8,10 +8,14 @@ mod manifest;
 mod whisper;
 
 pub use download::{
-    check_existing, default_models_dir, ensure_model, model_path, platform_cache_models_dir,
-    resolve_model, status_for, xdg_cache_models_dir, ModelSearch, ModelSource, ModelStatus,
+    check_existing, default_models_dir, ensure_model, file_present, model_path,
+    platform_cache_models_dir, pull_model, resolve_model, status_for, xdg_cache_models_dir,
+    DownloadTick, ModelSearch, ModelSource, ModelStatus,
 };
-pub use manifest::{default_model_id, find_model, listed_asr_models, ModelSpec, MANIFEST_TOML};
+pub use manifest::{
+    catalog_specs, default_model_id, display_name_of, find_model, listed_asr_models, model_service,
+    ModelSpec, MANIFEST_TOML,
+};
 pub use whisper::WhisperCppBackend;
 
 /// Default whisper language when settings omit a value.
@@ -172,6 +176,10 @@ pub enum AsrError {
     HashMismatch(String, String, String),
     #[error("download failed: {0}")]
     Download(String),
+    /// The caller asked to stop. The partial file is left in place; resuming
+    /// a transfer is not implemented.
+    #[error("download paused")]
+    Paused,
     #[error("inference failed: {0}")]
     Inference(String),
 }
