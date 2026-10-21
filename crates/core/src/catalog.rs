@@ -8,8 +8,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use smartvoice_asr::{
-    catalog_specs, check_existing, display_name_of, file_present, find_model, model_service,
-    pull_model, AsrError, DownloadTick, ModelSearch, ModelSpec,
+    catalog_specs, check_existing, clear_partial_downloads, describe_model, display_name_of,
+    file_present, find_model, list_custom_models, list_partial_downloads, model_service,
+    pull_model, remove_installed, AsrError, CustomKind, DownloadTick, ModelSearch, ModelSpec,
+    PartialDownload, SGLANG_OMNI_DIRECT_NOTE,
 };
 use smartvoice_backend::{
     endpoint_account, secret_hint, BackendKind, BackendState, Role, ASR_KEY_ACCOUNT,
@@ -67,6 +69,14 @@ pub struct CatalogModel {
     pub download_total: Option<u64>,
     pub download_bps: u64,
     pub download_error: Option<String>,
+    /// Installed file or directory. Empty when the model is not on disk.
+    pub located_path: String,
+    /// Folder name when the weights live in a directory. Empty for a flat file.
+    pub folder_name: String,
+    /// Empty, or the note that this directory is a sglang-omni `--model` path.
+    pub direct_note: String,
+    /// A child directory that is not in the catalog. Listed only.
+    pub custom: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -508,9 +518,9 @@ impl Engine {
         }
         let search = self.model_search();
         if let Some((path, _)) = file_present(&spec, &search) {
-            std::fs::remove_file(&path).map_err(|err| CoreError::Message(err.to_string()))?;
+            remove_installed(&path).map_err(CoreError::Message)?;
             let part = partial_path(&path);
-            if part.exists() {
+            if part.is_file() {
                 let _ = std::fs::remove_file(part);
             }
         }
@@ -589,6 +599,14 @@ impl Engine {
         }
         job.pause.store(true, Ordering::Relaxed);
         Ok(())
+    }
+
+    pub fn partial_downloads(&self) -> Vec<PartialDownload> {
+        list_partial_downloads(&self.model_search())
+    }
+
+    pub fn clear_partial_downloads(&self) -> Result<usize, CoreError> {
+        Ok(clear_partial_downloads(&self.model_search())?)
     }
 
     fn require_present(&self, id: &str) -> Result<(), CoreError> {
@@ -761,17 +779,36 @@ fn status_from_target(target: VerifyTarget) -> smartvoice_asr::ModelStatus {
 }
 
 pub fn build_catalog(query: CatalogQuery) -> Vec<CatalogModel> {
-    catalog_specs()
+    let mut rows: Vec<CatalogModel> = catalog_specs()
         .into_iter()
         .filter_map(|spec| {
             let service = model_service(&spec)?.to_string();
             Some(catalog_row(spec, service, &query))
         })
-        .collect()
+        .collect();
+    rows.extend(custom_rows(&query));
+    rows
 }
 
 fn catalog_row(spec: ModelSpec, service: String, query: &CatalogQuery) -> CatalogModel {
-    let present = file_present(&spec, &query.search).is_some();
+    let described = describe_model(&spec, &query.search);
+    let present = described.is_some();
+    let (located_path, folder_name, direct_note, disk_bytes) = match described {
+        Some((hit, _)) => {
+            let note = if hit.sglang_omni_direct {
+                SGLANG_OMNI_DIRECT_NOTE.to_string()
+            } else {
+                String::new()
+            };
+            (
+                hit.path.display().to_string(),
+                hit.folder_name,
+                note,
+                Some(hit.bytes),
+            )
+        }
+        None => (String::new(), String::new(), String::new(), None),
+    };
     let verified = present && query.verified.contains(&spec.id);
     let snap = query.snaps.get(&spec.id);
     let lang = spec
@@ -807,7 +844,7 @@ fn catalog_row(spec: ModelSpec, service: String, query: &CatalogQuery) -> Catalo
         id: spec.id,
         display_name,
         variant: spec.variant.unwrap_or_default(),
-        size_bytes: spec.size_bytes,
+        size_bytes: disk_bytes.filter(|bytes| *bytes > 0).or(spec.size_bytes),
         min_mem_gb: spec.min_mem_gb,
         lang_label: lang,
         context_tokens: spec.context_tokens,
@@ -823,7 +860,54 @@ fn catalog_row(spec: ModelSpec, service: String, query: &CatalogQuery) -> Catalo
         download_total: snap.and_then(|row| row.total),
         download_bps: snap.map(|row| row.bps).unwrap_or(0),
         download_error: snap.and_then(|row| row.error.clone()),
+        located_path,
+        folder_name,
+        direct_note,
+        custom: false,
     }
+}
+
+fn custom_rows(query: &CatalogQuery) -> Vec<CatalogModel> {
+    list_custom_models(&query.search)
+        .into_iter()
+        .map(|item| {
+            let kind = match item.kind {
+                CustomKind::Whisper => "Whisper",
+                CustomKind::HuggingFace => "Hugging Face",
+            };
+            CatalogModel {
+                id: format!("local:{}", item.folder_name),
+                service: "asr".into(),
+                display_name: item.folder_name.clone(),
+                variant: "本地".into(),
+                size_bytes: Some(item.bytes).filter(|bytes| *bytes > 0),
+                min_mem_gb: None,
+                lang_label: format!("本地自定义模型 · {kind}"),
+                context_tokens: None,
+                capabilities: Vec::new(),
+                planned: false,
+                family: kind.to_string(),
+                engine: match item.kind {
+                    CustomKind::Whisper => "whisper.cpp".into(),
+                    CustomKind::HuggingFace => "huggingface".into(),
+                },
+                is_default: false,
+                is_fallback: false,
+                present: true,
+                verified: false,
+                running: false,
+                download_state: None,
+                download_bytes: 0,
+                download_total: None,
+                download_bps: 0,
+                download_error: None,
+                located_path: item.path.display().to_string(),
+                folder_name: item.folder_name,
+                direct_note: String::new(),
+                custom: true,
+            }
+        })
+        .collect()
 }
 
 fn partial_path(path: &std::path::Path) -> std::path::PathBuf {

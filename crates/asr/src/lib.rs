@@ -4,17 +4,22 @@
 //! Optional path: omni model via a local OpenAI-compatible server.
 
 mod download;
+mod layout;
 mod manifest;
 mod whisper;
 
 pub use download::{
-    check_existing, default_models_dir, ensure_model, file_present, model_path,
+    check_existing, clear_partial_downloads, default_models_dir, describe_model, ensure_model,
+    file_present, list_custom_models, list_partial_downloads, model_path,
     platform_cache_models_dir, pull_model, resolve_model, status_for, xdg_cache_models_dir,
     DownloadTick, ModelSearch, ModelSource, ModelStatus,
 };
+pub use layout::{
+    remove_installed, CustomKind, CustomModel, ModelHit, PartialDownload, SGLANG_OMNI_DIRECT_NOTE,
+};
 pub use manifest::{
-    catalog_specs, default_model_id, display_name_of, find_model, listed_asr_models, model_service,
-    ModelSpec, MANIFEST_TOML,
+    catalog_specs, default_model_id, display_name_of, find_model, is_directory_model,
+    listed_asr_models, model_dir_name, model_service, ModelSpec, MANIFEST_TOML,
 };
 pub use whisper::WhisperCppBackend;
 

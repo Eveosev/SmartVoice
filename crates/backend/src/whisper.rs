@@ -7,7 +7,7 @@ use std::time::Instant;
 use async_trait::async_trait;
 
 use smartvoice_asr::{
-    find_model, model_path, AsrBackend as LegacyAsr, AsrError, ModelSearch, WhisperCppBackend,
+    file_present, find_model, AsrBackend as LegacyAsr, AsrError, ModelSearch, WhisperCppBackend,
 };
 use smartvoice_audio::AudioChunk;
 
@@ -30,13 +30,7 @@ pub fn whisper_caps() -> AsrCaps {
 /// size / sha checks and the download fallback.
 pub fn first_present_ggml(model_id: &str, search: &ModelSearch) -> Option<PathBuf> {
     let spec = find_model(model_id)?;
-    for (_, dir) in search.candidates() {
-        let path = model_path(&spec, &dir);
-        if non_empty_file(&path) {
-            return Some(path);
-        }
-    }
-    None
+    file_present(&spec, search).map(|(path, _)| path)
 }
 
 pub fn ggml_present(model_id: &str, search: &ModelSearch) -> bool {
@@ -191,6 +185,14 @@ mod tests {
         }
     }
 
+    fn place_model(dir: &Path, bytes: &[u8]) -> PathBuf {
+        let folder = dir.join("whisper-base");
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("ggml-base.bin");
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
     fn write(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
         std::fs::create_dir_all(dir).unwrap();
         let path = dir.join(name);
@@ -222,35 +224,30 @@ mod tests {
             ]
         );
 
-        write(search.env_dir.as_ref().unwrap(), "ggml-base.bin", b"");
-        let settings = write(
-            search.settings_dir.as_ref().unwrap(),
+        write(
+            search.env_dir.as_ref().unwrap(),
             "ggml-base.bin",
-            b"ok",
+            b"loose-env",
         );
-        assert_eq!(
-            first_present_ggml("whisper-base", &search).as_deref(),
-            Some(settings.as_path())
-        );
+        place_model(search.env_dir.as_ref().unwrap(), b"");
+        place_model(search.settings_dir.as_ref().unwrap(), b"ok");
+        let found = first_present_ggml("whisper-base", &search).unwrap();
+        assert_eq!(std::fs::read(&found).unwrap(), b"ok");
+        assert!(found.ends_with("whisper-base/ggml-base.bin"));
+        assert!(found.starts_with(search.settings_dir.as_ref().unwrap()));
 
         std::fs::remove_dir_all(&root).unwrap();
         let search = search_at(&root);
-        write(&search.platform_dir, "ggml-base.bin", b"");
-        let xdg = write(&search.xdg_dir, "ggml-base.bin", b"cached");
-        assert_eq!(
-            first_present_ggml("whisper-base", &search).as_deref(),
-            Some(xdg.as_path())
-        );
+        place_model(&search.platform_dir, b"");
+        place_model(&search.xdg_dir, b"cached");
+        let found = first_present_ggml("whisper-base", &search).unwrap();
+        assert_eq!(std::fs::read(&found).unwrap(), b"cached");
+        assert!(found.starts_with(&search.xdg_dir));
 
-        let env = write(
-            search.env_dir.as_ref().unwrap(),
-            "ggml-base.bin",
-            b"from-env",
-        );
-        assert_eq!(
-            first_present_ggml("whisper-base", &search).as_deref(),
-            Some(env.as_path())
-        );
+        place_model(search.env_dir.as_ref().unwrap(), b"from-env");
+        let found = first_present_ggml("whisper-base", &search).unwrap();
+        assert_eq!(std::fs::read(&found).unwrap(), b"from-env");
+        assert!(found.starts_with(search.env_dir.as_ref().unwrap()));
         assert!(first_present_ggml("not-a-model", &search).is_none());
         let _ = std::fs::remove_dir_all(&root);
     }

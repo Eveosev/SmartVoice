@@ -1093,7 +1093,14 @@ mod tests {
         );
         let st = engine.model_status().unwrap();
         if !st.present {
-            assert_eq!(st.path, engine.paths.models_dir.join("ggml-base.bin"));
+            assert_eq!(
+                st.path,
+                engine
+                    .paths
+                    .models_dir
+                    .join("whisper-base")
+                    .join("ggml-base.bin")
+            );
             assert_eq!(st.source, smartvoice_asr::ModelSource::Missing);
         }
     }
@@ -1102,7 +1109,8 @@ mod tests {
     fn catalog_lists_large_file_without_hashing() {
         let paths = unique_paths();
         std::fs::create_dir_all(&paths.models_dir).unwrap();
-        let file = paths.models_dir.join("ggml-base.bin");
+        let file = paths.models_dir.join("whisper-base").join("ggml-base.bin");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, vec![1u8; 32 * 1024 * 1024]).unwrap();
         let engine = Engine::open_with_paths(paths, None).unwrap();
         let started = std::time::Instant::now();
@@ -1167,7 +1175,9 @@ mod tests {
     fn unreachable_lan_waits_for_confirm_and_does_not_paste() {
         let paths = unique_paths();
         std::fs::create_dir_all(&paths.models_dir).unwrap();
-        std::fs::write(paths.models_dir.join("ggml-base.bin"), b"dummy-ggml").unwrap();
+        let ggml = paths.models_dir.join("whisper-base").join("ggml-base.bin");
+        std::fs::create_dir_all(ggml.parent().unwrap()).unwrap();
+        std::fs::write(&ggml, b"dummy-ggml").unwrap();
         let secrets = Arc::new(smartvoice_backend::MemorySecretStore::default());
         secrets
             .set(smartvoice_backend::ASR_KEY_ACCOUNT, "lan-token")

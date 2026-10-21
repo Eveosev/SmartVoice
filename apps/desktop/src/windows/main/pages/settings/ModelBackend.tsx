@@ -6,6 +6,7 @@ import {
   type BackendStatus,
   type CatalogModel,
   type DownloadSnap,
+  type PartialDownload,
   type EndpointView,
   type HostInfo,
   type ServiceId,
@@ -220,6 +221,7 @@ export function ModelBackend() {
   const [pendingDelete, setPendingDelete] = useState<{ kind: "model" | "endpoint"; id: string; name: string } | null>(
     null,
   );
+  const [partials, setPartials] = useState<PartialDownload[]>([]);
   const [ready, setReady] = useState(pageCache.catalog !== null);
   const askedFallback = useRef(queryFlag("dialog"));
   const patchSettings = app.patchSettings;
@@ -243,12 +245,13 @@ export function ModelBackend() {
       pageCache.statuses = rows;
       setStatuses(rows);
     });
+    const partialsP = api.partialDownloads().then(setPartials);
     const settingsP = includeSettings
       ? api.settings().then((next) => {
           patchSettings(next);
         })
       : Promise.resolve();
-    return Promise.all([catalogP, endsP, hostP, statusP, settingsP]);
+    return Promise.all([catalogP, endsP, hostP, statusP, partialsP, settingsP]);
   };
 
   useEffect(() => {
@@ -545,6 +548,24 @@ export function ModelBackend() {
               </button>
               <button type="button" className="m-btn is-primary" onClick={() => setDialog(true)}>
                 切到本机兜底…
+              </button>
+            </div>
+          </div>
+        ) : null}
+        {partials.length ? (
+          <div className="m-banner is-note">
+            <div>
+              <strong>发现未完成下载</strong>
+              <br />
+              {partials.length} 个 .part 文件还在模型目录里。应用不会自动删除它们。
+            </div>
+            <div className="m-btns">
+              <button
+                type="button"
+                className="m-btn"
+                onClick={() => void run(() => api.clearPartialDownloads(), "已清理未完成下载")}
+              >
+                清理
               </button>
             </div>
           </div>
@@ -925,6 +946,7 @@ function ModelCard({
           ) : null}
           {model.is_fallback ? <span className="m-badge is-fb">本地兜底</span> : null}
           {planned ? <span className="m-badge is-plan">规划中</span> : null}
+          {model.custom ? <span className="m-badge is-plan">本地自定义</span> : null}
         </span>
       </div>
       <p className="m-meta">{metaLine(model) || "—"}</p>
@@ -937,8 +959,12 @@ function ModelCard({
           ))}
         </div>
       ) : null}
+      {model.present && model.folder_name ? <p className="m-note">目录 {model.folder_name}</p> : null}
+      {model.direct_note ? <p className="m-note">{model.direct_note}</p> : null}
       <div className="m-act">
-        {planned ? (
+        {model.custom ? (
+          <span className="m-meta">仅列出，未接入</span>
+        ) : planned ? (
           <>
             <button type="button" className="m-btn" disabled>
               <IconDown /> 下载

@@ -26,11 +26,17 @@ if not spec:
     sys.exit(f"unknown model id: {model_id}")
 url = spec.get("url")
 filename = spec.get("filename") or f"{model_id}.bin"
+folder_name = (spec.get("dir") or model_id).strip() or model_id
 sha1 = (spec.get("sha1") or "").strip()
 if not url:
     sys.exit(f"{model_id} has no download url")
 
-dest = os.path.join(dest_dir, filename)
+folder = os.path.join(dest_dir, folder_name)
+dest = os.path.join(folder, filename)
+flat = os.path.join(dest_dir, filename)
+if os.path.isfile(flat) and not os.path.isfile(dest):
+    print(f"ignored loose file at the models root: {flat}")
+os.makedirs(folder, exist_ok=True)
 if os.path.isfile(dest) and sha1:
     h = hashlib.sha1()
     with open(dest, "rb") as fh:
