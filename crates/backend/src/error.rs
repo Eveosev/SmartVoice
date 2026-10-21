@@ -138,6 +138,15 @@ impl BackendError {
             Self::Asr(_) | Self::Llm(_) => None,
         }
     }
+
+    /// Streaming (and anything else this process cannot do yet).
+    pub fn unsupported(feature: &str) -> Self {
+        Self::Failed {
+            code: ErrorCode::UnsupportedPlatform,
+            message_zh: format!("当前后端不支持{feature}"),
+            detail: feature.to_string(),
+        }
+    }
 }
 
 /// `连接不上「{name}」（{api_url}）：{reason}` from §11 `E_CONNECT`.

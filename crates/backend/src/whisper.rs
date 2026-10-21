@@ -12,7 +12,7 @@ use smartvoice_asr::{
 use smartvoice_audio::AudioChunk;
 
 use crate::error::BackendError;
-use crate::traits::{AsrBackend, AsrCaps, BackendHealth, PrepareOpts};
+use crate::traits::{AsrBackend, AsrCaps, BackendHealth, PrepareOpts, StreamCap};
 use crate::types::{AsrRequest, AsrResult, BackendId, BackendKind, BackendState, Segment, Timings};
 
 pub fn whisper_caps() -> AsrCaps {
@@ -20,7 +20,7 @@ pub fn whisper_caps() -> AsrCaps {
         hotwords: true,
         prompt: true,
         languages: vec!["zh".into(), "en".into(), "auto".into()],
-        stream: false,
+        stream: StreamCap::None,
     }
 }
 
@@ -260,7 +260,7 @@ mod tests {
         let backend = WhisperInProc::new("whisper-base");
         let caps = backend.capabilities();
         assert!(caps.hotwords && caps.prompt);
-        assert!(!caps.stream);
+        assert_eq!(caps.stream, StreamCap::None);
         assert!(caps.languages.iter().any(|lang| lang == "zh"));
         assert!(backend.resolves_models());
         assert_eq!(backend.id().as_str(), "whisper_inproc:whisper-base");

@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 mod catalog;
+mod stream;
 
 pub use catalog::{
     build_catalog, CatalogModel, CatalogQuery, DownloadSnap, EndpointProbe, EndpointView,
@@ -43,6 +44,7 @@ pub use smartvoice_hotkey::{
     known_key_names, HotkeyAction, HotkeyError, HotkeyEvent, KeyEventKind,
 };
 pub use smartvoice_storage::AppSettings as Settings;
+pub use stream::{discard_reason, DiscardReason, StreamPhase, StreamSession};
 
 pub const APP_NAME: &str = "SmartVoice";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -206,6 +208,11 @@ impl Engine {
 
     pub fn phase(&self) -> DictationPhase {
         self.phase.clone()
+    }
+
+    /// Latest microphone level while a capture is running, else `0.0`.
+    pub fn audio_level(&self) -> f32 {
+        self.capture.level()
     }
 
     pub fn hotkey_binding(&self) -> KeyBinding {
@@ -456,7 +463,26 @@ impl Engine {
             }
             return Err(CoreError::NotRecording);
         }
-        let chunk = self.capture.stop()?;
+        let stopped = self.capture.stop_detailed()?;
+        if stream::discard_reason(stopped.duration_ms, stopped.saw_speech).is_some() {
+            self.session_live = false;
+            self.phase = DictationPhase::Idle;
+            return Ok(DictationOutcome {
+                record: HistoryRecord {
+                    id: Uuid::new_v4().to_string(),
+                    mode: "voice_transcript".into(),
+                    transcript: String::new(),
+                    refined_text: String::new(),
+                    duration_ms: stopped.duration_ms,
+                    audio_path: None,
+                    model: None,
+                    created_at: now_secs(),
+                },
+                injected: false,
+                notice: Some("没有听到声音".into()),
+            });
+        }
+        let chunk = stopped.chunk;
         self.phase = DictationPhase::Transcribing;
         let outcome = self.transcribe_chunk(chunk, on_download);
         self.session_live = false;

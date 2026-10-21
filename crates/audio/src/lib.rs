@@ -3,9 +3,15 @@
 //! Target format: 16 kHz, mono, 16-bit PCM. cpal captures at the device rate
 //! and we resample / downmix on stop.
 
+mod pcm;
+
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
+
+pub use pcm::{
+    AudioFrame, EnergyGate, IncrementalResampler, PcmRing, VadEvent, VoiceDetector, FRAME_SAMPLES,
+};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use serde::{Deserialize, Serialize};
@@ -184,12 +190,29 @@ struct StreamSlot(Option<cpal::Stream>);
 unsafe impl Send for StreamSlot {}
 unsafe impl Sync for StreamSlot {}
 
-/// cpal capture handle. Samples accumulate until [`AudioCapture::stop`].
+struct CapturePipe {
+    resampler: IncrementalResampler,
+    ring: PcmRing,
+    gate: EnergyGate,
+    pending: Vec<i16>,
+    framed: usize,
+    saw_speech: bool,
+}
+
+/// What [`AudioCapture::stop_detailed`] returns. The chunk is already 16 kHz.
+#[derive(Debug, Clone)]
+pub struct CaptureStop {
+    pub chunk: AudioChunk,
+    pub duration_ms: u64,
+    pub saw_speech: bool,
+    pub truncated: bool,
+}
+
+/// cpal capture handle. Samples are resampled as they arrive.
 pub struct AudioCapture {
     running: Arc<AtomicBool>,
-    buffer: Arc<Mutex<Vec<f32>>>,
-    source_rate: Arc<Mutex<u32>>,
-    source_channels: Arc<Mutex<u16>>,
+    pipe: Arc<Mutex<CapturePipe>>,
+    level_bits: Arc<AtomicU32>,
     stream: StreamSlot,
 }
 
@@ -211,11 +234,18 @@ impl AudioCapture {
     pub fn new() -> Self {
         Self {
             running: Arc::new(AtomicBool::new(false)),
-            buffer: Arc::new(Mutex::new(Vec::new())),
-            source_rate: Arc::new(Mutex::new(TARGET_SAMPLE_RATE_HZ)),
-            source_channels: Arc::new(Mutex::new(TARGET_CHANNELS)),
+            pipe: Arc::new(Mutex::new(idle_pipe(
+                TARGET_SAMPLE_RATE_HZ,
+                TARGET_CHANNELS,
+            ))),
+            level_bits: Arc::new(AtomicU32::new(0)),
             stream: StreamSlot(None),
         }
+    }
+
+    /// Latest 30 Hz-friendly level in `0.0..=1.0`. Lock-free for the HUD thread.
+    pub fn level(&self) -> f32 {
+        f32::from_bits(self.level_bits.load(Ordering::Relaxed))
     }
 
     pub fn start(&mut self) -> Result<(), AudioError> {
@@ -224,10 +254,12 @@ impl AudioCapture {
 
     pub fn start_on(&mut self, device_name: Option<&str>) -> Result<(), AudioError> {
         self.stop_stream();
-        self.buffer
+        *self
+            .pipe
             .lock()
-            .map_err(|e| AudioError::Capture(e.to_string()))?
-            .clear();
+            .map_err(|e| AudioError::Capture(e.to_string()))? =
+            idle_pipe(TARGET_SAMPLE_RATE_HZ, TARGET_CHANNELS);
+        self.level_bits.store(0, Ordering::Relaxed);
 
         let host = cpal::default_host();
         let device = match device_name {
@@ -245,30 +277,26 @@ impl AudioCapture {
         let sample_rate = config.sample_rate().0;
         let channels = config.channels();
         *self
-            .source_rate
+            .pipe
             .lock()
-            .map_err(|e| AudioError::Capture(e.to_string()))? = sample_rate;
-        *self
-            .source_channels
-            .lock()
-            .map_err(|e| AudioError::Capture(e.to_string()))? = channels;
+            .map_err(|e| AudioError::Capture(e.to_string()))? = idle_pipe(sample_rate, channels);
 
-        let buffer = Arc::clone(&self.buffer);
+        let pipe = Arc::clone(&self.pipe);
         let running = Arc::clone(&self.running);
+        let level_bits = Arc::clone(&self.level_bits);
         let err_fn = |err| eprintln!("smartvoice-audio: stream error: {err}");
 
         let stream = match config.sample_format() {
             cpal::SampleFormat::F32 => {
                 let cfg: cpal::StreamConfig = config.clone().into();
+                let pipe = Arc::clone(&pipe);
+                let running = Arc::clone(&running);
+                let level_bits = Arc::clone(&level_bits);
                 device
                     .build_input_stream(
                         &cfg,
                         move |data: &[f32], _| {
-                            if running.load(Ordering::Relaxed) {
-                                if let Ok(mut buf) = buffer.lock() {
-                                    buf.extend_from_slice(data);
-                                }
-                            }
+                            push_f32(&running, &pipe, &level_bits, data);
                         },
                         err_fn,
                         None,
@@ -277,15 +305,16 @@ impl AudioCapture {
             }
             cpal::SampleFormat::I16 => {
                 let cfg: cpal::StreamConfig = config.clone().into();
+                let pipe = Arc::clone(&pipe);
+                let running = Arc::clone(&running);
+                let level_bits = Arc::clone(&level_bits);
                 device
                     .build_input_stream(
                         &cfg,
                         move |data: &[i16], _| {
-                            if running.load(Ordering::Relaxed) {
-                                if let Ok(mut buf) = buffer.lock() {
-                                    buf.extend(data.iter().map(|s| *s as f32 / 32768.0));
-                                }
-                            }
+                            let floats: Vec<f32> =
+                                data.iter().map(|sample| *sample as f32 / 32768.0).collect();
+                            push_f32(&running, &pipe, &level_bits, &floats);
                         },
                         err_fn,
                         None,
@@ -294,15 +323,18 @@ impl AudioCapture {
             }
             cpal::SampleFormat::U16 => {
                 let cfg: cpal::StreamConfig = config.clone().into();
+                let pipe = Arc::clone(&pipe);
+                let running = Arc::clone(&running);
+                let level_bits = Arc::clone(&level_bits);
                 device
                     .build_input_stream(
                         &cfg,
                         move |data: &[u16], _| {
-                            if running.load(Ordering::Relaxed) {
-                                if let Ok(mut buf) = buffer.lock() {
-                                    buf.extend(data.iter().map(|s| (*s as f32 / 32768.0) - 1.0));
-                                }
-                            }
+                            let floats: Vec<f32> = data
+                                .iter()
+                                .map(|sample| (*sample as f32 / 32768.0) - 1.0)
+                                .collect();
+                            push_f32(&running, &pipe, &level_bits, &floats);
                         },
                         err_fn,
                         None,
@@ -321,27 +353,33 @@ impl AudioCapture {
     }
 
     pub fn stop(&mut self) -> Result<AudioChunk, AudioError> {
+        Ok(self.stop_detailed()?.chunk)
+    }
+
+    pub fn stop_detailed(&mut self) -> Result<CaptureStop, AudioError> {
         self.running.store(false, Ordering::Relaxed);
         self.stop_stream();
-        let samples = self
-            .buffer
-            .lock()
-            .map_err(|e| AudioError::Capture(e.to_string()))?
-            .drain(..)
-            .collect::<Vec<_>>();
-        let rate = *self
-            .source_rate
+        let mut pipe = self
+            .pipe
             .lock()
             .map_err(|e| AudioError::Capture(e.to_string()))?;
-        let channels = *self
-            .source_channels
-            .lock()
-            .map_err(|e| AudioError::Capture(e.to_string()))?;
-        Ok(AudioChunk {
-            sample_rate_hz: TARGET_SAMPLE_RATE_HZ,
-            channels: TARGET_CHANNELS,
-            pcm: resample_to_16k_mono(&samples, rate, channels),
-        })
+        let pcm = pipe.ring.all().to_vec();
+        let stopped = CaptureStop {
+            duration_ms: pipe.ring.len_ms(),
+            saw_speech: pipe.saw_speech,
+            truncated: pipe.ring.truncated(),
+            chunk: AudioChunk {
+                sample_rate_hz: TARGET_SAMPLE_RATE_HZ,
+                channels: TARGET_CHANNELS,
+                pcm,
+            },
+        };
+        *pipe = idle_pipe(TARGET_SAMPLE_RATE_HZ, TARGET_CHANNELS);
+        self.level_bits.store(0, Ordering::Relaxed);
+        if stopped.truncated {
+            eprintln!("smartvoice-audio: session PCM truncated at 300s");
+        }
+        Ok(stopped)
     }
 
     pub fn is_running(&self) -> bool {
@@ -350,6 +388,50 @@ impl AudioCapture {
 
     fn stop_stream(&mut self) {
         self.stream = StreamSlot(None);
+    }
+}
+
+fn idle_pipe(from_hz: u32, channels: u16) -> CapturePipe {
+    CapturePipe {
+        resampler: IncrementalResampler::new(from_hz, channels),
+        ring: PcmRing::new(300),
+        gate: EnergyGate::default(),
+        pending: Vec::new(),
+        framed: 0,
+        saw_speech: false,
+    }
+}
+
+fn push_f32(
+    running: &AtomicBool,
+    pipe: &Mutex<CapturePipe>,
+    level_bits: &AtomicU32,
+    samples: &[f32],
+) {
+    if !running.load(Ordering::Relaxed) || samples.is_empty() {
+        return;
+    }
+    let Ok(mut pipe) = pipe.lock() else {
+        return;
+    };
+    let pcm = pipe.resampler.push(samples);
+    if pcm.is_empty() {
+        return;
+    }
+    pipe.ring.push(&pcm);
+    pipe.pending.extend_from_slice(&pcm);
+    while pipe.pending.len() >= FRAME_SAMPLES {
+        let frame_pcm: Vec<i16> = pipe.pending.drain(..FRAME_SAMPLES).collect();
+        let t0_ms = pipe.framed as u64 * 1000 / TARGET_SAMPLE_RATE_HZ as u64;
+        pipe.framed += FRAME_SAMPLES;
+        let frame = AudioFrame {
+            t0_ms,
+            pcm: frame_pcm,
+        };
+        if let Some(VadEvent::SpeechStart { .. }) = pipe.gate.push(&frame) {
+            pipe.saw_speech = true;
+        }
+        level_bits.store(pipe.gate.level().to_bits(), Ordering::Relaxed);
     }
 }
 
@@ -403,6 +485,31 @@ mod tests {
         assert_eq!(loaded.sample_rate_hz, TARGET_SAMPLE_RATE_HZ);
         assert_eq!(loaded.pcm.len(), chunk.pcm.len());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn capture_pipe_emits_level_and_speech() {
+        let running = AtomicBool::new(true);
+        let pipe = Mutex::new(idle_pipe(16_000, 1));
+        let level_bits = AtomicU32::new(0);
+        let silence: Vec<f32> = vec![0.0; 16_000];
+        push_f32(&running, &pipe, &level_bits, &silence);
+        let stopped = {
+            let pipe = pipe.lock().unwrap();
+            assert!(!pipe.saw_speech);
+            pipe.ring.len_ms()
+        };
+        assert_eq!(stopped, 1_000);
+        assert_eq!(f32::from_bits(level_bits.load(Ordering::Relaxed)), 0.0);
+
+        let tone: Vec<f32> = (0..16_000)
+            .map(|i| (i as f32 * 220.0 * std::f32::consts::TAU / 16_000.0).sin() * 0.3)
+            .collect();
+        push_f32(&running, &pipe, &level_bits, &tone);
+        let pipe = pipe.lock().unwrap();
+        assert!(pipe.saw_speech);
+        let level = f32::from_bits(level_bits.load(Ordering::Relaxed));
+        assert!(level > 0.5, "level {level}");
     }
 
     #[test]

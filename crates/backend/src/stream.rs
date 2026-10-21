@@ -1,0 +1,271 @@
+//! Streaming ASR seam. M1-1 does not open a decoder.
+//!
+//! The native event shape is pinned in `docs/streaming/SGLANG_OMNI_STREAM_API.md`.
+//! `NativeOmniStream` itself lands in M1-7.
+
+use serde::de::{self, Deserializer, Visitor};
+use serde::{Deserialize, Serialize, Serializer};
+use std::fmt;
+
+use crate::error::BackendError;
+use crate::traits::StreamCap;
+
+/// What this session will actually run after the settings switch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamMode {
+    Batch,
+    Rolling,
+    Native,
+}
+
+/// Per-backend capability plus the master switch.
+///
+/// Choosing among backends (native sidecar ready, else whisper) is
+/// [`prefer_stream`]. This function only interprets the backend already selected.
+pub fn negotiate_stream(streaming_enabled: bool, cap: StreamCap) -> StreamMode {
+    if !streaming_enabled {
+        return StreamMode::Batch;
+    }
+    match cap {
+        StreamCap::Native => StreamMode::Native,
+        StreamCap::Rolling => StreamMode::Rolling,
+        StreamCap::None => StreamMode::Batch,
+    }
+}
+
+/// Milestone-1 order: native sidecar, else local whisper rolling, else batch.
+pub fn prefer_stream(
+    streaming_enabled: bool,
+    native_ready: bool,
+    whisper_ready: bool,
+) -> StreamMode {
+    if !streaming_enabled {
+        return StreamMode::Batch;
+    }
+    if native_ready {
+        StreamMode::Native
+    } else if whisper_ready {
+        StreamMode::Rolling
+    } else {
+        StreamMode::Batch
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamConfig {
+    pub language: Option<String>,
+    pub hotwords: Vec<String>,
+    pub prompt_suffix: String,
+    pub hop_ms: u32,
+    pub window_ms: u32,
+    pub lookback_ms: u32,
+}
+
+impl Default for StreamConfig {
+    fn default() -> Self {
+        Self {
+            language: Some("zh".into()),
+            hotwords: Vec::new(),
+            prompt_suffix: String::new(),
+            hop_ms: 400,
+            window_ms: 1_200,
+            lookback_ms: 8_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HotwordDelta {
+    pub add: Vec<String>,
+    pub remove: Vec<String>,
+}
+
+/// One decoder view of a time span. Native segment replacements arrive as a
+/// fresh `units` list for the same region, not as an append-only delta.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hypothesis {
+    pub region_start_ms: u64,
+    pub text: String,
+    pub is_final: bool,
+    pub model: String,
+}
+
+#[async_trait::async_trait]
+pub trait AsrStream: Send {
+    async fn push(&mut self, frame: &[i16], t0_ms: u64) -> Result<(), BackendError>;
+    async fn poll(&mut self) -> Result<Option<Hypothesis>, BackendError>;
+    fn update_hotwords(&mut self, delta: &HotwordDelta);
+    async fn cancel(&mut self);
+}
+
+/// `StreamCap` stored as a string. A historical bool `false` is `None` and
+/// `true` is `Native` (the reserved flag meant "streaming exists"; native is
+/// that path). Nothing in the repo persisted this value before M1-1.
+impl Serialize for StreamCap {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(match self {
+            StreamCap::None => "none",
+            StreamCap::Rolling => "rolling",
+            StreamCap::Native => "native",
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for StreamCap {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct CapVisitor;
+        impl Visitor<'_> for CapVisitor {
+            type Value = StreamCap;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("none, rolling, native, or a bool")
+            }
+
+            fn visit_bool<E: de::Error>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(if value {
+                    StreamCap::Native
+                } else {
+                    StreamCap::None
+                })
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                match value {
+                    "none" | "batch" => Ok(StreamCap::None),
+                    "rolling" => Ok(StreamCap::Rolling),
+                    "native" => Ok(StreamCap::Native),
+                    other => Err(E::unknown_variant(other, &["none", "rolling", "native"])),
+                }
+            }
+        }
+        deserializer.deserialize_any(CapVisitor)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::block_on;
+    use crate::traits::AsrBackend;
+    use crate::whisper::WhisperInProc;
+    use async_trait::async_trait;
+
+    #[test]
+    fn negotiate_respects_switch_and_capability() {
+        assert_eq!(
+            negotiate_stream(false, StreamCap::Native),
+            StreamMode::Batch
+        );
+        assert_eq!(
+            negotiate_stream(true, StreamCap::Native),
+            StreamMode::Native
+        );
+        assert_eq!(
+            negotiate_stream(true, StreamCap::Rolling),
+            StreamMode::Rolling
+        );
+        assert_eq!(negotiate_stream(true, StreamCap::None), StreamMode::Batch);
+    }
+
+    #[test]
+    fn prefer_native_then_whisper_then_batch() {
+        assert_eq!(prefer_stream(true, true, true), StreamMode::Native);
+        assert_eq!(prefer_stream(true, false, true), StreamMode::Rolling);
+        assert_eq!(prefer_stream(true, false, false), StreamMode::Batch);
+        assert_eq!(prefer_stream(false, true, true), StreamMode::Batch);
+    }
+
+    #[test]
+    fn stream_cap_accepts_legacy_bool() {
+        assert_eq!(
+            serde_json::from_str::<StreamCap>("false").unwrap(),
+            StreamCap::None
+        );
+        assert_eq!(
+            serde_json::from_str::<StreamCap>("true").unwrap(),
+            StreamCap::Native
+        );
+        assert_eq!(
+            serde_json::from_str::<StreamCap>(r#""rolling""#).unwrap(),
+            StreamCap::Rolling
+        );
+        assert_eq!(
+            serde_json::to_string(&StreamCap::None).unwrap(),
+            r#""none""#
+        );
+    }
+
+    #[test]
+    fn whisper_cannot_open_a_stream_yet() {
+        let backend = WhisperInProc::new("whisper-base");
+        let err = match backend.open_stream(StreamConfig::default()) {
+            Err(err) => err,
+            Ok(_) => panic!("whisper must not open a stream yet"),
+        };
+        assert_eq!(
+            err.code(),
+            Some(crate::error::ErrorCode::UnsupportedPlatform)
+        );
+        let message = err.to_string();
+        assert!(message.contains("边说边出字"), "{message}");
+    }
+
+    #[test]
+    fn native_segment_event_is_a_full_replacement() {
+        // Shape emitted by sglang-omni MLX `RealtimeSession::Send` at
+        // ef37d93f2e12189843402d06153cc347f355977d. No audio_start_ms.
+        let raw = r#"{"type":"transcription.segment","event_id":"evt_ab","event_index":7,"segment_id":0,"text":"今天通付","is_final":false}"#;
+        let value: serde_json::Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(value["type"], "transcription.segment");
+        assert_eq!(value["segment_id"], 0);
+        assert_eq!(value["text"], "今天通付");
+        assert_eq!(value["is_final"], false);
+        assert!(value.get("audio_start_ms").is_none());
+        let hyp = Hypothesis {
+            region_start_ms: 0,
+            text: value["text"].as_str().unwrap().to_string(),
+            is_final: value["is_final"].as_bool().unwrap(),
+            model: "qwen3-asr".into(),
+        };
+        assert_eq!(hyp.text, "今天通付");
+        assert!(!hyp.is_final);
+    }
+
+    struct ScriptedStream {
+        next: Option<Hypothesis>,
+    }
+
+    #[async_trait]
+    impl AsrStream for ScriptedStream {
+        async fn push(&mut self, frame: &[i16], _t0_ms: u64) -> Result<(), BackendError> {
+            assert!(!frame.is_empty());
+            Ok(())
+        }
+        async fn poll(&mut self) -> Result<Option<Hypothesis>, BackendError> {
+            Ok(self.next.take())
+        }
+        fn update_hotwords(&mut self, delta: &HotwordDelta) {
+            assert!(delta.add.is_empty());
+        }
+        async fn cancel(&mut self) {
+            self.next = None;
+        }
+    }
+
+    #[test]
+    fn asr_stream_is_object_safe() {
+        let mut stream: Box<dyn AsrStream> = Box::new(ScriptedStream {
+            next: Some(Hypothesis {
+                region_start_ms: 0,
+                text: "你好".into(),
+                is_final: false,
+                model: "script".into(),
+            }),
+        });
+        block_on(stream.push(&[0, 1, 2], 0)).unwrap();
+        let hyp = block_on(stream.poll()).unwrap().unwrap();
+        assert_eq!(hyp.text, "你好");
+        block_on(stream.cancel());
+        assert!(block_on(stream.poll()).unwrap().is_none());
+    }
+}

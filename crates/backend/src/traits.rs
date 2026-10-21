@@ -12,8 +12,19 @@ pub struct AsrCaps {
     pub hotwords: bool,
     pub prompt: bool,
     pub languages: Vec<String>,
-    /// Reserved for M5. Every B1 backend reports `false`.
-    pub stream: bool,
+    /// `None` until a streaming adapter exists. Whisper reports `Rolling`
+    /// only after `RollingWhisperStream` (M1-5). The MLX sidecar reports
+    /// `Native` once it can speak `/v1/realtime`.
+    pub stream: StreamCap,
+}
+
+/// How far a backend can stream. Serialized as `none` / `rolling` / `native`,
+/// and still accepts the old bool (`false` = none, `true` = native).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamCap {
+    None,
+    Rolling,
+    Native,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +62,14 @@ pub trait AsrBackend: Send + Sync {
     async fn prepare(&self, opts: PrepareOpts) -> Result<(), BackendError>;
     async fn transcribe(&self, req: AsrRequest) -> Result<AsrResult, BackendError>;
     async fn unload(&self) -> Result<(), BackendError>;
+    /// Default is batch-only. M1-5 and M1-7 override this.
+    fn open_stream(
+        &self,
+        cfg: crate::stream::StreamConfig,
+    ) -> Result<Box<dyn crate::stream::AsrStream>, BackendError> {
+        let _ = cfg;
+        Err(BackendError::unsupported("边说边出字"))
+    }
 }
 
 #[async_trait]

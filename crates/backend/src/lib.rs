@@ -22,6 +22,7 @@ mod runtime;
 mod secrets;
 mod select;
 mod state;
+mod stream;
 mod traits;
 mod types;
 mod whisper;
@@ -47,7 +48,10 @@ pub use state::{
     backoff_base_ms, backoff_delay_ms, Machine, MachineInput, ServiceOrigin, TransitionFx,
     CRASH_LOOP_LIMIT, CRASH_WINDOW_MS,
 };
-pub use traits::{AsrBackend, AsrCaps, LlmBackend, PrepareOpts, PrepareReason};
+pub use stream::{
+    negotiate_stream, prefer_stream, AsrStream, HotwordDelta, Hypothesis, StreamConfig, StreamMode,
+};
+pub use traits::{AsrBackend, AsrCaps, LlmBackend, PrepareOpts, PrepareReason, StreamCap};
 pub use types::*;
 pub use whisper::{ggml_present, legacy_asr_request, WhisperInProc};
 

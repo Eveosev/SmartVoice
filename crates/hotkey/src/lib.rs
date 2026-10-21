@@ -166,6 +166,45 @@ impl HotkeyWatcher {
     }
 }
 
+/// What the dictation worker is doing when a hotkey edge arrives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DictationActivity {
+    Idle,
+    Recording,
+    Busy,
+}
+
+/// Hotkey edge mapped through `hold_to_talk`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DictationHotkeyEffect {
+    Begin,
+    Finish,
+    Ignore,
+}
+
+/// Hold-to-talk: press begins, release finishes.
+/// Tap mode (`hold_to_talk=false`): press toggles, release is ignored.
+/// A release used to finish immediately, so tap mode ended on the same click.
+pub fn dictation_hotkey_effect(
+    hold_to_talk: bool,
+    kind: KeyEventKind,
+    activity: DictationActivity,
+) -> DictationHotkeyEffect {
+    if hold_to_talk {
+        return match (kind, activity) {
+            (KeyEventKind::Press, DictationActivity::Idle) => DictationHotkeyEffect::Begin,
+            (KeyEventKind::Release, DictationActivity::Recording) => DictationHotkeyEffect::Finish,
+            _ => DictationHotkeyEffect::Ignore,
+        };
+    }
+    match (kind, activity) {
+        (KeyEventKind::Release, _) => DictationHotkeyEffect::Ignore,
+        (KeyEventKind::Press, DictationActivity::Idle) => DictationHotkeyEffect::Begin,
+        (KeyEventKind::Press, DictationActivity::Recording) => DictationHotkeyEffect::Finish,
+        (KeyEventKind::Press, DictationActivity::Busy) => DictationHotkeyEffect::Ignore,
+    }
+}
+
 fn match_binding(name: &str, bindings: &[KeyBinding]) -> Option<KeyBinding> {
     bindings
         .iter()
@@ -719,6 +758,40 @@ mod tests {
         assert_eq!(
             macos_keys::name_for_code(61, &bindings).as_deref(),
             Some("RightAlt")
+        );
+    }
+
+    #[test]
+    fn hold_to_talk_release_finishes_and_tap_release_does_not() {
+        use DictationActivity::*;
+        use DictationHotkeyEffect::*;
+        assert_eq!(
+            dictation_hotkey_effect(true, KeyEventKind::Press, Idle),
+            Begin
+        );
+        assert_eq!(
+            dictation_hotkey_effect(true, KeyEventKind::Release, Recording),
+            Finish
+        );
+        assert_eq!(
+            dictation_hotkey_effect(true, KeyEventKind::Release, Idle),
+            Ignore
+        );
+        assert_eq!(
+            dictation_hotkey_effect(false, KeyEventKind::Press, Idle),
+            Begin
+        );
+        assert_eq!(
+            dictation_hotkey_effect(false, KeyEventKind::Release, Recording),
+            Ignore
+        );
+        assert_eq!(
+            dictation_hotkey_effect(false, KeyEventKind::Press, Recording),
+            Finish
+        );
+        assert_eq!(
+            dictation_hotkey_effect(false, KeyEventKind::Press, Busy),
+            Ignore
         );
     }
 }
