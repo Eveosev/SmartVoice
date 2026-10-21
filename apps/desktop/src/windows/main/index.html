@@ -51,16 +51,7 @@
         width: 72px;
         height: 72px;
         display: block;
-      }
-      #boot .mark-bg {
-        fill: #c2410c;
-      }
-      #boot .mark-wave {
-        fill: none;
-        stroke: #faf6ee;
-        stroke-width: 3.2;
-        stroke-linecap: round;
-        stroke-linejoin: round;
+        color: #c2410c;
       }
       #boot .name {
         font-size: 22px;
@@ -96,11 +87,8 @@
         background: #11140f;
         color: #e8efe3;
       }
-      html[data-theme="dark"] #boot .mark-bg {
-        fill: #7cb342;
-      }
-      html[data-theme="dark"] #boot .mark-wave {
-        stroke: #11140f;
+      html[data-theme="dark"] #boot .mark {
+        color: #7cb342;
       }
       html[data-theme="dark"] #boot .hint {
         color: #9aa894;
@@ -116,11 +104,8 @@
           background: #11140f;
           color: #e8efe3;
         }
-        html:not([data-theme="light"]) #boot .mark-bg {
-          fill: #7cb342;
-        }
-        html:not([data-theme="light"]) #boot .mark-wave {
-          stroke: #11140f;
+        html:not([data-theme="light"]) #boot .mark {
+          color: #7cb342;
         }
         html:not([data-theme="light"]) #boot .hint {
           color: #9aa894;
@@ -144,8 +129,7 @@
   <body>
     <div id="boot" role="status" aria-live="polite">
       <svg class="mark" viewBox="0 0 72 72" aria-hidden="true">
-        <rect class="mark-bg" width="72" height="72" rx="18" />
-        <path class="mark-wave" d="M16 38c4-12 6-12 10 0s6 12 10 0 6-12 10 0 6 12 10 0" />
+        <use href="../../../logo.svg#mark" width="72" height="72" />
       </svg>
       <div class="name">SmartVoice</div>
       <div class="hint"><span class="spin" aria-hidden="true"></span>启动中…</div>

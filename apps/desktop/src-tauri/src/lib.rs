@@ -954,9 +954,12 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let record = MenuItem::with_id(app, "record", "开始 / 结束听写", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&show, &record, &quit])?;
-    let icon = Image::from_bytes(include_bytes!("../icons/icon.png"))?;
+    // 18pt template. The @2x bitmap is shown at 18pt, so retina bars stay sharp.
+    // Recording does not swap this icon.
+    let icon = Image::from_bytes(include_bytes!("../icons/trayTemplate@2x.png"))?;
     TrayIconBuilder::with_id("smartvoice")
         .icon(icon)
+        .icon_as_template(true)
         .menu(&menu)
         .show_menu_on_left_click(false)
         .tooltip("SmartVoice")
