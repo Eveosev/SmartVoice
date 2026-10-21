@@ -137,8 +137,29 @@ export const fallbackSettings = (): Settings => {
     asr_warmup: true,
     llm_warmup: false,
     endpoints: [],
+    streaming_asr: true,
+    show_partial_in_overlay: true,
+    stream_revision_enabled: true,
+    stream_lookback_ms: 8000,
+    stream_revision_confirm: 2,
+    stream_hop_ms: 400,
+    stream_window_ms: 1200,
+    stream_min_speech_ms: 280,
+    vad_margin_db: 9,
+    stream_draft_model: "whisper-base",
+    kb_stream_phase_a: "auto",
+    kb_stream_rewrite_high_only: false,
+    polish_mode: "end_only",
   };
 };
+
+function flag(value: unknown, fallback: boolean): boolean {
+  return typeof value === "boolean" ? value : fallback;
+}
+
+function choice<T extends string>(value: unknown, allowed: readonly T[], fallback: T): T {
+  return typeof value === "string" && (allowed as readonly string[]).includes(value) ? (value as T) : fallback;
+}
 
 export function hydrateSettings(raw: unknown): Settings {
   const fallback = fallbackSettings();
@@ -192,6 +213,19 @@ export function hydrateSettings(raw: unknown): Settings {
     asr_warmup: typeof obj.asr_warmup === "boolean" ? obj.asr_warmup : true,
     llm_warmup: obj.llm_warmup === true,
     endpoints: normalizeStoredEndpoints(obj.endpoints),
+    streaming_asr: flag(obj.streaming_asr, true),
+    show_partial_in_overlay: flag(obj.show_partial_in_overlay, true),
+    stream_revision_enabled: flag(obj.stream_revision_enabled, true),
+    stream_lookback_ms: clamp(obj.stream_lookback_ms, 200, 30000, 8000),
+    stream_revision_confirm: clamp(obj.stream_revision_confirm, 1, 8, 2),
+    stream_hop_ms: clamp(obj.stream_hop_ms, 100, 5000, 400),
+    stream_window_ms: clamp(obj.stream_window_ms, 200, 20000, 1200),
+    stream_min_speech_ms: clamp(obj.stream_min_speech_ms, 0, 5000, 280),
+    vad_margin_db: clamp(obj.vad_margin_db, 0, 40, 9),
+    stream_draft_model: text(obj.stream_draft_model, "whisper-base"),
+    kb_stream_phase_a: choice(obj.kb_stream_phase_a, ["auto", "always", "never"] as const, "auto"),
+    kb_stream_rewrite_high_only: flag(obj.kb_stream_rewrite_high_only, false),
+    polish_mode: choice(obj.polish_mode, ["end_only", "debounce", "off"] as const, "end_only"),
   };
 }
 
@@ -242,6 +276,19 @@ export function backendSettings(settings: Settings): Record<string, unknown> {
     asr_warmup: settings.asr_warmup,
     llm_warmup: settings.llm_warmup,
     endpoints: settings.endpoints,
+    streaming_asr: settings.streaming_asr,
+    show_partial_in_overlay: settings.show_partial_in_overlay,
+    stream_revision_enabled: settings.stream_revision_enabled,
+    stream_lookback_ms: settings.stream_lookback_ms,
+    stream_revision_confirm: settings.stream_revision_confirm,
+    stream_hop_ms: settings.stream_hop_ms,
+    stream_window_ms: settings.stream_window_ms,
+    stream_min_speech_ms: settings.stream_min_speech_ms,
+    vad_margin_db: settings.vad_margin_db,
+    stream_draft_model: settings.stream_draft_model,
+    kb_stream_phase_a: settings.kb_stream_phase_a,
+    kb_stream_rewrite_high_only: settings.kb_stream_rewrite_high_only,
+    polish_mode: settings.polish_mode,
   };
 }
 

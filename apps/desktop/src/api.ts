@@ -58,6 +58,20 @@ export type Settings = {
   asr_warmup: boolean;
   llm_warmup: boolean;
   endpoints: StoredEndpoint[];
+  /** Master switch. On unless the user turns edge-to-text off. */
+  streaming_asr: boolean;
+  show_partial_in_overlay: boolean;
+  stream_revision_enabled: boolean;
+  stream_lookback_ms: number;
+  stream_revision_confirm: number;
+  stream_hop_ms: number;
+  stream_window_ms: number;
+  stream_min_speech_ms: number;
+  vad_margin_db: number;
+  stream_draft_model: string;
+  kb_stream_phase_a: "auto" | "always" | "never";
+  kb_stream_rewrite_high_only: boolean;
+  polish_mode: "end_only" | "debounce" | "off";
 };
 
 export type ServiceId = "asr" | "llm" | "tts";

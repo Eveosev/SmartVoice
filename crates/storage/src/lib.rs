@@ -52,6 +52,42 @@ fn default_true() -> bool {
     true
 }
 
+fn default_stream_lookback() -> u32 {
+    8_000
+}
+
+fn default_stream_revision_confirm() -> u32 {
+    2
+}
+
+fn default_stream_hop() -> u32 {
+    400
+}
+
+fn default_stream_window() -> u32 {
+    1_200
+}
+
+fn default_stream_min_speech() -> u32 {
+    280
+}
+
+fn default_vad_margin_db() -> f32 {
+    9.0
+}
+
+fn default_stream_draft_model() -> String {
+    "whisper-base".into()
+}
+
+fn default_kb_stream_phase() -> String {
+    "auto".into()
+}
+
+fn default_polish_mode() -> String {
+    "end_only".into()
+}
+
 /// A remote OpenAI-compatible endpoint. The secret stays in the keychain.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StoredEndpoint {
@@ -173,6 +209,39 @@ pub struct AppSettings {
     pub llm_warmup: bool,
     #[serde(default)]
     pub endpoints: Vec<StoredEndpoint>,
+    /// Master switch. On by default; off matches the current release-to-batch path.
+    #[serde(default = "default_true")]
+    pub streaming_asr: bool,
+    /// Partial text in the overlay. The overlay itself lands in a later milestone.
+    #[serde(default = "default_true")]
+    pub show_partial_in_overlay: bool,
+    /// When off, tentative text may only grow.
+    #[serde(default = "default_true")]
+    pub stream_revision_enabled: bool,
+    #[serde(default = "default_stream_lookback")]
+    pub stream_lookback_ms: u32,
+    #[serde(default = "default_stream_revision_confirm")]
+    pub stream_revision_confirm: u32,
+    #[serde(default = "default_stream_hop")]
+    pub stream_hop_ms: u32,
+    #[serde(default = "default_stream_window")]
+    pub stream_window_ms: u32,
+    #[serde(default = "default_stream_min_speech")]
+    pub stream_min_speech_ms: u32,
+    #[serde(default = "default_vad_margin_db")]
+    pub vad_margin_db: f32,
+    /// Draft model for the whisper rolling fallback. Download happens in M1-5.
+    #[serde(default = "default_stream_draft_model")]
+    pub stream_draft_model: String,
+    /// `auto` / `always` / `never`. Phase A itself is a later milestone.
+    #[serde(default = "default_kb_stream_phase")]
+    pub kb_stream_phase_a: String,
+    /// Overlay-only. Does not change the final paste.
+    #[serde(default)]
+    pub kb_stream_rewrite_high_only: bool,
+    /// `end_only` (current polish), `debounce` (stored, not run yet), or `off`.
+    #[serde(default = "default_polish_mode")]
+    pub polish_mode: String,
 }
 
 impl Default for AppSettings {
@@ -210,6 +279,19 @@ impl Default for AppSettings {
             asr_warmup: true,
             llm_warmup: false,
             endpoints: Vec::new(),
+            streaming_asr: true,
+            show_partial_in_overlay: true,
+            stream_revision_enabled: true,
+            stream_lookback_ms: default_stream_lookback(),
+            stream_revision_confirm: default_stream_revision_confirm(),
+            stream_hop_ms: default_stream_hop(),
+            stream_window_ms: default_stream_window(),
+            stream_min_speech_ms: default_stream_min_speech(),
+            vad_margin_db: default_vad_margin_db(),
+            stream_draft_model: default_stream_draft_model(),
+            kb_stream_phase_a: default_kb_stream_phase(),
+            kb_stream_rewrite_high_only: false,
+            polish_mode: default_polish_mode(),
         }
     }
 }
@@ -540,6 +622,57 @@ mod tests {
         assert!(loaded.asr_warmup);
         assert!(!loaded.llm_warmup);
         assert!(loaded.endpoints.is_empty());
+        assert!(loaded.streaming_asr);
+        assert!(loaded.show_partial_in_overlay);
+        assert!(loaded.stream_revision_enabled);
+        assert_eq!(loaded.stream_lookback_ms, 8_000);
+        assert_eq!(loaded.stream_revision_confirm, 2);
+        assert_eq!(loaded.stream_hop_ms, 400);
+        assert_eq!(loaded.stream_window_ms, 1_200);
+        assert_eq!(loaded.stream_min_speech_ms, 280);
+        assert_eq!(loaded.vad_margin_db, 9.0);
+        assert_eq!(loaded.stream_draft_model, "whisper-base");
+        assert_eq!(loaded.kb_stream_phase_a, "auto");
+        assert!(!loaded.kb_stream_rewrite_high_only);
+        assert_eq!(loaded.polish_mode, "end_only");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn streaming_switches_can_all_be_turned_off() {
+        let path =
+            std::env::temp_dir().join(format!("sv-settings-stream-{}.json", std::process::id()));
+        let settings = AppSettings {
+            streaming_asr: false,
+            show_partial_in_overlay: false,
+            stream_revision_enabled: false,
+            stream_lookback_ms: 1_000,
+            stream_revision_confirm: 1,
+            stream_hop_ms: 200,
+            stream_window_ms: 800,
+            stream_min_speech_ms: 0,
+            vad_margin_db: 0.0,
+            stream_draft_model: "whisper-tiny".into(),
+            kb_stream_phase_a: "never".into(),
+            kb_stream_rewrite_high_only: true,
+            polish_mode: "off".into(),
+            ..AppSettings::default()
+        };
+        settings.save(&path).unwrap();
+        let loaded = AppSettings::load(&path);
+        assert!(!loaded.streaming_asr);
+        assert!(!loaded.show_partial_in_overlay);
+        assert!(!loaded.stream_revision_enabled);
+        assert_eq!(loaded.stream_lookback_ms, 1_000);
+        assert_eq!(loaded.stream_revision_confirm, 1);
+        assert_eq!(loaded.stream_hop_ms, 200);
+        assert_eq!(loaded.stream_window_ms, 800);
+        assert_eq!(loaded.stream_min_speech_ms, 0);
+        assert_eq!(loaded.vad_margin_db, 0.0);
+        assert_eq!(loaded.stream_draft_model, "whisper-tiny");
+        assert_eq!(loaded.kb_stream_phase_a, "never");
+        assert!(loaded.kb_stream_rewrite_high_only);
+        assert_eq!(loaded.polish_mode, "off");
         let _ = std::fs::remove_file(&path);
     }
 

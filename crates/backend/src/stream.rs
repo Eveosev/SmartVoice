@@ -34,6 +34,10 @@ pub fn negotiate_stream(streaming_enabled: bool, cap: StreamCap) -> StreamMode {
 }
 
 /// Milestone-1 order: native sidecar, else local whisper rolling, else batch.
+///
+/// This picks among engines that are already acceptable substitutes. A session
+/// must not call it to replace a user-chosen LAN or cloud backend. That path
+/// uses [`selected_stream_cap`] so the selected kind stays put.
 pub fn prefer_stream(
     streaming_enabled: bool,
     native_ready: bool,
@@ -49,6 +53,37 @@ pub fn prefer_stream(
     } else {
         StreamMode::Batch
     }
+}
+
+/// Shown when streaming was requested and this session still finishes in batch.
+pub const BATCH_FALLBACK_NOTICE: &str = "当前后端不支持边说边出字，松开后识别";
+
+/// Capability of the backend the user already selected.
+///
+/// Native is only the local sidecar, and only when that sidecar is ready.
+/// Rolling is only local whisper with a model file on disk. A user URL, or a
+/// sidecar that is not up, stays `None` instead of silently moving to whisper.
+pub fn selected_stream_cap(
+    kind: crate::types::BackendKind,
+    native_ready: bool,
+    whisper_ready: bool,
+) -> StreamCap {
+    use crate::types::BackendKind;
+    match kind {
+        BackendKind::MlxSidecar if native_ready => StreamCap::Native,
+        BackendKind::WhisperInproc if whisper_ready => StreamCap::Rolling,
+        _ => StreamCap::None,
+    }
+}
+
+/// Freeze this at session start. Decoders are not opened here.
+pub fn session_stream_choice(
+    streaming_enabled: bool,
+    cap: StreamCap,
+) -> (StreamMode, Option<&'static str>) {
+    let mode = negotiate_stream(streaming_enabled, cap);
+    let notice = (streaming_enabled && mode == StreamMode::Batch).then_some(BATCH_FALLBACK_NOTICE);
+    (mode, notice)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -173,6 +208,48 @@ mod tests {
         assert_eq!(prefer_stream(true, false, true), StreamMode::Rolling);
         assert_eq!(prefer_stream(true, false, false), StreamMode::Batch);
         assert_eq!(prefer_stream(false, true, true), StreamMode::Batch);
+    }
+
+    #[test]
+    fn session_keeps_the_selected_backend() {
+        use crate::types::BackendKind;
+
+        let native = selected_stream_cap(BackendKind::MlxSidecar, true, true);
+        assert_eq!(
+            session_stream_choice(true, native),
+            (StreamMode::Native, None)
+        );
+        let rolling = selected_stream_cap(BackendKind::WhisperInproc, false, true);
+        assert_eq!(
+            session_stream_choice(true, rolling),
+            (StreamMode::Rolling, None)
+        );
+        let missing = selected_stream_cap(BackendKind::WhisperInproc, false, false);
+        let (mode, notice) = session_stream_choice(true, missing);
+        assert_eq!(mode, StreamMode::Batch);
+        assert_eq!(notice, Some(BATCH_FALLBACK_NOTICE));
+        assert!(notice.unwrap().contains("边说边出字"));
+
+        assert_eq!(
+            selected_stream_cap(BackendKind::LanServer, false, true),
+            StreamCap::None
+        );
+        assert_eq!(
+            selected_stream_cap(BackendKind::CloudOpenai, true, true),
+            StreamCap::None
+        );
+        assert_eq!(
+            selected_stream_cap(BackendKind::MlxSidecar, false, true),
+            StreamCap::None
+        );
+        assert_eq!(
+            session_stream_choice(false, StreamCap::Native),
+            (StreamMode::Batch, None)
+        );
+        assert_eq!(
+            session_stream_choice(false, StreamCap::None),
+            (StreamMode::Batch, None)
+        );
     }
 
     #[test]

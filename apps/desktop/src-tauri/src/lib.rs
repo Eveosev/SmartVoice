@@ -5,7 +5,7 @@ use smartvoice_core::{
     detect_hardware, known_key_names, BackendKind, BackendStatus, CatalogModel, DictationOutcome,
     DictationPhase, DownloadSnap, EndpointView, Engine, FallbackDecideReport, FallbackDecision,
     HardwareInfo, HostInfo, HotkeyAction, HotkeyEvent, Role, Settings, TestReport, APP_NAME,
-    STATUS_EVENT,
+    BATCH_FALLBACK_NOTICE, STATUS_EVENT,
 };
 use smartvoice_hotkey::{
     dictation_hotkey_effect, DictationActivity, DictationHotkeyEffect, HotkeyWatcher, KeyBinding,
@@ -181,11 +181,12 @@ fn finish_locked(app: &AppHandle) -> Result<DictationOutcome, String> {
         .map(|row| row.surface)
         .collect();
     let notice = out.notice.clone();
+    let stream_note = notice.as_deref() == Some(BATCH_FALLBACK_NOTICE);
     emit_state(
         app,
         Some(UiState {
             phase: DictationPhase::Idle,
-            last_text: if notice.is_some() {
+            last_text: if notice.is_some() && !stream_note {
                 None
             } else {
                 Some(out.record.refined_text.clone())

@@ -49,7 +49,8 @@ pub use state::{
     CRASH_LOOP_LIMIT, CRASH_WINDOW_MS,
 };
 pub use stream::{
-    negotiate_stream, prefer_stream, AsrStream, HotwordDelta, Hypothesis, StreamConfig, StreamMode,
+    negotiate_stream, prefer_stream, selected_stream_cap, session_stream_choice, AsrStream,
+    HotwordDelta, Hypothesis, StreamConfig, StreamMode, BATCH_FALLBACK_NOTICE,
 };
 pub use traits::{AsrBackend, AsrCaps, LlmBackend, PrepareOpts, PrepareReason, StreamCap};
 pub use types::*;
