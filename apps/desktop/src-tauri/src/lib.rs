@@ -52,11 +52,32 @@ fn ui(
     }
 }
 
+/// Routine command timings. Hidden unless `RUST_LOG` asks for `debug` or `trace`.
 fn log_cmd(name: &str, started: std::time::Instant) {
+    if !cmd_timing_enabled() {
+        return;
+    }
     eprintln!(
         "smartvoice: {name} took {}ms",
         started.elapsed().as_millis()
     );
+}
+
+fn cmd_timing_enabled() -> bool {
+    std::env::var("RUST_LOG")
+        .map(|raw| cmd_timing_requested(&raw))
+        .unwrap_or(false)
+}
+
+fn cmd_timing_requested(raw: &str) -> bool {
+    raw.split(',').any(|part| {
+        let level = part
+            .rsplit_once('=')
+            .map(|(_, level)| level)
+            .unwrap_or(part)
+            .trim();
+        level.eq_ignore_ascii_case("debug") || level.eq_ignore_ascii_case("trace")
+    })
 }
 
 fn emit_kb(app: &AppHandle, reason: &str) {
@@ -1162,4 +1183,19 @@ pub fn run() {
             #[cfg(not(target_os = "macos"))]
             let _ = (app, event);
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cmd_timing_requested;
+
+    #[test]
+    fn command_timings_stay_quiet_unless_debug_or_trace() {
+        assert!(!cmd_timing_requested(""));
+        assert!(!cmd_timing_requested("info"));
+        assert!(!cmd_timing_requested("warn,smartvoice_desktop=info"));
+        assert!(cmd_timing_requested("debug"));
+        assert!(cmd_timing_requested("TRACE"));
+        assert!(cmd_timing_requested("info,smartvoice_desktop=debug"));
+    }
 }

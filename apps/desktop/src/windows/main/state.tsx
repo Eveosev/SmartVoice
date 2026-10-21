@@ -203,8 +203,11 @@ export function AppState({ children }: { children: ReactNode }) {
     let stop = () => {};
     void inTauri().then(setTauri);
     void (async () => {
-      await Promise.all([loadSettings(), refreshHistory(), loadModel()]);
-      setReady(true);
+      try {
+        await Promise.all([loadSettings(), refreshHistory(), loadModel()]);
+      } finally {
+        setReady(true);
+      }
     })();
     void listenState((state) => {
       setPhase(state.phase);
@@ -241,6 +244,28 @@ export function AppState({ children }: { children: ReactNode }) {
       stopBackend();
     };
   }, [loadModel, loadSettings, refreshHistory, toast]);
+
+  useEffect(() => {
+    if (!ready) return;
+    const splash = document.getElementById("boot");
+    if (!splash) return;
+    let gone = false;
+    const finish = () => {
+      if (gone) return;
+      gone = true;
+      splash.remove();
+    };
+    splash.classList.add("is-done");
+    const onEnd = (event: TransitionEvent) => {
+      if (event.target === splash && event.propertyName === "opacity") finish();
+    };
+    splash.addEventListener("transitionend", onEnd);
+    const timer = window.setTimeout(finish, 420);
+    return () => {
+      splash.removeEventListener("transitionend", onEnd);
+      window.clearTimeout(timer);
+    };
+  }, [ready]);
 
   useEffect(() => {
     return watchSystemTheme(() => {

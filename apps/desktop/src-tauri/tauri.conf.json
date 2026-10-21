@@ -18,6 +18,7 @@
         "title": "SmartVoice",
         "width": 1080,
         "height": 720,
+        "backgroundColor": [250, 246, 238, 255],
         "url": "src/windows/main/index.html"
       },
       {

@@ -14,11 +14,142 @@
           if (choice === "light" || choice === "dark") {
             document.documentElement.setAttribute("data-theme", choice);
           }
+          var dark =
+            choice === "dark" ||
+            (choice !== "light" && window.matchMedia("(prefers-color-scheme: dark)").matches);
+          document.documentElement.style.backgroundColor = dark ? "#11140f" : "#faf6ee";
         } catch (e) {}
       })();
     </script>
+    <style>
+      html,
+      body {
+        margin: 0;
+        background: #faf6ee;
+        color: #2b2520;
+      }
+      #boot {
+        position: fixed;
+        inset: 0;
+        z-index: 30;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 16px;
+        background: #faf6ee;
+        color: #2b2520;
+        font-family: "PingFang SC", "Noto Sans CJK SC", "Noto Sans SC", "WenQuanYi Micro Hei", system-ui, sans-serif;
+        opacity: 1;
+        transition: opacity 280ms cubic-bezier(0.2, 0.8, 0.2, 1);
+      }
+      #boot.is-done {
+        opacity: 0;
+        pointer-events: none;
+      }
+      #boot .mark {
+        width: 72px;
+        height: 72px;
+        display: block;
+      }
+      #boot .mark-bg {
+        fill: #c2410c;
+      }
+      #boot .mark-wave {
+        fill: none;
+        stroke: #faf6ee;
+        stroke-width: 3.2;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+      }
+      #boot .name {
+        font-size: 22px;
+        line-height: 30px;
+        font-weight: 600;
+        letter-spacing: 0.01em;
+      }
+      #boot .hint {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        margin-top: -4px;
+        color: #8c8173;
+        font-size: 13px;
+        line-height: 19px;
+      }
+      #boot .spin {
+        width: 14px;
+        height: 14px;
+        border-radius: 50%;
+        border: 2px solid #e6dccb;
+        border-top-color: #c2410c;
+        animation: boot-spin 0.9s linear infinite;
+      }
+      @keyframes boot-spin {
+        to {
+          transform: rotate(360deg);
+        }
+      }
+      html[data-theme="dark"],
+      html[data-theme="dark"] body,
+      html[data-theme="dark"] #boot {
+        background: #11140f;
+        color: #e8efe3;
+      }
+      html[data-theme="dark"] #boot .mark-bg {
+        fill: #7cb342;
+      }
+      html[data-theme="dark"] #boot .mark-wave {
+        stroke: #11140f;
+      }
+      html[data-theme="dark"] #boot .hint {
+        color: #9aa894;
+      }
+      html[data-theme="dark"] #boot .spin {
+        border-color: #2c3528;
+        border-top-color: #7cb342;
+      }
+      @media (prefers-color-scheme: dark) {
+        html:not([data-theme="light"]),
+        html:not([data-theme="light"]) body,
+        html:not([data-theme="light"]) #boot {
+          background: #11140f;
+          color: #e8efe3;
+        }
+        html:not([data-theme="light"]) #boot .mark-bg {
+          fill: #7cb342;
+        }
+        html:not([data-theme="light"]) #boot .mark-wave {
+          stroke: #11140f;
+        }
+        html:not([data-theme="light"]) #boot .hint {
+          color: #9aa894;
+        }
+        html:not([data-theme="light"]) #boot .spin {
+          border-color: #2c3528;
+          border-top-color: #7cb342;
+        }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        #boot {
+          transition: none;
+        }
+        #boot .spin {
+          animation: none;
+          border-top-color: inherit;
+        }
+      }
+    </style>
   </head>
   <body>
+    <div id="boot" role="status" aria-live="polite">
+      <svg class="mark" viewBox="0 0 72 72" aria-hidden="true">
+        <rect class="mark-bg" width="72" height="72" rx="18" />
+        <path class="mark-wave" d="M16 38c4-12 6-12 10 0s6 12 10 0 6-12 10 0 6 12 10 0" />
+      </svg>
+      <div class="name">SmartVoice</div>
+      <div class="hint"><span class="spin" aria-hidden="true"></span>启动中…</div>
+    </div>
     <div id="root"></div>
     <script type="module" src="./main.tsx"></script>
   </body>
