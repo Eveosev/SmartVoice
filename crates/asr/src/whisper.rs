@@ -373,9 +373,20 @@ impl WhisperCppBackend {
         let started = Instant::now();
         loop {
             match self.inner.try_lock() {
-                Ok(guard) => return Ok(guard),
-                Err(TryLockError::Poisoned(err)) => return Ok(err.into_inner()),
+                Ok(guard) => {
+                    // The draft's cancel must not abort the pass that now owns
+                    // the slot. The deadline stays so this pass can still time out.
+                    self.gate.abort.store(false, Ordering::SeqCst);
+                    return Ok(guard);
+                }
+                Err(TryLockError::Poisoned(err)) => {
+                    self.gate.abort.store(false, Ordering::SeqCst);
+                    return Ok(err.into_inner());
+                }
                 Err(TryLockError::WouldBlock) => {
+                    // Metal leaves this mutex held until the GPU graph returns.
+                    // A set abort flag means release already asked that graph
+                    // to stop; waiting out SLOT_WAIT (8s) is the stall.
                     if self.gate.abort_requested() || started.elapsed() >= SLOT_WAIT {
                         return Err(AsrError::Inference("识别超时".into()));
                     }
@@ -596,6 +607,40 @@ mod tests {
         };
         let path = Path::new("/models/whisper-base/ggml-base.bin");
         assert!(matches!(lease.request(path), LeaseOp::Load(_)));
+    }
+
+    #[test]
+    fn lock_timed_does_not_sit_out_slot_wait_when_cancel_is_set() {
+        let backend = std::sync::Arc::new(WhisperCppBackend::unconfigured());
+        let _hold = backend.inner.lock().unwrap_or_else(|err| err.into_inner());
+        backend.request_cancel();
+        let worker = std::sync::Arc::clone(&backend);
+        let started = Instant::now();
+        let result = std::thread::spawn(move || {
+            worker
+                .lock_timed()
+                .map(|_| ())
+                .map_err(|err| err.to_string())
+        })
+        .join()
+        .expect("lock thread");
+        let elapsed = started.elapsed();
+        assert!(result.is_err(), "{result:?}");
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "cancel should not wait out SLOT_WAIT, elapsed={elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn acquiring_the_slot_clears_a_stale_abort_and_keeps_the_deadline() {
+        let backend = WhisperCppBackend::unconfigured();
+        backend.arm_deadline(Duration::from_secs(20));
+        backend.request_cancel();
+        let guard = backend.lock_timed().expect("free slot");
+        assert!(!backend.gate.abort.load(Ordering::SeqCst));
+        assert_ne!(backend.gate.deadline_unix_ms.load(Ordering::SeqCst), 0);
+        drop(guard);
     }
 
     #[test]

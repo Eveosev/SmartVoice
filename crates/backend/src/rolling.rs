@@ -154,10 +154,15 @@ struct Shared {
 type DecodeFn = Box<dyn FnMut(&[i16], u64, u64, &str, &AtomicBool) -> String + Send>;
 
 /// How long release waits for the draft thread after cancelling it.
-/// The worker holds the whisper slot mutex inside `whisper_full`. Joining
-/// without a bound is the hang: finish never reaches the final pass, and the
-/// overlay stays on “正在识别…”.
-const DRAFT_JOIN_WAIT: std::time::Duration = std::time::Duration::from_secs(8);
+///
+/// Metal does not poll the ggml abort callback during a GPU graph: whisper's
+/// scheduler never installs it on the Metal backend, and `ggml_metal_graph_compute`
+/// only consults the callback between extra command buffers while a GPU capture
+/// is active. The in-flight `whisper_full` therefore runs until the graph
+/// returns. Waiting the old 8s slot budget here is the release stall. 800ms
+/// covers a CPU encode that does honor the callback (~450ms on an 8s buffer)
+/// and gives up when Metal is still inside the graph.
+const DRAFT_JOIN_WAIT: std::time::Duration = std::time::Duration::from_millis(800);
 /// Consecutive steps slower than the current hop before the draft widens it.
 const BACKOFF_STREAK: u32 = 3;
 const BACKOFF_MAX_MULT: u32 = 8;

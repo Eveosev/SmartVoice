@@ -34,6 +34,7 @@ pub struct PartialEvent {
     pub step_ms: u64,
 }
 
+#[derive(Clone)]
 pub struct RollingReport {
     pub stream_text: String,
     pub stats: StreamStats,
@@ -72,6 +73,19 @@ impl RollingHandle {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(handle) = self.join.take() {
             let _ = handle.join();
+        }
+    }
+
+    /// Ask the feeder to stop, and do not wait for the whisper call it is in.
+    /// The join runs on `smartvoice-draft-detach` so release can return.
+    pub fn detach(mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.join.take() {
+            let _ = std::thread::Builder::new()
+                .name("smartvoice-draft-detach".into())
+                .spawn(move || {
+                    let _ = handle.join();
+                });
         }
     }
 }
@@ -198,6 +212,9 @@ fn run_feeder(
             session_id: &launch.session_id,
             events,
         });
+        // Release reads this without joining, so a hallucination can be
+        // discarded before the in-flight draft returns.
+        *stream_text.lock().unwrap_or_else(|err| err.into_inner()) = aligner.stream_text();
         std::thread::sleep(Duration::from_millis(20));
     }
 

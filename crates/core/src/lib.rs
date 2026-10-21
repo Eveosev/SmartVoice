@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 mod align;
@@ -58,6 +58,8 @@ pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// ends with [`RECOGNITION_TIMEOUT_NOTICE`] and the overlay returns to idle.
 pub const FINAL_PASS_TIMEOUT: Duration = Duration::from_secs(20);
 pub const RECOGNITION_TIMEOUT_NOTICE: &str = "识别超时，请再试一次";
+/// Shown when release finds no voiced speech. The overlay fades this out in under 300ms.
+pub const NO_SPEECH_NOTICE: &str = "没听到说话";
 
 #[derive(Debug, Error)]
 pub enum CoreError {
@@ -110,6 +112,78 @@ pub struct DictationOutcome {
     pub notice: Option<String>,
 }
 
+/// Result of deciding a release before any whisper wait.
+pub enum ReleaseStep {
+    /// No voiced speech, or the draft text is only a hallucination.
+    Done(DictationOutcome),
+    /// Real speech. The caller joins the draft without holding the engine mutex.
+    Pending(PendingRelease),
+}
+
+/// In-flight draft handed off so release can wait outside the engine mutex.
+pub struct PendingRelease {
+    release_at: std::time::Instant,
+    voiced_ms: u32,
+    rolling: Option<rolling::RollingHandle>,
+}
+
+impl PendingRelease {
+    pub fn join_draft(&mut self) {
+        if let Some(handle) = self.rolling.as_mut() {
+            handle.join();
+        }
+    }
+}
+
+pub enum Drafted {
+    Done(DictationOutcome),
+    Ready(WhisperJob),
+}
+
+/// Final pass prepared while the engine lock is held. `execute` does not take it.
+pub struct WhisperJob {
+    backends: Arc<BackendManager>,
+    chunk: AudioChunk,
+    request: AsrRequest,
+    model_id: String,
+    search: ModelSearch,
+    history_id: String,
+    release_at: std::time::Instant,
+    voiced_ms: u32,
+    rolling_report: Option<rolling::RollingReport>,
+}
+
+/// Opaque dictate result. Keeps the backend report type inside this crate.
+pub struct WhisperRun {
+    report: Result<DictateReport, CoreError>,
+}
+
+impl WhisperJob {
+    pub fn execute(&self, mut on_download: impl FnMut(u64, Option<u64>)) -> WhisperRun {
+        WhisperRun {
+            report: self
+                .backends
+                .dictate(
+                    &self.chunk,
+                    &self.request,
+                    &self.model_id,
+                    &self.search,
+                    &mut on_download,
+                    &self.history_id,
+                )
+                .map_err(CoreError::from),
+        }
+    }
+
+    fn audio_ms(&self) -> u64 {
+        self.chunk.duration_ms()
+    }
+
+    fn samples(&self) -> usize {
+        self.chunk.pcm.len()
+    }
+}
+
 pub struct Paths {
     pub data_dir: PathBuf,
     pub db_path: PathBuf,
@@ -158,7 +232,12 @@ pub struct Engine {
     /// Last request passed to ASR. Read by tests; also useful when tracing a session.
     #[allow(dead_code)]
     last_asr: Option<AsrRequest>,
-    backends: BackendManager,
+    backends: Arc<BackendManager>,
+    /// Public settings. Readers do not take the engine mutex, so a draft or
+    /// final pass cannot stall the settings page.
+    settings_snap: Arc<RwLock<AppSettings>>,
+    /// Full card list for the dictionary page when the engine mutex is busy.
+    cards_snap: Arc<RwLock<Vec<EntityCard>>>,
     secrets: Arc<dyn SecretStore>,
     downloads: Arc<Mutex<BTreeMap<String, catalog::DownloadJob>>>,
     endpoint_health: Mutex<BTreeMap<String, catalog::EndpointHealth>>,
@@ -189,12 +268,14 @@ impl Engine {
         let db = smartvoice_storage::Database::open(&paths.db_path)?;
         let kb = KbStore::open(db)?;
         let settings = AppSettings::load(&paths.settings_path);
-        let backends = BackendManager::from_settings(
+        let backends = Arc::new(BackendManager::from_settings(
             &settings.model_id,
             settings.llm_enabled,
             &settings.llm_base_url,
             &settings.llm_model,
-        );
+        ));
+        let settings_snap = Arc::new(RwLock::new(settings.clone()));
+        let cards_snap = Arc::new(RwLock::new(Vec::new()));
         let engine = Self {
             settings,
             paths,
@@ -214,6 +295,8 @@ impl Engine {
             profile_dirty: false,
             last_asr: None,
             backends,
+            settings_snap,
+            cards_snap,
             secrets,
             downloads: Arc::new(Mutex::new(BTreeMap::new())),
             endpoint_health: Mutex::new(BTreeMap::new()),
@@ -229,6 +312,8 @@ impl Engine {
         }
         engine.backends.refresh_initial(&engine.model_search());
         engine.kick_asr_warmup();
+        let _ = engine.settings_view();
+        engine.refresh_cards_snap();
         Ok(engine)
     }
 
@@ -274,6 +359,7 @@ impl Engine {
                 self.profile_dirty = was_dirty;
                 return Err(err.into());
             }
+            let _ = self.settings_view();
             return Ok(());
         }
         let search = self.model_search();
@@ -283,6 +369,7 @@ impl Engine {
         }
         self.profile_dirty = false;
         self.settings.save(&self.paths.settings_path)?;
+        let _ = self.settings_view();
         Ok(())
     }
 
@@ -292,7 +379,38 @@ impl Engine {
         settings.llm_api_key = None;
         settings.asr_has_key = self.load_secret(ASR_KEY_ACCOUNT).is_some();
         settings.llm_has_key = self.load_secret(LLM_KEY_ACCOUNT).is_some();
+        *self
+            .settings_snap
+            .write()
+            .unwrap_or_else(|err| err.into_inner()) = settings.clone();
         settings
+    }
+
+    /// Settings snapshot. The lock is not the engine mutex and is not held
+    /// across inference.
+    pub fn settings_handle(&self) -> Arc<RwLock<AppSettings>> {
+        Arc::clone(&self.settings_snap)
+    }
+
+    /// Card snapshot. The dictionary page reads this when the engine mutex is busy.
+    pub fn cards_handle(&self) -> Arc<RwLock<Vec<EntityCard>>> {
+        Arc::clone(&self.cards_snap)
+    }
+
+    fn refresh_cards_snap(&self) {
+        let cards = self
+            .kb
+            .list_cards(CardQuery {
+                search: None,
+                project_id: None,
+                include_deleted: false,
+                limit: 10_000,
+            })
+            .unwrap_or_default();
+        *self
+            .cards_snap
+            .write()
+            .unwrap_or_else(|err| err.into_inner()) = cards;
     }
 
     pub fn secrets_handle(&self) -> Arc<dyn SecretStore> {
@@ -340,11 +458,21 @@ impl Engine {
     }
 
     pub fn list_cards(&self, q: CardQuery) -> Result<Vec<EntityCard>, CoreError> {
-        Ok(self.kb.list_cards(q)?)
+        let unfiltered = q.search.is_none() && q.project_id.is_none() && !q.include_deleted;
+        let cards = self.kb.list_cards(q)?;
+        if unfiltered {
+            *self
+                .cards_snap
+                .write()
+                .unwrap_or_else(|err| err.into_inner()) = cards.clone();
+        }
+        Ok(cards)
     }
 
     pub fn upsert_card(&mut self, card: EntityCard) -> Result<EntityCard, CoreError> {
-        Ok(self.kb.upsert_card(card)?)
+        let saved = self.kb.upsert_card(card)?;
+        self.refresh_cards_snap();
+        Ok(saved)
     }
 
     pub fn find_duplicate_card(
@@ -360,11 +488,15 @@ impl Engine {
     }
 
     pub fn delete_card(&mut self, id: &str) -> Result<(), CoreError> {
-        Ok(self.kb.delete_card(id)?)
+        self.kb.delete_card(id)?;
+        self.refresh_cards_snap();
+        Ok(())
     }
 
     pub fn import_cards_csv(&mut self, csv: &str) -> Result<ImportReport, CoreError> {
-        Ok(self.kb.import_csv(csv)?)
+        let report = self.kb.import_csv(csv)?;
+        self.refresh_cards_snap();
+        Ok(report)
     }
 
     pub fn export_cards_csv(&self) -> Result<String, CoreError> {
@@ -402,7 +534,9 @@ impl Engine {
         surface: &str,
         card_id: Option<&str>,
     ) -> Result<EntityCard, CoreError> {
-        Ok(self.kb.add_term(surface, card_id)?)
+        let card = self.kb.add_term(surface, card_id)?;
+        self.refresh_cards_snap();
+        Ok(card)
     }
 
     pub fn retrieval_debug(&self, history_id: &str) -> Result<Vec<RetrievalLogEntry>, CoreError> {
@@ -455,7 +589,7 @@ impl Engine {
     }
 
     pub fn model_status(&self) -> Result<ModelStatus, CoreError> {
-        Ok(status_for(&self.settings.model_id, &self.model_search())?)
+        model_status_for(&self.settings, &self.paths.models_dir)
     }
 
     pub fn ensure_model(
@@ -510,84 +644,338 @@ impl Engine {
         &mut self,
         on_download: impl FnMut(u64, Option<u64>),
     ) -> Result<DictationOutcome, CoreError> {
-        let release_at = std::time::Instant::now();
-        // The callback must stop touching the pipe before we join the feeder.
-        self.capture.release_input();
-        let rolling_report = self.stop_rolling();
-        let wait_ms = u64::try_from(release_at.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let drafts_dropped = rolling_report
-            .as_ref()
-            .map(|report| report.stats.dropped)
-            .unwrap_or(0);
-        if rolling_report
-            .as_ref()
-            .is_some_and(|report| report.draft_abandoned)
-        {
-            let audio_ms = self.stop_capture_ms();
-            Self::log_final_start(wait_ms, audio_ms, drafts_dropped);
-            if let Some(report) = rolling_report.as_ref() {
-                rolling::log_stream_vs_final(report, "");
-            }
-            return Ok(self.recognition_timeout(audio_ms));
+        match self.begin_release()? {
+            ReleaseStep::Done(out) => Ok(out),
+            ReleaseStep::Pending(pending) => self.finish_joined(pending, on_download),
         }
+    }
+
+    /// Classify the take from VAD before waiting on the draft slot.
+    ///
+    /// No voiced speech detaches the draft and returns immediately. A cough is
+    /// a short transient, so it never reaches the final pass or the 8s slot wait.
+    pub fn begin_release(&mut self) -> Result<ReleaseStep, CoreError> {
         if !matches!(self.phase, DictationPhase::Recording) {
             if self.capture.is_running() {
                 let _ = self.capture.stop();
             }
             return Err(CoreError::NotRecording);
         }
-        let stopped = self.capture.stop_detailed()?;
-        Self::log_final_start(wait_ms, stopped.duration_ms, drafts_dropped);
-        if stream::discard_reason(stopped.duration_ms, stopped.saw_speech).is_some() {
-            if let Some(report) = rolling_report.as_ref() {
+        let release_at = std::time::Instant::now();
+        self.capture.release_input();
+        let snap = self.capture.speech_snapshot();
+        let preview = self
+            .rolling
+            .as_ref()
+            .map(|handle| handle.report().stream_text)
+            .unwrap_or_default();
+        if !snap.saw_speech || stream::is_hallucination_phrase(&preview) {
+            self.detach_rolling();
+            let duration_ms = self.stop_capture_ms();
+            let outcome = if stream::is_hallucination_phrase(&preview) {
+                "hallucination"
+            } else {
+                "no-speech"
+            };
+            log_release(release_at, outcome, duration_ms, snap.voiced_ms);
+            return Ok(ReleaseStep::Done(self.no_speech_outcome(duration_ms)));
+        }
+        let rolling = self.rolling.take();
+        Ok(ReleaseStep::Pending(PendingRelease {
+            release_at,
+            voiced_ms: snap.voiced_ms,
+            rolling,
+        }))
+    }
+
+    fn finish_joined(
+        &mut self,
+        pending: PendingRelease,
+        on_download: impl FnMut(u64, Option<u64>),
+    ) -> Result<DictationOutcome, CoreError> {
+        match self.draft_joined(pending)? {
+            Drafted::Done(out) => Ok(out),
+            Drafted::Ready(job) => self.run_job(job, on_download),
+        }
+    }
+
+    /// Join is a no-op when the caller already joined outside the engine mutex.
+    pub fn draft_joined(&mut self, mut pending: PendingRelease) -> Result<Drafted, CoreError> {
+        pending.join_draft();
+        let report = pending.rolling.as_ref().map(|handle| handle.report());
+        drop(pending.rolling.take());
+        let drafts_dropped = report.as_ref().map(|item| item.stats.dropped).unwrap_or(0);
+        if report.as_ref().is_some_and(|item| item.draft_abandoned) {
+            let audio_ms = self.stop_capture_ms();
+            log_release(pending.release_at, "abandoned", audio_ms, pending.voiced_ms);
+            let wait_ms = elapsed_ms(pending.release_at);
+            Self::log_final_start(wait_ms, audio_ms, drafts_dropped);
+            if let Some(report) = report.as_ref() {
                 rolling::log_stream_vs_final(report, "");
+            }
+            return Ok(Drafted::Done(self.recognition_timeout(audio_ms)));
+        }
+        if report.as_ref().is_some_and(draft_produced_no_speech) {
+            let audio_ms = self.stop_capture_ms();
+            log_release(
+                pending.release_at,
+                "hallucination",
+                audio_ms,
+                pending.voiced_ms,
+            );
+            return Ok(Drafted::Done(self.no_speech_outcome(audio_ms)));
+        }
+        let stopped = self.capture.stop_detailed()?;
+        let wait_ms = elapsed_ms(pending.release_at);
+        Self::log_final_start(wait_ms, stopped.duration_ms, drafts_dropped);
+        if !stopped.saw_speech {
+            log_release(
+                pending.release_at,
+                "no-speech",
+                stopped.duration_ms,
+                pending.voiced_ms,
+            );
+            return Ok(Drafted::Done(self.no_speech_outcome(stopped.duration_ms)));
+        }
+        self.phase = DictationPhase::Transcribing;
+        let (_ctx, hotwords) = self.hotwords_for_turn()?;
+        let request = AsrRequest {
+            language_hint: resolve_language_hint(self.settings.language.as_deref()),
+            hotwords: hotwords.surfaces.clone(),
+            initial_prompt: build_initial_prompt(
+                self.settings.language.as_deref(),
+                &hotwords.prompt_suffix,
+            ),
+        };
+        if !hotwords.surfaces.is_empty() {
+            eprintln!(
+                "smartvoice: initial_prompt={}",
+                request.initial_prompt.as_deref().unwrap_or("")
+            );
+        }
+        self.last_asr = Some(request.clone());
+        Ok(Drafted::Ready(WhisperJob {
+            backends: Arc::clone(&self.backends),
+            chunk: stopped.chunk,
+            request,
+            model_id: self.model_id_for_turn(),
+            search: self.model_search(),
+            history_id: Uuid::new_v4().to_string(),
+            release_at: pending.release_at,
+            voiced_ms: pending.voiced_ms,
+            rolling_report: report,
+        }))
+    }
+
+    pub fn arm_final_budget(&self) {
+        self.backends.arm_final_budget(FINAL_PASS_TIMEOUT);
+    }
+
+    pub fn clear_final_budget(&self) {
+        self.backends.clear_final_budget();
+    }
+
+    pub fn scripted_decode(&self) -> bool {
+        self.scripted.is_some()
+    }
+
+    pub fn run_prepared_job(
+        &mut self,
+        job: WhisperJob,
+        on_download: impl FnMut(u64, Option<u64>),
+    ) -> Result<DictationOutcome, CoreError> {
+        self.run_job(job, on_download)
+    }
+
+    fn run_job(
+        &mut self,
+        job: WhisperJob,
+        on_download: impl FnMut(u64, Option<u64>),
+    ) -> Result<DictationOutcome, CoreError> {
+        if let Some(scripted) = &self.scripted {
+            let transcript = scripted.transcribe(&job.chunk, &job.request)?;
+            let out = self.commit_transcript(
+                job.history_id.clone(),
+                job.model_id.clone(),
+                job.audio_ms(),
+                transcript,
+            )?;
+            log_release(job.release_at, "final", job.audio_ms(), job.voiced_ms);
+            if let Some(report) = job.rolling_report.as_ref() {
+                rolling::log_stream_vs_final(report, &out.record.transcript);
             }
             self.finish_session();
-            return Ok(DictationOutcome {
-                record: HistoryRecord {
-                    id: Uuid::new_v4().to_string(),
-                    mode: "voice_transcript".into(),
-                    transcript: String::new(),
-                    refined_text: String::new(),
-                    duration_ms: stopped.duration_ms,
-                    audio_path: None,
-                    model: None,
-                    created_at: now_secs(),
-                },
-                injected: false,
-                notice: Some("没有听到声音".into()),
-            });
+            return Ok(out);
         }
-        let duration_ms = stopped.duration_ms;
-        let samples = stopped.chunk.pcm.len();
-        let chunk = stopped.chunk;
-        self.phase = DictationPhase::Transcribing;
         self.backends.arm_final_budget(FINAL_PASS_TIMEOUT);
         let decode_at = std::time::Instant::now();
-        let outcome = self.transcribe_chunk(chunk, on_download);
+        let run = job.execute(on_download);
         self.backends.clear_final_budget();
-        let decode_ms = u64::try_from(decode_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let decode_ms = elapsed_ms(decode_at);
         Self::log_final_decode(
             decode_ms,
-            duration_ms,
+            job.audio_ms(),
             self.backends.asr_final_threads(),
-            samples,
+            job.samples(),
         );
-        if outcome.as_ref().is_err_and(Self::is_recognition_timeout) {
-            if let Some(report) = rolling_report.as_ref() {
-                rolling::log_stream_vs_final(report, "");
+        self.finish_job(job, run)
+    }
+
+    /// Commit a whisper pass that ran without the engine mutex.
+    pub fn finish_job(
+        &mut self,
+        job: WhisperJob,
+        run: WhisperRun,
+    ) -> Result<DictationOutcome, CoreError> {
+        let release_at = job.release_at;
+        let audio_ms = job.audio_ms();
+        let voiced_ms = job.voiced_ms;
+        let rolling_report = job.rolling_report.clone();
+        let out = match run.report {
+            Err(err) if Self::is_recognition_timeout(&err) => {
+                if let Some(report) = rolling_report.as_ref() {
+                    rolling::log_stream_vs_final(report, "");
+                }
+                log_release(release_at, "timeout", audio_ms, voiced_ms);
+                return Ok(self.recognition_timeout(audio_ms));
             }
-            return Ok(self.recognition_timeout(duration_ms));
-        }
-        if let (Some(report), Ok(out)) = (rolling_report.as_ref(), outcome.as_ref()) {
+            Err(err) => {
+                self.finish_session();
+                return Err(err);
+            }
+            Ok(DictateReport::Paste {
+                transcript,
+                recovered,
+            }) => {
+                self.apply_recovered(&recovered);
+                self.commit_transcript(job.history_id, job.model_id, audio_ms, transcript)?
+            }
+            Ok(DictateReport::Saved {
+                transcript,
+                refined,
+                audio_path,
+                model,
+                notice,
+                dropped_history_ids,
+            }) => {
+                self.mark_dropped(&dropped_history_ids);
+                let rec = HistoryRecord {
+                    id: job.history_id,
+                    mode: "voice_transcript".into(),
+                    transcript,
+                    refined_text: refined,
+                    duration_ms: audio_ms,
+                    audio_path: audio_path.map(|path| path.display().to_string()),
+                    model: Some(model),
+                    created_at: now_secs(),
+                };
+                self.kb.db().insert_history(&rec)?;
+                self.attach_stream_notice(DictationOutcome {
+                    record: rec,
+                    injected: false,
+                    notice: Some(notice),
+                })
+            }
+        };
+        if let Some(report) = rolling_report.as_ref() {
             rolling::log_stream_vs_final(report, &out.record.transcript);
         }
-        self.finish_session();
-        outcome
+        log_release(release_at, "final", audio_ms, voiced_ms);
+        if out.notice.as_deref() != Some(RECOGNITION_TIMEOUT_NOTICE) {
+            self.finish_session();
+        }
+        Ok(out)
     }
 
     pub fn request_asr_cancel(&self) {
         self.backends.cancel_asr();
+    }
+
+    fn detach_rolling(&mut self) {
+        if let Some(handle) = self.rolling.take() {
+            handle.detach();
+        }
+    }
+
+    fn no_speech_outcome(&mut self, duration_ms: u64) -> DictationOutcome {
+        self.finish_session();
+        DictationOutcome {
+            record: HistoryRecord {
+                id: Uuid::new_v4().to_string(),
+                mode: "voice_transcript".into(),
+                transcript: String::new(),
+                refined_text: String::new(),
+                duration_ms,
+                audio_path: None,
+                model: None,
+                created_at: now_secs(),
+            },
+            injected: false,
+            notice: Some(NO_SPEECH_NOTICE.to_string()),
+        }
+    }
+
+    fn commit_transcript(
+        &mut self,
+        history_id: String,
+        model_id: String,
+        duration_ms: u64,
+        transcript: smartvoice_asr::Transcript,
+    ) -> Result<DictationOutcome, CoreError> {
+        let (ctx, _) = self.hotwords_for_turn()?;
+        let raw = transcript.text.trim().to_string();
+        let outcome = self.kb.retrieve(
+            &smartvoice_kb::Transcript {
+                text: raw.clone(),
+                detected_language: transcript.detected_language.clone(),
+                token_conf: Vec::new(),
+            },
+            &ctx,
+        )?;
+        let mut text = if raw.is_empty() {
+            String::new()
+        } else {
+            apply_rewrite(&raw, &outcome.rewrite)
+        };
+        if self.polish_this_turn() && !text.is_empty() {
+            text = self.polish_or_keep(&text, &outcome);
+        }
+        let password = matches!(self.injector.probe_focus(), Ok(FocusKind::Password));
+        let injected = if text.is_empty() || password {
+            false
+        } else {
+            self.injector.insert_text(&text).is_ok()
+        };
+        let applied: Vec<String> = outcome
+            .log
+            .iter()
+            .filter(|row| row.action == "rewrite" || row.action == "inject")
+            .map(|row| row.card_id.clone())
+            .collect();
+        if !applied.is_empty() {
+            let _ = self.kb.record_applied(&applied);
+        }
+        let rec = HistoryRecord {
+            id: history_id,
+            mode: "voice_transcript".into(),
+            transcript: raw,
+            refined_text: text,
+            duration_ms,
+            audio_path: None,
+            model: Some(model_id),
+            created_at: now_secs(),
+        };
+        self.kb.db().insert_history(&rec)?;
+        let mut log = outcome.log;
+        for row in &mut log {
+            row.history_id = rec.id.clone();
+        }
+        self.kb.insert_retrieval_log(&log)?;
+        Ok(self.attach_stream_notice(DictationOutcome {
+            record: rec,
+            injected,
+            notice: None,
+        }))
     }
 
     fn stop_capture_ms(&mut self) -> u64 {
@@ -842,12 +1230,6 @@ impl Engine {
         }));
     }
 
-    fn stop_rolling(&mut self) -> Option<rolling::RollingReport> {
-        let mut handle = self.rolling.take()?;
-        handle.join();
-        Some(handle.report())
-    }
-
     fn finish_session(&mut self) {
         self.session_live = false;
         self.backends.set_dictation_live(false);
@@ -1083,6 +1465,7 @@ impl Engine {
         self.apply_recovered(&effects.recovered);
         self.settings.fallback_policy = effects.report.policy.as_str().to_string();
         self.settings.save(&self.paths.settings_path)?;
+        let _ = self.settings_view();
         Ok(effects.report)
     }
 
@@ -1138,6 +1521,7 @@ impl Engine {
             }
             self.profile_dirty = true;
             self.settings.save(&self.paths.settings_path)?;
+            let _ = self.settings_view();
             return self
                 .backends
                 .statuses(Some(role))
@@ -1162,6 +1546,7 @@ impl Engine {
             }
         }
         self.settings.save(&self.paths.settings_path)?;
+        let _ = self.settings_view();
         Ok(status)
     }
 
@@ -1173,6 +1558,19 @@ impl Engine {
         let chunk = smartvoice_audio::load_wav(path)?;
         self.transcribe_chunk(chunk, on_download)
     }
+}
+
+/// Filesystem model status from a settings snapshot. Does not take the engine
+/// mutex or the whisper slot.
+pub fn model_status_for(
+    settings: &AppSettings,
+    platform_dir: &Path,
+) -> Result<ModelStatus, CoreError> {
+    let mut search = ModelSearch::from_env(settings.models_dir.as_deref());
+    if search.env_dir.is_none() {
+        search.platform_dir = platform_dir.to_path_buf();
+    }
+    Ok(status_for(&settings.model_id, &search)?)
 }
 
 impl From<smartvoice_backend::BackendError> for CoreError {
@@ -1189,6 +1587,25 @@ impl From<smartvoice_backend::BackendError> for CoreError {
             ))),
         }
     }
+}
+
+fn draft_produced_no_speech(report: &rolling::RollingReport) -> bool {
+    if report.stats.steps == 0 {
+        return false;
+    }
+    let text = report.stream_text.trim();
+    text.is_empty() || stream::is_hallucination_phrase(text)
+}
+
+fn log_release(release_at: std::time::Instant, outcome: &str, audio_ms: u64, voiced_ms: u32) {
+    eprintln!(
+        "smartvoice: release outcome={outcome} ms={} audio_ms={audio_ms} voiced_ms={voiced_ms}",
+        release_at.elapsed().as_millis()
+    );
+}
+
+fn elapsed_ms(start: std::time::Instant) -> u64 {
+    u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 fn now_secs() -> i64 {
@@ -1242,8 +1659,9 @@ mod tests {
     use super::*;
     use smartvoice_asr::resolve_initial_prompt;
     use smartvoice_backend::SecretStore;
-    use std::sync::atomic::{AtomicU32, Ordering};
-    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::{mpsc, Arc};
+    use std::time::{Duration, Instant};
 
     fn unique_paths() -> Paths {
         static N: AtomicU32 = AtomicU32::new(0);
@@ -1693,5 +2111,277 @@ mod tests {
         engine.settings.polish_mode = "end_only".into();
         assert!(!engine.polish_this_turn());
         engine.finish_session();
+    }
+
+    struct ReleaseFlag(Arc<AtomicBool>);
+
+    impl Drop for ReleaseFlag {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::SeqCst);
+        }
+    }
+
+    fn tone(ms: usize, amp: f32, hz: f32) -> Vec<i16> {
+        let n = ms.saturating_mul(16);
+        (0..n)
+            .map(|i| {
+                let sample = (i as f32 * hz * std::f32::consts::TAU / 16_000.0).sin() * amp;
+                (sample * 32_767.0).clamp(-32_768.0, 32_767.0) as i16
+            })
+            .collect()
+    }
+
+    fn noise(n: usize, amp: f32, seed: u32) -> Vec<i16> {
+        let mut x = seed | 1;
+        (0..n)
+            .map(|_| {
+                x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let unit = (x >> 8) as f32 / (1u32 << 24) as f32;
+                let sample = (unit * 2.0 - 1.0) * amp;
+                (sample * 32_767.0).clamp(-32_768.0, 32_767.0) as i16
+            })
+            .collect()
+    }
+
+    fn cough_clip() -> Vec<i16> {
+        let mut pcm = noise(8_000, 0.002, 1);
+        pcm.extend(noise(1_920, 0.85, 9));
+        pcm.extend(vec![0; 8_000]);
+        pcm.extend(noise(1_920, 0.85, 11));
+        pcm.extend(vec![0; 16_000 * 2]);
+        pcm
+    }
+
+    fn arm_take(
+        engine: &mut Engine,
+        pcm: &[i16],
+        decode: impl FnMut(&[i16], u64, u64, &str, &AtomicBool) -> String + Send + 'static,
+    ) {
+        engine.settings.asr_warmup = false;
+        engine.phase = DictationPhase::Recording;
+        engine.session_live = true;
+        engine.capture.set_running_for_test(true);
+        engine.capture.inject_16k_for_test(pcm);
+        let stream = smartvoice_backend::RollingStream::with_decoder(
+            smartvoice_backend::StreamConfig::default(),
+            "script",
+            decode,
+        );
+        engine.rolling = Some(rolling::spawn_rolling(rolling::RollingLaunch {
+            view: engine.capture.view(),
+            stream: Box::new(stream),
+            prompt: String::new(),
+            confirm: 2,
+            lookback_ms: 8_000,
+            revision_enabled: true,
+            session_id: "release-test".into(),
+        }));
+    }
+
+    fn wait_until(mut pred: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if pred() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    #[test]
+    fn cough_only_release_discards_without_waiting_for_a_stuck_draft() {
+        let stuck = Arc::new(AtomicBool::new(true));
+        let _clear = ReleaseFlag(Arc::clone(&stuck));
+        let flag = Arc::clone(&stuck);
+        let mut engine = scripted(unique_paths(), "SHOULD_NOT_PASTE");
+        arm_take(
+            &mut engine,
+            &cough_clip(),
+            move |_pcm, _s, _e, _p, cancel| {
+                let started = Instant::now();
+                while flag.load(Ordering::SeqCst) && started.elapsed() < Duration::from_secs(30) {
+                    if cancel.load(Ordering::SeqCst) {
+                        return String::new();
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                String::new()
+            },
+        );
+        let started = Instant::now();
+        let out = engine.finish_dictation(|_, _| {}).unwrap();
+        let ms = started.elapsed();
+        eprintln!("smartvoice: test cough release_ms={}", ms.as_millis());
+        assert!(
+            ms < Duration::from_millis(300),
+            "cough release took {}ms",
+            ms.as_millis()
+        );
+        assert_eq!(out.notice.as_deref(), Some(NO_SPEECH_NOTICE));
+        assert!(out.record.transcript.is_empty());
+        assert!(engine.list_history(10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn release_while_draft_is_stuck_finishes_without_slot_wait() {
+        let stuck = Arc::new(AtomicBool::new(true));
+        let _clear = ReleaseFlag(Arc::clone(&stuck));
+        let started_decode = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stuck);
+        let entered = Arc::clone(&started_decode);
+        let mut engine = scripted(unique_paths(), "SHOULD_NOT_PASTE");
+        arm_take(
+            &mut engine,
+            &tone(1_600, 0.35, 220.0),
+            move |_pcm, _s, _e, _p, _cancel| {
+                entered.store(true, Ordering::SeqCst);
+                let started = Instant::now();
+                while flag.load(Ordering::SeqCst) && started.elapsed() < Duration::from_secs(30) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                String::from("你好")
+            },
+        );
+        assert!(
+            wait_until(|| started_decode.load(Ordering::SeqCst)),
+            "draft never entered the stuck decoder"
+        );
+        let started = Instant::now();
+        let out = engine.finish_dictation(|_, _| {}).unwrap();
+        let ms = started.elapsed();
+        eprintln!("smartvoice: test stuck-draft release_ms={}", ms.as_millis());
+        assert!(
+            ms < Duration::from_millis(1_500),
+            "stuck draft release took {}ms",
+            ms.as_millis()
+        );
+        assert_eq!(out.notice.as_deref(), Some(RECOGNITION_TIMEOUT_NOTICE));
+        assert_ne!(out.record.transcript, "SHOULD_NOT_PASTE");
+        assert!(engine.list_history(10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn hallucination_draft_is_discarded_as_no_speech() {
+        let mut engine = scripted(unique_paths(), "SHOULD_NOT_PASTE");
+        arm_take(
+            &mut engine,
+            &tone(1_600, 0.35, 180.0),
+            |_pcm, _s, _e, _p, _cancel| "谢谢观看".into(),
+        );
+        assert!(
+            wait_until(|| {
+                engine
+                    .rolling
+                    .as_ref()
+                    .is_some_and(|handle| handle.report().stream_text.contains("谢谢观看"))
+            }),
+            "draft text never became the hallucination"
+        );
+        let started = Instant::now();
+        let out = engine.finish_dictation(|_, _| {}).unwrap();
+        let ms = started.elapsed();
+        eprintln!(
+            "smartvoice: test hallucination release_ms={}",
+            ms.as_millis()
+        );
+        assert!(
+            ms < Duration::from_millis(300),
+            "hallucination release took {}ms",
+            ms.as_millis()
+        );
+        assert_eq!(out.notice.as_deref(), Some(NO_SPEECH_NOTICE));
+        assert!(engine.list_history(10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn settings_snapshot_is_readable_while_the_engine_mutex_is_held() {
+        let engine = Arc::new(std::sync::Mutex::new(scripted(unique_paths(), "hi")));
+        let handle = engine.lock().unwrap().settings_handle();
+        let held = Arc::clone(&engine);
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let guard = held.lock().unwrap();
+            locked_tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(400));
+            drop(guard);
+        });
+        locked_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let started = Instant::now();
+        let _settings = handle.read().unwrap_or_else(|err| err.into_inner()).clone();
+        let ms = started.elapsed();
+        eprintln!("smartvoice: test settings snap wait_ms={}", ms.as_millis());
+        assert!(
+            ms < Duration::from_millis(50),
+            "settings snapshot waited {}ms",
+            ms.as_millis()
+        );
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn dictionary_read_returns_while_a_stuck_draft_is_joined() {
+        let stuck = Arc::new(AtomicBool::new(true));
+        let _clear = ReleaseFlag(Arc::clone(&stuck));
+        let started_decode = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stuck);
+        let entered = Arc::clone(&started_decode);
+        let engine = Arc::new(std::sync::Mutex::new(scripted(
+            unique_paths(),
+            "SHOULD_NOT_PASTE",
+        )));
+        {
+            let mut guard = engine.lock().unwrap();
+            arm_take(
+                &mut guard,
+                &tone(1_600, 0.35, 220.0),
+                move |_pcm, _s, _e, _p, _cancel| {
+                    entered.store(true, Ordering::SeqCst);
+                    let started = Instant::now();
+                    while flag.load(Ordering::SeqCst) && started.elapsed() < Duration::from_secs(30)
+                    {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    String::new()
+                },
+            );
+        }
+        assert!(
+            wait_until(|| started_decode.load(Ordering::SeqCst)),
+            "draft never entered the stuck decoder"
+        );
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let worker_engine = Arc::clone(&engine);
+        let worker = std::thread::spawn(move || {
+            let mut guard = worker_engine.lock().unwrap();
+            let step = guard.begin_release().unwrap();
+            drop(guard);
+            ready_tx.send(()).unwrap();
+            match step {
+                ReleaseStep::Pending(mut pending) => pending.join_draft(),
+                ReleaseStep::Done(out) => {
+                    panic!("expected a speech take, notice={:?}", out.notice)
+                }
+            }
+        });
+        ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let started = Instant::now();
+        let cards = engine
+            .lock()
+            .unwrap()
+            .list_cards(smartvoice_kb::CardQuery::all())
+            .unwrap();
+        let ms = started.elapsed();
+        eprintln!(
+            "smartvoice: test list_cards during draft join wait_ms={}",
+            ms.as_millis()
+        );
+        assert!(cards.is_empty());
+        assert!(
+            ms < Duration::from_millis(200),
+            "list_cards waited {}ms while a draft was joining",
+            ms.as_millis()
+        );
+        worker.join().unwrap();
     }
 }

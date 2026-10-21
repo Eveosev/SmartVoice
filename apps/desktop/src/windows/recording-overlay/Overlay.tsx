@@ -100,10 +100,12 @@ function HudFace({
   onDrag: () => void;
 }) {
   const mode: HudMode = visual.mode === "capsule" ? "capsule" : visual.mode;
+  const fleeting = visual.mode === "error" && visual.message === "没听到说话";
   return (
     <div
       className={locked ? "hud is-locked" : "hud"}
       data-mode={mode}
+      data-fleeting={fleeting ? "true" : "false"}
       role="status"
       aria-live="polite"
       aria-label={visual.mode === "dot" ? "SmartVoice 空闲" : undefined}
@@ -142,7 +144,7 @@ function HudFace({
         <>
           <StatusDot tone="danger" />
           <span className="hud-ellipsis" title={visual.message}>
-            识别失败，录音已保存
+            {visual.message}
           </span>
         </>
       ) : (
@@ -337,7 +339,8 @@ export function Overlay() {
 
   useEffect(() => {
     if (!error) return;
-    const id = window.setTimeout(() => setError(null), 3500);
+    const dwell = error === "没听到说话" ? 240 : 3500;
+    const id = window.setTimeout(() => setError(null), dwell);
     return () => window.clearTimeout(id);
   }, [error]);
 

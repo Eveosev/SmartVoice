@@ -220,6 +220,15 @@ pub struct CaptureView {
     pipe: Arc<Mutex<CapturePipe>>,
 }
 
+/// Voiced-speech totals for a take. Safe to read on release without stopping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpeechSnapshot {
+    pub duration_ms: u64,
+    pub saw_speech: bool,
+    /// Frames that passed the tonal / zero-crossing check, accumulated.
+    pub voiced_ms: u32,
+}
+
 /// What [`AudioCapture::stop_detailed`] returns. The chunk is already 16 kHz.
 #[derive(Debug, Clone)]
 pub struct CaptureStop {
@@ -304,6 +313,22 @@ impl AudioCapture {
     #[doc(hidden)]
     pub fn set_running_for_test(&self, on: bool) {
         self.running.store(on, Ordering::Relaxed);
+    }
+
+    /// Voiced-speech decision for release. Does not stop the device.
+    pub fn speech_snapshot(&self) -> SpeechSnapshot {
+        let Ok(pipe) = self.pipe.lock() else {
+            return SpeechSnapshot {
+                duration_ms: 0,
+                saw_speech: false,
+                voiced_ms: 0,
+            };
+        };
+        SpeechSnapshot {
+            duration_ms: pipe.ring.len_ms(),
+            saw_speech: pipe.gate.saw_speech(),
+            voiced_ms: pipe.gate.voiced_ms(),
+        }
     }
 
     /// Latest 30 Hz-friendly level in `0.0..=1.0`. Lock-free for the HUD thread.
@@ -559,11 +584,9 @@ fn consume_pcm(pipe: &mut CapturePipe, level_bits: &AtomicU32, pcm: &[i16]) {
             pcm: frame_pcm,
         };
         if let Some(event) = pipe.gate.push(&frame) {
-            if matches!(event, VadEvent::SpeechStart { .. }) {
-                pipe.saw_speech = true;
-            }
             pipe.events.push_back(event);
         }
+        pipe.saw_speech = pipe.gate.saw_speech();
         level_bits.store(pipe.gate.level().to_bits(), Ordering::Relaxed);
     }
 }

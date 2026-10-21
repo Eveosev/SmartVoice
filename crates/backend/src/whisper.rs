@@ -197,7 +197,11 @@ impl AsrBackend for WhisperInProc {
     }
 
     fn arm_final_budget(&self, budget: std::time::Duration) {
-        self.runtime.clear_cancel();
+        // Do not clear the draft's abort flag before the slot is free.
+        // Metal does not poll that flag inside a GPU graph, so clearing it
+        // and then waiting on the slot is the 8s release stall. `lock_timed`
+        // returns immediately while the flag is set and the slot is held, and
+        // clears the flag only once it owns the slot.
         self.runtime.arm_deadline(budget);
     }
 

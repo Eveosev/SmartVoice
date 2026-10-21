@@ -1042,6 +1042,20 @@ mark {
   width: 360px;
 }
 
+.hud[data-fleeting="true"] {
+  animation: hud-fade-idle 240ms ease forwards;
+}
+
+@keyframes hud-fade-idle {
+  0%,
+  35% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
 .hud[data-mode="card"],
 .hud[data-mode="confirm"] {
   width: 420px;

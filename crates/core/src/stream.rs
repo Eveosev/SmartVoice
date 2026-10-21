@@ -34,6 +34,70 @@ pub enum SessionEnd {
     Finalize,
 }
 
+/// Whisper non-speech tokens. Exact match after peeling brackets and punctuation.
+/// A real sentence that merely contains one of these words is kept.
+const HALLUCINATION_PHRASES: &[&str] = &[
+    "谢谢观看",
+    "感谢观看",
+    "谢谢收看",
+    "感谢收看",
+    "请不吝点赞",
+    "请不吝点赞订阅",
+    "字幕",
+    "咳嗽",
+    "音乐",
+    "掌声",
+    "空白",
+    "thanks for watching",
+    "thank you for watching",
+    "music",
+    "applause",
+    "cough",
+    "blank_audio",
+    "silence",
+];
+
+/// `true` when the draft text is only a known non-speech hallucination.
+/// Empty text is not a hallucination here: the draft may not have produced a step yet.
+pub fn is_hallucination_phrase(text: &str) -> bool {
+    let peeled = peel_hallucination(text);
+    if peeled.is_empty() {
+        return false;
+    }
+    if phrase_is_hallucination(&peeled) {
+        return true;
+    }
+    let parts: Vec<&str> = peeled
+        .split(|c: char| c.is_whitespace() || matches!(c, '，' | ',' | '、' | '/' | '|'))
+        .filter(|part| !part.is_empty())
+        .collect();
+    parts.len() > 1 && parts.iter().copied().all(phrase_is_hallucination)
+}
+
+fn phrase_is_hallucination(text: &str) -> bool {
+    HALLUCINATION_PHRASES.contains(&text)
+}
+
+fn peel_hallucination(text: &str) -> String {
+    let wrappers = [
+        ' ', '。', '，', ',', '.', '!', '！', '?', '？', '、', '…', '"', '“', '”', '\'', '（',
+        '）', '(', ')', '[', ']', '【', '】', '《', '》', '<', '>', '♪', '~',
+    ];
+    let mut s = text.trim().to_string();
+    loop {
+        let next = s
+            .trim()
+            .trim_matches(|c: char| wrappers.contains(&c))
+            .trim()
+            .to_string();
+        if next.len() == s.len() {
+            break;
+        }
+        s = next;
+    }
+    s.to_lowercase()
+}
+
 pub fn discard_reason(duration_ms: u64, saw_speech: bool) -> Option<DiscardReason> {
     if saw_speech {
         return None;
@@ -127,6 +191,19 @@ mod tests {
         assert_eq!(discard_reason(2_000, false), Some(DiscardReason::NoSpeech));
         assert_eq!(discard_reason(120, true), None);
         assert_eq!(discard_reason(4_000, true), None);
+    }
+
+    #[test]
+    fn cough_and_credit_hallucinations_are_not_speech() {
+        assert!(is_hallucination_phrase("谢谢观看"));
+        assert!(is_hallucination_phrase("  谢谢观看。 "));
+        assert!(is_hallucination_phrase("(咳嗽)"));
+        assert!(is_hallucination_phrase("（咳嗽）"));
+        assert!(is_hallucination_phrase("[Music]"));
+        assert!(is_hallucination_phrase("谢谢观看，咳嗽"));
+        assert!(!is_hallucination_phrase(""));
+        assert!(!is_hallucination_phrase("明天开会"));
+        assert!(!is_hallucination_phrase("谢谢观看，明天开会"));
     }
 
     #[test]

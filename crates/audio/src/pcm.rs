@@ -207,9 +207,14 @@ fn sample_to_i16(sample: f32) -> i16 {
     (sample.clamp(-1.0, 1.0) * 32767.0) as i16
 }
 
-/// RMS gate. Speech frames are kept out of the noise floor so a take that
-/// starts loud can still cross `margin_db`. The floor is the 10th percentile
-/// of the last second of non-speech frames, or -55 dBFS until that window fills.
+/// RMS gate plus a voiced-speech check.
+///
+/// Energy alone treats a cough as speech: a cough is loud, but it is a short
+/// broadband transient. A frame counts only when it is also tonal (low spectral
+/// flatness) and its zero-crossing rate sits in the voiced range. `saw_speech`
+/// becomes true once those frames accumulate to `min_speech_ms` (default 280).
+/// The floor is the 10th percentile of the last second of quiet frames, or
+/// -55 dBFS until that window fills.
 #[derive(Debug, Clone)]
 pub struct EnergyGate {
     margin_db: f32,
@@ -218,6 +223,8 @@ pub struct EnergyGate {
     long_pause_ms: u32,
     noise_db: VecDeque<f32>,
     speech_run_ms: u32,
+    /// Speech-like frames over the whole take. A pause does not reset this.
+    voiced_ms: u32,
     silence_run_ms: u32,
     in_speech: bool,
     ever_speech: bool,
@@ -247,6 +254,7 @@ impl EnergyGate {
             long_pause_ms,
             noise_db: VecDeque::new(),
             speech_run_ms: 0,
+            voiced_ms: 0,
             silence_run_ms: 0,
             in_speech: false,
             ever_speech: false,
@@ -260,6 +268,11 @@ impl EnergyGate {
     pub fn saw_speech(&self) -> bool {
         self.ever_speech
     }
+
+    /// Milliseconds of frames that passed the voiced-speech check.
+    pub fn voiced_ms(&self) -> u32 {
+        self.voiced_ms
+    }
 }
 
 impl VoiceDetector for EnergyGate {
@@ -271,9 +284,14 @@ impl VoiceDetector for EnergyGate {
         let db = rms_db(&frame.pcm);
         self.level = level_from_db(db);
         let floor = self.noise_floor();
-        let voiced = db > floor + self.margin_db;
+        let energy = db > floor + self.margin_db;
+        let voiced = energy && is_speech_like(&frame.pcm);
         self.cursor_ms = self.cursor_ms.saturating_add(frame_ms as u64);
         if voiced {
+            self.voiced_ms = self.voiced_ms.saturating_add(frame_ms);
+            if self.voiced_ms >= self.min_speech_ms {
+                self.ever_speech = true;
+            }
             self.silence_run_ms = 0;
             self.ended_short = false;
             self.ended_long = false;
@@ -288,7 +306,11 @@ impl VoiceDetector for EnergyGate {
                 None
             }
         } else {
-            self.remember_noise(db);
+            // A cough is loud but not speech. Keep it out of the noise floor
+            // so the next vowel is still measured against the quiet room.
+            if !energy {
+                self.remember_noise(db);
+            }
             self.speech_run_ms = 0;
             if self.in_speech || self.ended_short {
                 self.silence_run_ms = self.silence_run_ms.saturating_add(frame_ms);
@@ -345,6 +367,78 @@ fn rms_db(pcm: &[i16]) -> f32 {
 
 fn level_from_db(db: f32) -> f32 {
     ((db + 60.0) / 60.0).clamp(0.0, 1.0)
+}
+
+/// Voiced speech is tonal and crosses zero a few times per pitch period.
+/// A cough or breath blast is closer to noise: flat spectrum, or a crossing
+/// rate no vowel produces.
+fn is_speech_like(pcm: &[i16]) -> bool {
+    if pcm.len() < 64 {
+        return false;
+    }
+    let zcr = zero_crossing_rate(pcm);
+    // 16 kHz: 70 Hz → ~0.009, 250 Hz → ~0.03, fricatives climb past ~0.15.
+    if !(0.004..=0.16).contains(&zcr) {
+        return false;
+    }
+    // A 64-tap rectangular DFT puts an 80–500 Hz sine at or below ~0.61 and
+    // white noise at or above ~0.74. 0.68 is the gap between those two.
+    spectral_flatness(pcm) < 0.68
+}
+
+fn zero_crossing_rate(pcm: &[i16]) -> f32 {
+    if pcm.len() < 2 {
+        return 0.0;
+    }
+    let mut crosses = 0u32;
+    for pair in pcm.windows(2) {
+        let left = pair[0];
+        let right = pair[1];
+        if (left < 0 && right >= 0) || (left >= 0 && right < 0) {
+            crosses += 1;
+        }
+    }
+    crosses as f32 / (pcm.len() - 1) as f32
+}
+
+/// Geometric mean of the magnitude spectrum over the arithmetic mean.
+/// A sine is near 0. Broadband noise is near 1.
+///
+/// The frame is strided down to 64 taps. A full 320-point DFT on the capture
+/// callback would be a few million trig calls per second of audio.
+fn spectral_flatness(pcm: &[i16]) -> f32 {
+    if pcm.len() < 8 {
+        return 1.0;
+    }
+    let stride = (pcm.len() / 64).max(1);
+    let n = pcm.len() / stride;
+    if n < 8 {
+        return 1.0;
+    }
+    let bins = n / 2;
+    let mut log_sum = 0.0f64;
+    let mut arith = 0.0f64;
+    let count = (bins - 1) as f64;
+    for k in 1..bins {
+        let mut re = 0.0f64;
+        let mut im = 0.0f64;
+        let w = std::f64::consts::TAU * k as f64 / n as f64;
+        for i in 0..n {
+            let x = pcm[i * stride] as f64 / 32768.0;
+            let angle = w * i as f64;
+            re += x * angle.cos();
+            im -= x * angle.sin();
+        }
+        let mag = (re * re + im * im).sqrt() + 1e-12;
+        arith += mag;
+        log_sum += mag.ln();
+    }
+    let geometric = (log_sum / count).exp();
+    let mean = arith / count;
+    if mean <= 1e-12 {
+        return 1.0;
+    }
+    (geometric / mean) as f32
 }
 
 impl EnergyGate {
@@ -496,5 +590,55 @@ mod tests {
                 sample_to_i16((unit * 2.0 - 1.0) * amp)
             })
             .collect()
+    }
+
+    #[test]
+    fn cough_bursts_and_loud_noise_are_not_speech() {
+        let mut gate = EnergyGate::default();
+        let mut pcm = noise(8_000, 0.002, 1);
+        pcm.extend(noise(1_920, 0.85, 9));
+        pcm.extend(vec![0i16; 8_000]);
+        pcm.extend(noise(1_920, 0.85, 11));
+        pcm.extend(vec![0i16; 16_000 * 2]);
+        for frame in frames(&pcm, 0) {
+            let _ = gate.push(&frame);
+        }
+        assert!(
+            !gate.saw_speech(),
+            "two coughs counted as speech, voiced_ms={}",
+            gate.voiced_ms()
+        );
+        assert!(gate.voiced_ms() < 280, "voiced_ms={}", gate.voiced_ms());
+
+        let mut loud = EnergyGate::default();
+        for frame in frames(&noise(16_000, 0.55, 4), 0) {
+            let _ = loud.push(&frame);
+        }
+        assert!(
+            !loud.saw_speech(),
+            "1s of noise counted as speech, voiced_ms={}",
+            loud.voiced_ms()
+        );
+    }
+
+    #[test]
+    fn voiced_frames_accumulate_across_a_gap() {
+        let mut gate = EnergyGate::default();
+        for frame in frames(&sine(3_200, 0.35, 180.0), 0) {
+            let _ = gate.push(&frame);
+        }
+        assert!(
+            !gate.saw_speech(),
+            "200ms of tone is under 280ms, voiced_ms={}",
+            gate.voiced_ms()
+        );
+        for frame in frames(&sine(2_080, 0.35, 180.0), 0) {
+            let _ = gate.push(&frame);
+        }
+        assert!(
+            gate.saw_speech(),
+            "200ms + 130ms of tone should pass 280ms, voiced_ms={}",
+            gate.voiced_ms()
+        );
     }
 }
