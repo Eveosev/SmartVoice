@@ -752,17 +752,6 @@ fn clear_partial_downloads(state: State<AppState>) -> Result<usize, String> {
 }
 
 #[tauri::command(rename_all = "snake_case")]
-fn canonicalize_model_dir(state: State<AppState>, id: String) -> Result<(), String> {
-    state
-        .engine
-        .lock()
-        .map_err(|e| e.to_string())?
-        .canonicalize_model_dir(&id)
-        .map(|_| ())
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command(rename_all = "snake_case")]
 async fn list_endpoints(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1156,7 +1145,6 @@ pub fn run() {
             pause_download,
             partial_downloads,
             clear_partial_downloads,
-            canonicalize_model_dir,
             list_endpoints,
             upsert_endpoint,
             delete_endpoint,

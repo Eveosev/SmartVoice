@@ -7,7 +7,7 @@ use sha1::{Digest, Sha1};
 use sha2::Sha256;
 
 use crate::layout::{self, ModelHit};
-use crate::manifest::{find_model, is_directory_model, ModelSpec};
+use crate::manifest::{find_model, is_directory_model, model_dir_name, ModelSpec};
 use crate::AsrError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,31 +113,33 @@ pub fn default_models_dir() -> PathBuf {
 }
 
 pub fn model_path(spec: &ModelSpec, dir: &Path) -> PathBuf {
+    let folder = model_dir_name(spec);
     if is_directory_model(spec) {
-        return dir.join(&spec.id);
+        return dir.join(folder);
     }
     let filename = spec
         .filename
         .clone()
         .unwrap_or_else(|| format!("{}.bin", spec.id));
-    dir.join(&spec.id).join(filename)
-}
-
-/// Move flat `ggml-*.bin` files and record aliased Hugging Face folders.
-pub fn prepare_search(search: &ModelSearch) {
-    for (_, dir) in search.candidates() {
-        layout::prepare_root(&dir);
-    }
+    dir.join(folder).join(filename)
 }
 
 pub fn describe_model(spec: &ModelSpec, search: &ModelSearch) -> Option<(ModelHit, ModelSource)> {
     for (source, dir) in search.candidates() {
-        layout::prepare_root(&dir);
         if let Some(hit) = layout::find_in_root(spec, &dir) {
             return Some((hit, source));
         }
     }
     None
+}
+
+pub fn list_custom_models(search: &ModelSearch) -> Vec<layout::CustomModel> {
+    let roots: Vec<PathBuf> = search
+        .candidates()
+        .into_iter()
+        .map(|(_, dir)| dir)
+        .collect();
+    layout::list_custom(&roots)
 }
 
 pub fn list_partial_downloads(search: &ModelSearch) -> Vec<layout::PartialDownload> {
@@ -242,7 +244,6 @@ pub fn check_existing(path: &Path, spec: &ModelSpec) -> Result<(), AsrError> {
 
 pub fn resolve_model(spec: &ModelSpec, search: &ModelSearch) -> Option<(PathBuf, ModelSource)> {
     for (source, dir) in search.candidates() {
-        layout::prepare_root(&dir);
         if let Some(hit) = layout::find_in_root(spec, &dir) {
             if check_existing(&hit.path, spec).is_ok() {
                 return Some((hit.path, source));

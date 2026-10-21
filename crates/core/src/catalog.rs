@@ -8,9 +8,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use smartvoice_asr::{
-    canonicalize_directory, catalog_specs, check_existing, clear_partial_downloads, describe_model,
-    display_name_of, file_present, find_model, is_directory_model, list_partial_downloads,
-    model_service, pull_model, remove_installed, AsrError, DownloadTick, ModelSearch, ModelSpec,
+    catalog_specs, check_existing, clear_partial_downloads, describe_model, display_name_of,
+    file_present, find_model, list_custom_models, list_partial_downloads, model_service,
+    pull_model, remove_installed, AsrError, CustomKind, DownloadTick, ModelSearch, ModelSpec,
     PartialDownload, SGLANG_OMNI_DIRECT_NOTE,
 };
 use smartvoice_backend::{
@@ -73,10 +73,10 @@ pub struct CatalogModel {
     pub located_path: String,
     /// Folder name when the weights live in a directory. Empty for a flat file.
     pub folder_name: String,
-    /// The folder is recognized, and its name is not the model id.
-    pub alias_folder: bool,
     /// Empty, or the note that this directory is a sglang-omni `--model` path.
     pub direct_note: String,
+    /// A child directory that is not in the catalog. Listed only.
+    pub custom: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -609,24 +609,6 @@ impl Engine {
         Ok(clear_partial_downloads(&self.model_search())?)
     }
 
-    pub fn canonicalize_model_dir(&self, id: &str) -> Result<std::path::PathBuf, CoreError> {
-        let spec = require_spec(id)?;
-        if !is_directory_model(&spec) {
-            return Err(CoreError::Message("这个模型的权重是单个文件".into()));
-        }
-        for (_, root) in self.model_search().candidates() {
-            if !root.is_dir() {
-                continue;
-            }
-            match canonicalize_directory(&root, &spec) {
-                Ok(path) => return Ok(path),
-                Err(err) if err == "没有找到这个模型的目录" => continue,
-                Err(err) => return Err(CoreError::Message(err)),
-            }
-        }
-        Err(CoreError::Message("没有找到这个模型的目录".into()))
-    }
-
     fn require_present(&self, id: &str) -> Result<(), CoreError> {
         let spec = require_spec(id)?;
         if file_present(&spec, &self.model_search()).is_some() {
@@ -797,19 +779,21 @@ fn status_from_target(target: VerifyTarget) -> smartvoice_asr::ModelStatus {
 }
 
 pub fn build_catalog(query: CatalogQuery) -> Vec<CatalogModel> {
-    catalog_specs()
+    let mut rows: Vec<CatalogModel> = catalog_specs()
         .into_iter()
         .filter_map(|spec| {
             let service = model_service(&spec)?.to_string();
             Some(catalog_row(spec, service, &query))
         })
-        .collect()
+        .collect();
+    rows.extend(custom_rows(&query));
+    rows
 }
 
 fn catalog_row(spec: ModelSpec, service: String, query: &CatalogQuery) -> CatalogModel {
     let described = describe_model(&spec, &query.search);
     let present = described.is_some();
-    let (located_path, folder_name, alias_folder, direct_note, disk_bytes) = match described {
+    let (located_path, folder_name, direct_note, disk_bytes) = match described {
         Some((hit, _)) => {
             let note = if hit.sglang_omni_direct {
                 SGLANG_OMNI_DIRECT_NOTE.to_string()
@@ -819,12 +803,11 @@ fn catalog_row(spec: ModelSpec, service: String, query: &CatalogQuery) -> Catalo
             (
                 hit.path.display().to_string(),
                 hit.folder_name,
-                hit.alias_folder,
                 note,
                 Some(hit.bytes),
             )
         }
-        None => (String::new(), String::new(), false, String::new(), None),
+        None => (String::new(), String::new(), String::new(), None),
     };
     let verified = present && query.verified.contains(&spec.id);
     let snap = query.snaps.get(&spec.id);
@@ -879,9 +862,52 @@ fn catalog_row(spec: ModelSpec, service: String, query: &CatalogQuery) -> Catalo
         download_error: snap.and_then(|row| row.error.clone()),
         located_path,
         folder_name,
-        alias_folder,
         direct_note,
+        custom: false,
     }
+}
+
+fn custom_rows(query: &CatalogQuery) -> Vec<CatalogModel> {
+    list_custom_models(&query.search)
+        .into_iter()
+        .map(|item| {
+            let kind = match item.kind {
+                CustomKind::Whisper => "Whisper",
+                CustomKind::HuggingFace => "Hugging Face",
+            };
+            CatalogModel {
+                id: format!("local:{}", item.folder_name),
+                service: "asr".into(),
+                display_name: item.folder_name.clone(),
+                variant: "本地".into(),
+                size_bytes: Some(item.bytes).filter(|bytes| *bytes > 0),
+                min_mem_gb: None,
+                lang_label: format!("本地自定义模型 · {kind}"),
+                context_tokens: None,
+                capabilities: Vec::new(),
+                planned: false,
+                family: kind.to_string(),
+                engine: match item.kind {
+                    CustomKind::Whisper => "whisper.cpp".into(),
+                    CustomKind::HuggingFace => "huggingface".into(),
+                },
+                is_default: false,
+                is_fallback: false,
+                present: true,
+                verified: false,
+                running: false,
+                download_state: None,
+                download_bytes: 0,
+                download_total: None,
+                download_bps: 0,
+                download_error: None,
+                located_path: item.path.display().to_string(),
+                folder_name: item.folder_name,
+                direct_note: String::new(),
+                custom: true,
+            }
+        })
+        .collect()
 }
 
 fn partial_path(path: &std::path::Path) -> std::path::PathBuf {

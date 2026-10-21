@@ -23,7 +23,6 @@ function installMock() {
       { path: "/Users/me/Library/Caches/smartvoice/models/ggml-base.bin.part", bytes: 67108864 },
       { path: "/Users/me/.cache/smartvoice/models/whisper-small/ggml-small.bin.part", bytes: 1048576 },
     ],
-    alias: true,
   };
   const catalog = () => [
     {
@@ -51,8 +50,8 @@ function installMock() {
       download_error: null,
       located_path: "/Users/me/.cache/smartvoice/models/whisper-base/ggml-base.bin",
       folder_name: "whisper-base",
-      alias_folder: false,
       direct_note: "",
+      custom: false,
     },
     {
       id: "qwen3-asr-0.6b",
@@ -77,12 +76,38 @@ function installMock() {
       download_total: null,
       download_bps: 0,
       download_error: null,
-      located_path: state.alias
-        ? "/Users/me/.cache/smartvoice/models/Qwen3-ASR-0.6B-hf"
-        : "/Users/me/.cache/smartvoice/models/qwen3-asr-0.6b",
-      folder_name: state.alias ? "Qwen3-ASR-0.6B-hf" : "qwen3-asr-0.6b",
-      alias_folder: state.alias,
+      located_path: "/Users/me/.cache/smartvoice/models/Qwen3-ASR-0.6B-hf",
+      folder_name: "Qwen3-ASR-0.6B-hf",
       direct_note: "该目录可直接作为 sglang-omni 的 --model 路径（来源：用户实测确认）",
+      custom: false,
+    },
+    {
+      id: "local:my-ggml",
+      service: "asr",
+      display_name: "my-ggml",
+      variant: "本地",
+      size_bytes: 77594624,
+      min_mem_gb: null,
+      lang_label: "本地自定义模型 · Whisper",
+      context_tokens: null,
+      capabilities: [],
+      planned: false,
+      family: "Whisper",
+      engine: "whisper.cpp",
+      is_default: false,
+      is_fallback: false,
+      present: true,
+      verified: false,
+      running: false,
+      download_state: null,
+      download_bytes: 0,
+      download_total: null,
+      download_bps: 0,
+      download_error: null,
+      located_path: "/Users/me/.cache/smartvoice/models/my-ggml",
+      folder_name: "my-ggml",
+      direct_note: "",
+      custom: true,
     },
   ];
   window.__SV_MOCK_INVOKE__ = async (cmd) => {
@@ -152,13 +177,11 @@ function installMock() {
         return [];
       case "partial_downloads":
         return state.partials;
-      case "clear_partial_downloads":
+      case "clear_partial_downloads": {
         const removed = state.partials.length;
         state.partials = [];
         return removed;
-      case "canonicalize_model_dir":
-        state.alias = false;
-        return null;
+      }
       default:
         return null;
     }
@@ -176,8 +199,13 @@ async function open(theme) {
   await page.goto(`${base}?theme=${theme}&page=model`, { waitUntil: "domcontentloaded" });
   await page.waitForSelector('[data-models-ready="1"]', { timeout: 10000 });
   await page.getByText("发现未完成下载").waitFor();
-  await page.getByText("当前目录名 Qwen3-ASR-0.6B-hf，规范名 qwen3-asr-0.6b").waitFor();
+  await page.getByText("目录 Qwen3-ASR-0.6B-hf").waitFor();
   await page.getByText("该目录可直接作为 sglang-omni 的 --model 路径（来源：用户实测确认）").waitFor();
+  await page.getByText("本地自定义模型 · Whisper").waitFor();
+  await page.getByText("仅列出，未接入").waitFor();
+  if ((await page.getByText("改为规范目录名").count()) !== 0) {
+    throw new Error("rename action should be gone");
+  }
   const text = await page.locator("body").innerText();
   if (text.includes("undefined") || text.includes("Invalid Date")) {
     throw new Error(`${theme} page rendered undefined or Invalid Date`);
@@ -187,17 +215,6 @@ async function open(theme) {
 
 const light = await open("light");
 await light.page.screenshot({ path: `${outDir}/impl_models_layout_light.png` });
-await light.page.getByRole("button", { name: "改为规范目录名" }).click();
-await light.page.getByRole("dialog").getByText("把目录 Qwen3-ASR-0.6B-hf 改名为 qwen3-asr-0.6b？不会删除 .git。").waitFor();
-await light.page.screenshot({ path: `${outDir}/impl_models_layout_canon_light.png` });
-await light.page.getByRole("button", { name: "取消" }).click();
-await light.page.getByRole("dialog").waitFor({ state: "hidden" });
-await light.page.getByText("当前目录名 Qwen3-ASR-0.6B-hf，规范名 qwen3-asr-0.6b").waitFor();
-await light.page.getByRole("button", { name: "改为规范目录名" }).click();
-await light.page.getByRole("button", { name: "改名" }).click();
-await light.page.getByText("已改为规范目录名").waitFor();
-await light.page.getByText("当前目录名 Qwen3-ASR-0.6B-hf").waitFor({ state: "hidden" });
-await light.page.getByText("该目录可直接作为 sglang-omni 的 --model 路径（来源：用户实测确认）").waitFor();
 await light.page.getByRole("button", { name: "清理" }).click();
 await light.page.getByText("已清理未完成下载").waitFor();
 await light.page.getByText("发现未完成下载").waitFor({ state: "hidden" });

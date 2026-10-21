@@ -54,20 +54,20 @@ pub struct ModelSpec {
     /// `file` (default) or `directory`. Directory models are a folder of weights.
     #[serde(default)]
     pub layout: Option<String>,
-    /// Folder names that mean this model, besides `id`.
+    /// Child directory under the models root. The name itself is the model name.
     #[serde(default)]
-    pub aliases: Vec<String>,
-    /// `config.json` `model_type` used to recognize a directory the user named themselves.
-    #[serde(default)]
-    pub content_model_type: Option<String>,
-    /// `text_config.hidden_size` (or `thinker_config.text_config.hidden_size`).
-    #[serde(default)]
-    pub content_hidden_size: Option<u64>,
-    #[serde(default)]
-    pub hf_repo: Option<String>,
+    pub dir: Option<String>,
     /// The installed directory can be passed to sglang-omni as `--model`.
     #[serde(default)]
     pub sglang_omni_direct: bool,
+}
+
+/// Folder name under `models/`. Falls back to `id` when `dir` is empty.
+pub fn model_dir_name(spec: &ModelSpec) -> String {
+    spec.dir
+        .clone()
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| spec.id.clone())
 }
 
 pub fn is_directory_model(spec: &ModelSpec) -> bool {

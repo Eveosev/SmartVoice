@@ -2,7 +2,7 @@
 
 设计稿：`docs/ui/mockup/models.html?theme=light|dark&svc=asr|llm|tts&src=local|lan|cloud[&down=0|1][&dialog=1]`
 设计截图：`docs/ui/shots/models_*.png`（1280×800）。页面里的数据都是示例。
-实现截图：`docs/ui/shots/impl_models_*.png`（Vite + `__SV_MOCK_INVOKE__`）。目录布局（未完成下载、别名目录、可直接作为 `--model`）见 `impl_models_layout_light.png`、`impl_models_layout_dark.png`、`impl_models_layout_canon_light.png`。
+实现截图：`docs/ui/shots/impl_models_*.png`（Vite + `__SV_MOCK_INVOKE__`）。目录布局（未完成下载、目录名、可直接作为 `--model`、本地自定义）见 `impl_models_layout_light.png`、`impl_models_layout_dark.png`。
 
 ## 1. 布局
 三栏：应用侧栏（沿用现有导航）｜服务子栏（248）｜主区。
@@ -18,8 +18,9 @@
 - **端点卡**：主机名 + 类型；等宽字体的 URL；三格指标（认证掩码、延迟、远端模型，掩码单行省略）；鉴权来源和上次健康检查时间；测试连接 / 编辑 / 设为主用 / 删除。徽标分已连接、不可达、备用。
 - **不可达横幅**（danger-soft）：写明原因，说明「听写已暂停，不会自动切换」，给出重试和「切到本机兜底…」两个按钮。
 - **未完成下载横幅**（amber-soft）：搜索路径里有 `.part` 时显示「发现未完成下载」。清理按钮才删除这些文件，启动时不删。`.git` 里的文件不计入。
-- **别名目录**：已下载的目录名不是模型 id 时，卡片写「当前目录名 …，规范名 …」，并提供「改为规范目录名」。确认文案是「把目录 X 改名为 id？不会删除 .git。」取消则保持原目录。
-- **可直接作为 --model**：`qwen3-asr-0.6b` 已在本机时，卡片显示「该目录可直接作为 sglang-omni 的 --model 路径（来源：用户实测确认）」。不标注需要转换。
+- **目录名**：已下载的卡片写「目录 {文件夹名}」。文件夹名来自清单的 `dir`，不是模型 id。客户端不改名。
+- **本地自定义**：`models/` 下不在清单里、但能看出是 ggml 或 Hugging Face 权重的子目录，卡片标「本地自定义」，按钮区写「仅列出，未接入」。
+- **可直接作为 --model**：`Qwen3-ASR-0.6B-hf` 已在本机时，卡片显示「该目录可直接作为 sglang-omni 的 --model 路径（来源：用户实测确认）」。
 - **确认降级弹窗**：说明本次要换成哪个模型、质量可能下降、音频只在本机处理；按钮为取消听写 / 重试局域网 / 用本机兜底（主按钮），另有「本次会话不再询问」。深色主题遮罩为 `rgba(0,0,0,.72)`。录音 HUD 仍用原来的紧凑确认卡，走同一个 `backend_fallback_decide`。
 - **TTS**：顶部 amber 虚线提示「规划中」；卡片照常展示但不能操作；接口预留 `/v1/audio/speech`。没有 TTS 后端。
 
@@ -42,7 +43,7 @@
 密钥只进钥匙串（账号 `endpoint:{id}`，主用端点还会镜像到原来的 `asr-api-key` / `llm-api-key`）。界面只看到 `sk-…abcd` 或 `…a91f` 这种掩码。不足 8 个字符显示 `••••`。
 
 ### 新增命令
-`host_info`、`model_catalog`、`start_model`、`stop_model`、`reload_model`、`set_default_model`、`delete_model`、`verify_model`、`download_model`、`pause_download`、`partial_downloads`、`clear_partial_downloads`、`canonicalize_model_dir`、`list_endpoints`、`upsert_endpoint`、`delete_endpoint`、`set_endpoint_secret`、`test_endpoint`。
+`host_info`、`model_catalog`、`start_model`、`stop_model`、`reload_model`、`set_default_model`、`delete_model`、`verify_model`、`download_model`、`pause_download`、`partial_downloads`、`clear_partial_downloads`、`list_endpoints`、`upsert_endpoint`、`delete_endpoint`、`set_endpoint_secret`、`test_endpoint`。
 
 ### 新增设置字段
 `asr_enabled`（默认开）、`tts_enabled`（默认关）、`asr_warmup`（默认开）、`llm_warmup`（默认关）、`endpoints: Vec<StoredEndpoint>`。旧的 `settings.json` 仍能读。
@@ -50,9 +51,9 @@
 ### 模型目录字段
 `ModelSpec` 增加可选的 `display_name`、`variant`、`size_bytes`、`min_mem_gb`、`lang_label`、`context_tokens`、`capabilities`、`planned`、`service`、`engine`、`fallback`。缺省时按 `role` 归到 ASR / LLM。`whisper-tiny` / `whisper-base` 仍不写 `size_bytes`（校验只看 sha1）。`minicpm-o-4.5` 是 `asr+polish`，不进这个页面的目录。
 
-磁盘上每个模型一个文件夹，名字是模型 id：`whisper-base/ggml-base.bin`，`qwen3-asr-0.6b/`（目录本身就是模型路径）。目录模型还可以写 `layout = "directory"`、`aliases`、`content_model_type`、`content_hidden_size`、`hf_repo`、`sglang_omni_direct`。`qwen3-asr-0.6b` 的 `sglang_omni_direct` 为 true：Hugging Face `Qwen/Qwen3-ASR-0.6B-hf` 的 safetensors 目录可直接作为 sglang-omni 的 `--model`，元数据里写明这一点，来源是用户实测确认。
+磁盘上每个模型一个文件夹，名字是清单里的 `dir`：`whisper-base/ggml-base.bin`，`Qwen3-ASR-0.6B-hf/`（目录本身就是模型路径，可直接作为 sglang-omni 的 `--model`，来源是用户实测确认）。目录模型写 `layout = "directory"`。`qwen3-asr-0.6b` 的 `sglang_omni_direct` 为 true。`model.json` 可以放在文件夹里，缺失不影响识别。
 
-`model_catalog` 多了 `located_path`、`folder_name`、`alias_folder`、`direct_note`。目录模型的体积按磁盘实测（忽略 `.git` 和 `*.part`），不拿清单里的估算值去拒绝一份已经存在的权重。带 `.git` 的目录删除会被拒绝，避免误删用户的 clone。
+`model_catalog` 多了 `located_path`、`folder_name`、`direct_note`、`custom`。目录模型的体积按磁盘实测（忽略 `.git` 和 `*.part`），不拿清单里的估算值去拒绝一份已经存在的权重。带 `.git` 的目录删除会被拒绝，避免误删用户的 clone。根目录上的散落文件不参与识别，也不会被移动。
 
 ## 4. 暂缓
 - HTTP Range 断点续传。暂停会留下 `.part`，下次下载从头写。

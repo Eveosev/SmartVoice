@@ -185,6 +185,14 @@ mod tests {
         }
     }
 
+    fn place_model(dir: &Path, bytes: &[u8]) -> PathBuf {
+        let folder = dir.join("whisper-base");
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("ggml-base.bin");
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
     fn write(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
         std::fs::create_dir_all(dir).unwrap();
         let path = dir.join(name);
@@ -216,12 +224,13 @@ mod tests {
             ]
         );
 
-        write(search.env_dir.as_ref().unwrap(), "ggml-base.bin", b"");
         write(
-            search.settings_dir.as_ref().unwrap(),
+            search.env_dir.as_ref().unwrap(),
             "ggml-base.bin",
-            b"ok",
+            b"loose-env",
         );
+        place_model(search.env_dir.as_ref().unwrap(), b"");
+        place_model(search.settings_dir.as_ref().unwrap(), b"ok");
         let found = first_present_ggml("whisper-base", &search).unwrap();
         assert_eq!(std::fs::read(&found).unwrap(), b"ok");
         assert!(found.ends_with("whisper-base/ggml-base.bin"));
@@ -229,17 +238,13 @@ mod tests {
 
         std::fs::remove_dir_all(&root).unwrap();
         let search = search_at(&root);
-        write(&search.platform_dir, "ggml-base.bin", b"");
-        write(&search.xdg_dir, "ggml-base.bin", b"cached");
+        place_model(&search.platform_dir, b"");
+        place_model(&search.xdg_dir, b"cached");
         let found = first_present_ggml("whisper-base", &search).unwrap();
         assert_eq!(std::fs::read(&found).unwrap(), b"cached");
         assert!(found.starts_with(&search.xdg_dir));
 
-        write(
-            search.env_dir.as_ref().unwrap(),
-            "ggml-base.bin",
-            b"from-env",
-        );
+        place_model(search.env_dir.as_ref().unwrap(), b"from-env");
         let found = first_present_ggml("whisper-base", &search).unwrap();
         assert_eq!(std::fs::read(&found).unwrap(), b"from-env");
         assert!(found.starts_with(search.env_dir.as_ref().unwrap()));

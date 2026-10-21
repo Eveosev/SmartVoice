@@ -110,8 +110,8 @@ export type CatalogModel = {
   download_error: string | null;
   located_path: string;
   folder_name: string;
-  alias_folder: boolean;
   direct_note: string;
+  custom: boolean;
 };
 
 export type PartialDownload = {
@@ -392,7 +392,6 @@ export const api = {
   pauseDownload: (id: string) => invoke<void>("pause_download", { id }),
   partialDownloads: () => invoke<unknown>("partial_downloads").then(normalizePartials).catch(() => []),
   clearPartialDownloads: () => invoke<number>("clear_partial_downloads"),
-  canonicalizeModelDir: (id: string) => invoke<void>("canonicalize_model_dir", { id }),
   endpoints: (service?: string | null) =>
     invoke<unknown>("list_endpoints", { service: service ?? null }).then(normalizeEndpoints).catch(() => []),
   upsertEndpoint: (endpoint: StoredEndpoint) => invoke<EndpointView>("upsert_endpoint", { endpoint }),
@@ -463,8 +462,8 @@ export function normalizeCatalog(raw: unknown): CatalogModel[] {
         download_error: typeof row.download_error === "string" ? row.download_error : null,
         located_path: asText(row.located_path),
         folder_name: asText(row.folder_name),
-        alias_folder: asBool(row.alias_folder),
         direct_note: asText(row.direct_note),
+        custom: asBool(row.custom),
       },
     ];
   });

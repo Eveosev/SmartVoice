@@ -248,10 +248,10 @@ flowchart TD
 > 体积和内存在实现时以**模型清单 JSON** 里的 `size_bytes`、`mem_estimate_mb` 为准，UI 直接读清单，不在代码里写死。
 
 - **路径解析顺序**（沿用 M1）：`SMARTVOICE_MODELS_DIR` → 设置 `models_dir` → `~/Library/Caches/smartvoice/models` → `~/.cache/smartvoice/models`。任意一处找到且校验通过就直接用，**不下载**。
-- **目录布局**：每个模型一个文件夹，文件夹名就是模型 id。文件模型是 `{根}/{id}/{文件名}`，例如 `whisper-base/ggml-base.bin`。目录模型（清单 `layout = "directory"`）的路径就是这个文件夹，也是传给引擎的模型路径。每个文件夹可以带一份小的 `model.json`（来源、版本、文件列表）。别名目录不改名时，映射写在模型根目录的 `.smartvoice-layout.json`。
-- **启动迁移**：根目录上已知的扁平文件 `ggml-*.bin` 会原子挪进对应文件夹。目标已存在则两边都留，只记日志。跨卷会先复制再替换；复制或改名失败时删掉半成品，**不删原来的文件**。用户自己 clone 的 Hugging Face 目录（例如 `Qwen3-ASR-0.6B-hf`，有 `config.json` 和非空 `*.safetensors`，或名字在别名里）会认成已下载，不改名、不删 `.git`、不重新下载。计算体积时忽略 `.git` 和 `*.part`。模型页可以在用户确认后把别名目录改成规范名，改名不会删 `.git`。
-- **未完成下载**：旧缓存和新目录里的 `.part` 不会自动删。模型页提示「发现未完成下载」，清理要用户点按钮。
-- **Qwen3-ASR-0.6B**：`Qwen/Qwen3-ASR-0.6B-hf` 的 safetensors 目录可以直接作为 sglang-omni 的 `--model` 路径，不需要转换，也不换成 mlx 版本。元数据 `sglang_omni_model_path` 为 true，附注「该目录可直接作为 sglang-omni 的 --model 路径（来源：用户实测确认）」。
+- **目录布局**：清单里每个模型有自己的 `dir`。下载直接写入 `{根}/{dir}/`。文件模型是 `{根}/{dir}/{文件名}`，例如 `whisper-base/ggml-base.bin`。目录模型（`layout = "directory"`）的路径就是这个文件夹。目录名用上游仓库名或稳定短名，方便手动 clone 对上，例如 `Qwen3-ASR-0.6B-hf`。读取只看 `models/` 的下一级子目录，最后一级目录名就是模型名；和清单里的 `dir` 相同则标为已下载。根目录散落的文件忽略。客户端不移动、不改名用户的文件。`model.json` 可选，没有也不影响识别。体积忽略 `.git` 和 `*.part`。
+- **未在清单中的子目录**：能粗判类型的列出来，但不启用。`ggml-*.bin` 记为 Whisper，`config.json` 加 safetensors 记为 Hugging Face。
+- **未完成下载**：`.part` 不会自动删。模型页提示「发现未完成下载」，清理要用户点按钮。
+- **Qwen3-ASR-0.6B**：文件夹名是 `Qwen3-ASR-0.6B-hf`。该 safetensors 目录可以直接作为 sglang-omni 的 `--model` 路径（来源：用户实测确认）。
 - **下载**：HTTP Range 断点续传，先写到 `*.part`，完成后做 SHA256 校验，通过才原子 rename；支持多镜像（HF 主站 / `hf-mirror` / 用户自定义），可以暂停、取消；进度事件 ≤4 次/秒。
 - **导入目录**：用户选目录 → 按清单里的 `files[]` 匹配文件名 → 校验 SHA256 → 默认记录为 `models_dir`（不复制，可选「复制到缓存目录」）。
 - 校验失败的文案会写出哪个文件不一致，给「重新下载此文件」按钮。

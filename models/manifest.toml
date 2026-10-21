@@ -12,6 +12,7 @@ service = "asr"
 engine = "whisper.cpp"
 tier = "ci"
 format = "ggml"
+dir = "whisper-tiny"
 filename = "ggml-tiny.bin"
 url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin"
 sha1 = "bd577a113a864445d4c299885e0cb97d4ba92b5f"
@@ -30,6 +31,7 @@ service = "asr"
 engine = "whisper.cpp"
 tier = "cpu"
 format = "ggml"
+dir = "whisper-base"
 filename = "ggml-base.bin"
 url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin"
 sha1 = "465707469ff3a37a2b9b8d8f89f2f99de7299dac"
@@ -47,6 +49,7 @@ family = "whisper.cpp"
 role = "asr"
 tier = "cpu"
 format = "ggml"
+dir = "whisper-small"
 filename = "ggml-small.bin"
 url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin"
 sha1 = "55356645c2b361a969dfd0ef2c5a50d530afd8d5"
@@ -60,6 +63,7 @@ service = "asr"
 engine = "whisper.cpp"
 tier = "gpu-or-apple"
 format = "ggml"
+dir = "whisper-large-v3-turbo"
 filename = "ggml-large-v3-turbo.bin"
 url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin"
 sha1 = ""
@@ -74,6 +78,7 @@ notes = "Optional upgrade on Apple Silicon / GPU. Local fallback when a remote A
 
 [[models]]
 id = "sensevoice-small"
+dir = "sensevoice-small"
 family = "sensevoice"
 role = "asr"
 service = "asr"
@@ -92,6 +97,7 @@ notes = "Optional Chinese-strong ASR via sherpa-onnx (M2+). No packaged download
 
 [[models]]
 id = "qwen2.5-3b"
+dir = "Qwen2.5-3B"
 family = "text-llm"
 role = "polish"
 service = "llm"
@@ -135,13 +141,10 @@ variant = "极速版"
 min_mem_gb = 4
 lang_label = "中/英/粤 + 30 语种"
 capabilities = ["流式识别", "热词偏置", "标点", "时间戳"]
+dir = "Qwen3-ASR-0.6B-hf"
 layout = "directory"
-aliases = ["Qwen3-ASR-0.6B-hf", "Qwen3-ASR-0.6B"]
-content_model_type = "qwen3_asr"
-content_hidden_size = 1024
-hf_repo = "Qwen/Qwen3-ASR-0.6B-hf"
 sglang_omni_direct = true
-notes = "Directory is the sglang-omni --model path. Hugging Face Qwen/Qwen3-ASR-0.6B-hf safetensors can be used as-is (confirmed on device). Weights are not in this repo."
+notes = "Directory name matches the Hugging Face repo. That folder is the sglang-omni --model path and can be used as-is (confirmed on device). Weights are not in this repo."
 
 [[models]]
 id = "qwen3-asr-1.7b"
@@ -156,12 +159,9 @@ variant = "高精度版"
 min_mem_gb = 8
 lang_label = "中/英/粤 + 30 语种"
 capabilities = ["长音频", "热词偏置", "标点", "噪声鲁棒"]
+dir = "Qwen3-ASR-1.7B"
 layout = "directory"
-aliases = ["Qwen3-ASR-1.7B", "Qwen3-ASR-1.7B-hf"]
-content_model_type = "qwen3_asr"
-content_hidden_size = 2048
-hf_repo = "Qwen/Qwen3-ASR-1.7B"
-notes = "Higher quality Qwen3-ASR. Sidecar runtime is a later milestone."
+notes = "Higher quality Qwen3-ASR. Folder name matches the upstream repo. Sidecar runtime is a later milestone."
 
 [[models]]
 id = "qwen3-asr-1.7b-q4"
@@ -176,12 +176,13 @@ variant = "4-bit 量化"
 min_mem_gb = 6
 lang_label = "中/英/粤 + 30 语种"
 capabilities = ["长音频", "热词偏置"]
+dir = "Qwen3-ASR-1.7B-4bit"
 layout = "directory"
-aliases = ["Qwen3-ASR-1.7B-4bit", "Qwen3-ASR-1.7B-q4"]
 notes = "Quantized Qwen3-ASR. No download URL in this repo yet."
 
 [[models]]
 id = "qwen3-1.7b"
+dir = "Qwen3-1.7B"
 family = "text-llm"
 role = "polish"
 service = "llm"
@@ -199,6 +200,7 @@ notes = "Small local polish model. Runtime packaging is deferred."
 
 [[models]]
 id = "qwen3-4b"
+dir = "Qwen3-4B"
 family = "text-llm"
 role = "polish"
 service = "llm"
@@ -215,6 +217,7 @@ notes = "Balanced local polish model."
 
 [[models]]
 id = "qwen3-8b"
+dir = "Qwen3-8B"
 family = "text-llm"
 role = "polish"
 service = "llm"
@@ -231,6 +234,7 @@ notes = "Larger local polish model."
 
 [[models]]
 id = "qwen3-0.6b"
+dir = "Qwen3-0.6B"
 family = "text-llm"
 role = "polish"
 service = "llm"
@@ -247,6 +251,7 @@ notes = "Smallest local polish model."
 
 [[models]]
 id = "cosyvoice2-0.5b"
+dir = "CosyVoice2-0.5B"
 family = "tts"
 role = "tts"
 service = "tts"
@@ -263,6 +268,7 @@ notes = "Planned TTS. No engine in this release."
 
 [[models]]
 id = "kokoro-82m"
+dir = "Kokoro-82M"
 family = "tts"
 role = "tts"
 service = "tts"

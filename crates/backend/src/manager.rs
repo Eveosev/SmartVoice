@@ -1828,12 +1828,10 @@ mod tests {
     fn prepare_sees_a_local_file_and_does_not_probe_the_network() {
         let root = scratch();
         let search = empty_search(&root);
-        std::fs::create_dir_all(&search.platform_dir).unwrap();
-        std::fs::write(
-            search.platform_dir.join("ggml-base.bin"),
-            b"not-a-real-model",
-        )
-        .unwrap();
+        let folder = search.platform_dir.join("whisper-base");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("ggml-base.bin"), b"not-a-real-model").unwrap();
+        std::fs::write(search.platform_dir.join("ggml-base.bin"), b"loose").unwrap();
         let mgr = BackendManager::from_settings(
             "whisper-base",
             false,

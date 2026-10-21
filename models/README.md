@@ -12,15 +12,12 @@
 ```text
 ~/.cache/smartvoice/models/
   whisper-base/ggml-base.bin
-  whisper-base/model.json
-  qwen3-asr-0.6b/config.json
-  qwen3-asr-0.6b/model.safetensors
-  qwen3-asr-0.6b/model.json
-  .smartvoice-layout.json
+  Qwen3-ASR-0.6B-hf/config.json
+  Qwen3-ASR-0.6B-hf/model.safetensors
 ```
 
-`qwen3-asr-0.6b` 是目录模型。Hugging Face `Qwen/Qwen3-ASR-0.6B-hf` 的 safetensors 目录可以直接作为 sglang-omni 的 `--model` 路径，不需要转换。若目录名仍是 `Qwen3-ASR-0.6B-hf`，启动时认成已下载，不改名、不删 `.git`，映射写在 `.smartvoice-layout.json`，并注明可直接作为 `--model`（来源：用户实测确认）。规范名可以在模型页确认后再改。
+文件夹名来自清单的 `dir`。`Qwen3-ASR-0.6B-hf` 与 Hugging Face 仓库名一致，该目录可以直接作为 sglang-omni 的 `--model` 路径（来源：用户实测确认）。读取时只看下一级目录名，对上 `dir` 即已下载。根目录散落的文件忽略，客户端不移动、不改名。不在清单里的 ggml 或 Hugging Face 子目录会在模型页列为本地自定义模型，但不启用。`model.json` 可选，没有也不影响识别。`.part` 不会自动删除。体积统计忽略 `.git`。
 
-应用查找顺序：`SMARTVOICE_MODELS_DIR` → 设置中的模型目录 → 平台缓存（macOS 为 `~/Library/Caches/smartvoice/models`）→ `~/.cache/smartvoice/models`。脚本预下载的 XDG 路径在 macOS 上也会被找到，不会重新下载。根目录上旧的 `ggml-*.bin` 会在启动时挪进对应文件夹；目标已存在或搬迁失败时原文件保留。`.part` 不会自动删除。体积统计忽略 `.git`。
+应用查找顺序：`SMARTVOICE_MODELS_DIR` → 设置中的模型目录 → 平台缓存（macOS 为 `~/Library/Caches/smartvoice/models`）→ `~/.cache/smartvoice/models`。脚本预下载的 XDG 路径在 macOS 上也会被找到，不会重新下载。
 
 默认档位（a）：whisper.cpp `whisper-base`。CI 用 `whisper-tiny`。可选 `whisper-small`。
