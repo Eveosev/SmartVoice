@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use smartvoice_asr::{ensure_model, AsrError, ModelSearch};
+use smartvoice_asr::{ensure_model, looks_like_whisper_model, AsrError, ModelSearch};
 use smartvoice_audio::AudioChunk;
 use smartvoice_llm::{LlmError, PolishRequest, PolishResponse};
 
@@ -19,12 +19,12 @@ use crate::openai_http::{cached_health, ClientConfig, OpenAiCompatClient, ProbeC
 use crate::pending::PendingQueue;
 use crate::runtime::block_on;
 use crate::state::{Machine, MachineInput, ServiceOrigin};
-use crate::traits::AsrBackend;
+use crate::traits::{AsrBackend, PrepareOpts, PrepareReason};
 use crate::types::{
     AsrRequest, AsrResult, BackendKind, BackendState, BackendStatus, FallbackDecideReport,
     FallbackDecision, FallbackPolicy, RecoveredAudio, Role, TestReport, TestStep,
 };
-use crate::whisper::{ggml_present, WhisperInProc};
+use crate::whisper::{first_present_ggml, ggml_present, WhisperInProc};
 
 pub type StatusListener = Arc<dyn Fn(BackendStatus) + Send + Sync>;
 
@@ -135,6 +135,10 @@ struct Inner {
     llm_api_key: Option<String>,
     llm_timeout: Duration,
     llm_temperature: f32,
+    /// True from press until the session ends. Model replacement waits.
+    dictation_live: bool,
+    /// Model id requested while `dictation_live`. Applied on release.
+    pending_model: Option<String>,
 }
 
 impl Inner {
@@ -272,6 +276,8 @@ impl BackendManager {
                 llm_api_key: None,
                 llm_timeout: Duration::from_secs(3),
                 llm_temperature: 0.2,
+                dictation_live: false,
+                pending_model: None,
             }),
         }
     }
@@ -320,6 +326,8 @@ impl BackendManager {
                 llm_api_key: None,
                 llm_timeout: Duration::from_secs(3),
                 llm_temperature: 0.2,
+                dictation_live: false,
+                pending_model: None,
             }),
         }
     }
@@ -454,6 +462,14 @@ impl BackendManager {
         }
         match (role, kind) {
             (Role::Asr, BackendKind::WhisperInproc) => {
+                let defer = {
+                    let guard = self.lock();
+                    guard.dictation_live && guard.asr_model != model
+                };
+                if defer {
+                    self.lock().pending_model = Some(model.to_string());
+                    return Ok(self.statuses(Some(role)).remove(0));
+                }
                 self.ensure_asr_model(model);
                 self.apply(Role::Asr, MachineInput::UserSwitchModel, None, false);
                 self.refresh_asr(search);
@@ -524,7 +540,12 @@ impl BackendManager {
             }
         };
         if let Some(cell) = self.lock().whisper_path.clone() {
-            *cell.lock().unwrap_or_else(|err| err.into_inner()) = Some(path.clone());
+            let live = self.lock().dictation_live;
+            let mut slot = cell.lock().unwrap_or_else(|err| err.into_inner());
+            let frozen = live && slot.as_ref().is_some_and(|current| current != &path);
+            if !frozen {
+                *slot = Some(path.clone());
+            }
         }
         self.note_download_verified_if_downloading();
         Ok(path)
@@ -541,7 +562,7 @@ impl BackendManager {
     }
 
     /// Same samples and the same `AsrRequest` fields the engine already built.
-    /// Whisper context is still opened inside the adapter, on this thread.
+    /// The whisper context stays resident inside the adapter and is reused.
     pub fn transcribe_capture(
         &self,
         audio: &AudioChunk,
@@ -691,7 +712,78 @@ impl BackendManager {
         }
     }
 
+    /// Hold or release the resident whisper context with the dictation press.
+    pub fn set_dictation_live(&self, live: bool) {
+        let asr = {
+            let mut guard = self.lock();
+            guard.dictation_live = live;
+            guard.asr.clone()
+        };
+        asr.set_session_live(live);
+        if live {
+            return;
+        }
+        let pending = self.lock().pending_model.take();
+        if let Some(model) = pending {
+            self.ensure_asr_model(&model);
+        }
+    }
+
+    /// Background load + 0.5 s silence when a real ggml file is already on disk.
+    /// Files that are not ggml are ignored so dummy fixtures stay cheap.
+    pub fn kick_asr_warmup(&self, search: &ModelSearch) {
+        let (model, live, path_cell, asr, kind) = {
+            let guard = self.lock();
+            (
+                guard.asr_model.clone(),
+                guard.dictation_live,
+                guard.whisper_path.clone(),
+                Arc::clone(&guard.asr),
+                guard.asr_kind,
+            )
+        };
+        if kind != BackendKind::WhisperInproc {
+            return;
+        }
+        let Some(cell) = path_cell else {
+            return;
+        };
+        let Some(path) = first_present_ggml(&model, search) else {
+            return;
+        };
+        if !looks_like_whisper_model(&path) {
+            return;
+        }
+        {
+            let mut slot = cell.lock().unwrap_or_else(|err| err.into_inner());
+            let frozen = live && slot.as_ref().is_some_and(|current| current != &path);
+            if !frozen {
+                *slot = Some(path);
+            }
+        }
+        std::thread::Builder::new()
+            .name("smartvoice-asr-warmup".into())
+            .spawn(move || {
+                let opts = PrepareOpts {
+                    reason: PrepareReason::Launch,
+                    warmup: true,
+                };
+                if let Err(err) = block_on(asr.prepare(opts)) {
+                    eprintln!("smartvoice: asr warmup skipped ({err})");
+                }
+            })
+            .ok();
+    }
+
     fn ensure_asr_model(&self, model_id: &str) {
+        let defer = {
+            let guard = self.lock();
+            guard.dictation_live && guard.asr_model != model_id && guard.asr.resolves_models()
+        };
+        if defer {
+            self.lock().pending_model = Some(model_id.to_string());
+            return;
+        }
         let replace = {
             let guard = self.lock();
             guard.asr_model != model_id && guard.asr.resolves_models()
@@ -1825,6 +1917,33 @@ mod tests {
         assert_eq!(status.model.as_deref(), Some("whisper-small"));
         assert_eq!(status.kind, BackendKind::WhisperInproc);
         assert_eq!(status.state, BackendState::Unconfigured);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn model_switch_waits_until_dictation_ends() {
+        let root = scratch();
+        let search = empty_search(&root);
+        let mgr = BackendManager::from_settings(
+            "whisper-base",
+            false,
+            "http://127.0.0.1:11434/v1",
+            "qwen2.5:3b",
+        );
+        mgr.set_dictation_live(true);
+        let status = mgr
+            .switch(
+                Role::Asr,
+                BackendKind::WhisperInproc,
+                "whisper-small",
+                None,
+                &search,
+            )
+            .unwrap();
+        assert_eq!(mgr.asr_model(), "whisper-base");
+        assert_eq!(status.model.as_deref(), Some("whisper-base"));
+        mgr.set_dictation_live(false);
+        assert_eq!(mgr.asr_model(), "whisper-small");
         let _ = std::fs::remove_dir_all(&root);
     }
 

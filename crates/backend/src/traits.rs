@@ -38,6 +38,8 @@ pub enum PrepareReason {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PrepareOpts {
     pub reason: PrepareReason,
+    /// When set, whisper loads the ggml file and runs a short silent inference.
+    pub warmup: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -62,6 +64,10 @@ pub trait AsrBackend: Send + Sync {
     async fn prepare(&self, opts: PrepareOpts) -> Result<(), BackendError>;
     async fn transcribe(&self, req: AsrRequest) -> Result<AsrResult, BackendError>;
     async fn unload(&self) -> Result<(), BackendError>;
+    /// Press holds the resident context. A new model path waits until this is false.
+    fn set_session_live(&self, live: bool) {
+        let _ = live;
+    }
     /// Default is batch-only. M1-5 and M1-7 override this.
     fn open_stream(
         &self,

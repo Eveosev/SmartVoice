@@ -217,6 +217,7 @@ impl Engine {
             }
         }
         engine.backends.refresh_initial(&engine.model_search());
+        engine.kick_asr_warmup();
         Ok(engine)
     }
 
@@ -463,6 +464,8 @@ impl Engine {
             return Err(CoreError::AlreadyRecording);
         }
         self.flush_deferred_profile();
+        // Overlap model load with the press. The call returns as soon as the thread starts.
+        self.kick_asr_warmup();
         self.capture
             .start_on(self.settings.mic_device_id.as_deref())?;
         // Hotword selection stays on the dictation worker, never on the hotkey tap thread.
@@ -657,14 +660,27 @@ impl Engine {
         let _ = session.start();
         self.session = Some(session);
         self.session_live = true;
+        self.backends.set_dictation_live(true);
     }
 
     fn finish_session(&mut self) {
         self.session_live = false;
+        self.backends.set_dictation_live(false);
         self.session = None;
         self.session_notice = None;
         self.phase = DictationPhase::Idle;
         self.flush_deferred_profile();
+        self.kick_asr_warmup();
+    }
+
+    fn kick_asr_warmup(&self) {
+        if !self.settings.asr_warmup {
+            return;
+        }
+        if self.backends.asr_kind() != BackendKind::WhisperInproc {
+            return;
+        }
+        self.backends.kick_asr_warmup(&self.model_search());
     }
 
     fn flush_deferred_profile(&mut self) {

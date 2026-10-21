@@ -138,7 +138,7 @@ Tauri commands（听写相关）：`begin_dictation`、`finish_dictation`、`get
 
 - **采样**：目标 16 kHz / mono / i16；设备原生速率采集，**仅在 `stop()` 时**线性 resample（`crates/audio/src/lib.rs`）。  
 - **Chunk**：会话级一整块，无滑动窗口、无固定 ms 切块。  
-- **Whisper**：每次 `transcribe` `WhisperContext::new_with_params` 打开 ggml（**按次冷加载**）；`prepare()` 故意不预载（注释：load stays inside transcribe）。`asr_warmup` 设置位存在，但 **未接到真正预热**。  
+- **Whisper**：进程内保留一份 ggml context 和两个 state（终态 / 草稿）。同一路径的第二次转写复用它，不再每次 `WhisperContext::new_with_params`。`asr_warmup=true` 时，启动后、按下听写前、以及本次会话结束后，在后台加载并跑 0.5 秒静音推理，不挡住界面。会话进行中若模型路径变了，先记住，等这次会话结束再加载。`BackendManager::prepare` 仍只看文件在不在，不在这条路上解析 ggml。  
 - **Prompt**：`compose_whisper_prompt` / `build_initial_prompt`；中文默认 language=`zh` + 简体偏置；热词进 `initial_prompt`（有 token 预算裁剪）。  
 - **Segment**：返回 `TranscriptSegment{stable: true, …}`，但上层只用全文 `text`；`token_conf` 传给 KB 时恒为 `[]`。  
 - **Trait 预留（摸底时的代码注释）**：`AsrBackend::feed_stable_hotwords` 默认 no-op；`AsrCaps.stream` 当时写着「Reserved for M5」。文档已不再把流式当 M5。  
@@ -216,7 +216,7 @@ Ask / translate 有 prompt 文件，听写主路径不用。
 | `asr_backend` | `whisper_inproc` | `whisper_inproc` / `lan_server` / `cloud_openai` |
 | `asr_endpoint` / `asr_remote_model` | 空 | 远程 ASR |
 | `asr_enabled` | `true` | 模型页 ASR 总开关 |
-| `asr_warmup` | `true` | **存设置；未驱动 Whisper 预载** |
+| `asr_warmup` | `true` | 为真时后台常驻加载 whisper，并跑一段短静音推理 |
 | `allow_cloud_audio_upload` | `false` | 云 ASR 上传门闩 |
 | `fallback_policy` | `ask` | `ask` / `always` / `never` |
 | `fallback_model` | `whisper-base` | 降级本地模型 |
@@ -270,7 +270,7 @@ M1-2 起设置里有边说边出字开关，旧 `settings.json` 缺这些键时�
 ## 7. 流式改造的延迟敏感瓶颈
 
 1. **整段门闩**：首字延迟 ≈ 整段说话时长 + ASR(+KB+LLM)。说话越长越「顿」。  
-2. **Whisper 按次打开上下文**：无常驻 `WhisperState`；`asr_warmup` 未生效 → 每次松手多一次模型 load。  
+2. **Whisper context**：M1-3 起同一路径复用常驻 context，`asr_warmup` 在后台做一次短静音推理。会话中换模型要等松手。采集仍只在 stop 时 resample，流式切片还没做。  
 3. **采集只在 stop 时 resample**：流式若要边录边推，需改成运行中环形缓冲 + 周期切片（或边采边转 16 kHz）。  
 4. **无 VAD**：无法可靠切「语音起点 / 静音边界」；硬时间窗会切到词中间。  
 5. **KB/润色假设单次全文**：`retrieve` + `validate_polish` + 一次粘贴；若对每个 partial 全跑，CPU/LLM 会爆，且专名替换会闪烁。  
@@ -306,7 +306,7 @@ M1-2 起设置里有边说边出字开关，旧 `settings.json` 缺这些键时�
 | VAD | stub，未接线 |
 | 热词 → ASR initial_prompt | ✅ Press 时 select_hotwords |
 | 松手后 retrieve + rewrite + 可选 LLM + 粘贴 | ✅ |
-| 常驻模型 / warmup | 设置有；Whisper prepare 不预载 |
+| 常驻模型 / warmup | M1-3：whisper context 常驻；`asr_warmup` 后台加载并跑 0.5 秒静音 |
 | `audio://level` 波形 | overlay 监听；后端未 emit |
 
 ---
