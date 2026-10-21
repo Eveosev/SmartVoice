@@ -9,3 +9,5 @@
 | [KB_DESIGN.md](KB_DESIGN.md) | 个人知识库：实体卡片、两阶段检索、自动学习 |
 
 这些文档描述**目标行为**。实现必须 clean-room，见仓库根目录 `CONTRIBUTING.md`。
+
+边说边出字的现行方案不在本目录，见 [../streaming/STREAMING_TECH_DESIGN.md](../streaming/STREAMING_TECH_DESIGN.md)。`REPORT.md` 里把流式放在 M5 的那一句已被该方案取代。
