@@ -19,14 +19,13 @@ pub use catalog::{
 
 use serde::{Deserialize, Serialize};
 use smartvoice_asr::{
-    build_initial_prompt, default_models_dir, listed_asr_models, looks_like_whisper_model,
-    resolve_language_hint, status_for, AsrBackend, AsrRequest, ModelSearch, ModelSpec, ModelStatus,
-    ScriptedBackend,
+    build_initial_prompt, default_models_dir, listed_asr_models, resolve_language_hint, status_for,
+    AsrBackend, AsrRequest, ModelSearch, ModelSpec, ModelStatus, ScriptedBackend,
 };
 use smartvoice_audio::{list_input_devices, AudioCapture, AudioChunk, AudioDeviceInfo};
 use smartvoice_backend::{
-    first_present_ggml, ggml_present, selected_stream_cap, session_stream_choice, BackendProfile,
-    DictateReport, OsSecretStore, SecretStore, StreamConfig, ASR_KEY_ACCOUNT, LLM_KEY_ACCOUNT,
+    ggml_present, selected_stream_cap, session_stream_choice, BackendProfile, DictateReport,
+    OsSecretStore, SecretStore, StreamConfig, ASR_KEY_ACCOUNT, LLM_KEY_ACCOUNT,
 };
 use smartvoice_hotkey::{HotkeyWatcher, KeyBinding};
 use smartvoice_inject::{default_injector, FocusKind, Injector};
@@ -40,7 +39,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 pub use align::{tokenize, Revision, StableAligner, TextLayers, Unit};
-pub use rolling::PartialEvent;
+pub use rolling::{stream_log_enabled, stream_trace, PartialEvent};
 pub use smartvoice_backend::{
     detect_hardware, host_info, BackendKind, BackendManager, BackendState, BackendStatus,
     FallbackDecideReport, FallbackDecision, FallbackPolicy, HardwareInfo, HostInfo, Role,
@@ -114,16 +113,18 @@ pub struct DictationOutcome {
 
 /// Result of deciding a release before any whisper wait.
 pub enum ReleaseStep {
-    /// No voiced speech, or the draft text is only a hallucination.
+    /// Short press, no voiced speech, or a hallucination preview.
     Done(DictationOutcome),
-    /// Real speech. The caller joins the draft without holding the engine mutex.
+    /// Real speech. The final runs on its own whisper context; the draft is detached.
     Pending(PendingRelease),
 }
 
-/// In-flight draft handed off so release can wait outside the engine mutex.
+/// In-flight draft handed off so the caller can drop the engine mutex.
 pub struct PendingRelease {
     release_at: std::time::Instant,
+    press_ms: u64,
     voiced_ms: u32,
+    noise_floor_db: i32,
     rolling: Option<rolling::RollingHandle>,
 }
 
@@ -149,7 +150,9 @@ pub struct WhisperJob {
     search: ModelSearch,
     history_id: String,
     release_at: std::time::Instant,
+    press_ms: u64,
     voiced_ms: u32,
+    noise_floor_db: i32,
     rolling_report: Option<rolling::RollingReport>,
 }
 
@@ -617,6 +620,7 @@ impl Engine {
             return Err(CoreError::AlreadyRecording);
         }
         self.flush_deferred_profile();
+        stream_trace("step=begin-dictation");
         // Overlap model load with the press. The call returns as soon as the thread starts.
         self.kick_asr_warmup();
         self.capture.set_vad(
@@ -625,6 +629,7 @@ impl Engine {
         );
         self.capture
             .start_on(self.settings.mic_device_id.as_deref())?;
+        stream_trace("step=capture-start");
         // Hotword selection stays on the dictation worker, never on the hotkey tap thread.
         self.session_ctx = self.current_context();
         self.session_hotwords = match self.kb.select_hotwords(&self.session_ctx) {
@@ -650,10 +655,12 @@ impl Engine {
         }
     }
 
-    /// Classify the take from VAD before waiting on the draft slot.
+    /// Classify the take before any draft join or final pass.
     ///
-    /// No voiced speech detaches the draft and returns immediately. A cough is
-    /// a short transient, so it never reaches the final pass or the 8s slot wait.
+    /// A short press or no voiced speech detaches the draft and returns
+    /// immediately. A hallucination preview does the same. Only a take that
+    /// passed the energy gate reaches the final, and that final does not wait
+    /// on the draft slot.
     pub fn begin_release(&mut self) -> Result<ReleaseStep, CoreError> {
         if !matches!(self.phase, DictationPhase::Recording) {
             if self.capture.is_running() {
@@ -669,21 +676,34 @@ impl Engine {
             .as_ref()
             .map(|handle| handle.report().stream_text)
             .unwrap_or_default();
-        if !snap.saw_speech || stream::is_hallucination_phrase(&preview) {
+        let discard = release_decision(snap.duration_ms, snap.saw_speech, &preview);
+        stream_trace(&format!(
+            "step=release press_ms={} voiced_ms={} noise_floor={} saw_speech={} decision={}",
+            snap.duration_ms,
+            snap.voiced_ms,
+            snap.noise_floor_db,
+            snap.saw_speech as u8,
+            discard.unwrap_or("final")
+        ));
+        if let Some(decision) = discard {
             self.detach_rolling();
+            stream_trace("step=draft-detach reason=discard");
             let duration_ms = self.stop_capture_ms();
-            let outcome = if stream::is_hallucination_phrase(&preview) {
-                "hallucination"
-            } else {
-                "no-speech"
-            };
-            log_release(release_at, outcome, duration_ms, snap.voiced_ms);
+            log_release(
+                release_at,
+                decision,
+                snap.duration_ms,
+                snap.voiced_ms,
+                snap.noise_floor_db,
+            );
             return Ok(ReleaseStep::Done(self.no_speech_outcome(duration_ms)));
         }
         let rolling = self.rolling.take();
         Ok(ReleaseStep::Pending(PendingRelease {
             release_at,
+            press_ms: snap.duration_ms,
             voiced_ms: snap.voiced_ms,
+            noise_floor_db: snap.noise_floor_db,
             rolling,
         }))
     }
@@ -699,41 +719,32 @@ impl Engine {
         }
     }
 
-    /// Join is a no-op when the caller already joined outside the engine mutex.
+    /// Detach the draft and build the final. A stuck draft is not a timeout.
     pub fn draft_joined(&mut self, mut pending: PendingRelease) -> Result<Drafted, CoreError> {
-        pending.join_draft();
         let report = pending.rolling.as_ref().map(|handle| handle.report());
-        drop(pending.rolling.take());
+        let abandoned = report.as_ref().is_some_and(|item| item.draft_abandoned);
+        if let Some(handle) = pending.rolling.take() {
+            stream_trace(&format!(
+                "step=draft-detach reason=final abandoned={}",
+                abandoned as u8
+            ));
+            handle.detach();
+        }
         let drafts_dropped = report.as_ref().map(|item| item.stats.dropped).unwrap_or(0);
-        if report.as_ref().is_some_and(|item| item.draft_abandoned) {
-            let audio_ms = self.stop_capture_ms();
-            log_release(pending.release_at, "abandoned", audio_ms, pending.voiced_ms);
-            let wait_ms = elapsed_ms(pending.release_at);
-            Self::log_final_start(wait_ms, audio_ms, drafts_dropped);
-            if let Some(report) = report.as_ref() {
-                rolling::log_stream_vs_final(report, "");
-            }
-            return Ok(Drafted::Done(self.recognition_timeout(audio_ms)));
-        }
-        if report.as_ref().is_some_and(draft_produced_no_speech) {
-            let audio_ms = self.stop_capture_ms();
-            log_release(
-                pending.release_at,
-                "hallucination",
-                audio_ms,
-                pending.voiced_ms,
-            );
-            return Ok(Drafted::Done(self.no_speech_outcome(audio_ms)));
-        }
         let stopped = self.capture.stop_detailed()?;
         let wait_ms = elapsed_ms(pending.release_at);
         Self::log_final_start(wait_ms, stopped.duration_ms, drafts_dropped);
+        stream_trace(&format!(
+            "step=final-start wait_ms={wait_ms} audio_ms={}",
+            stopped.duration_ms
+        ));
         if !stopped.saw_speech {
             log_release(
                 pending.release_at,
                 "no-speech",
-                stopped.duration_ms,
+                pending.press_ms,
                 pending.voiced_ms,
+                pending.noise_floor_db,
             );
             return Ok(Drafted::Done(self.no_speech_outcome(stopped.duration_ms)));
         }
@@ -762,7 +773,9 @@ impl Engine {
             search: self.model_search(),
             history_id: Uuid::new_v4().to_string(),
             release_at: pending.release_at,
+            press_ms: pending.press_ms,
             voiced_ms: pending.voiced_ms,
+            noise_floor_db: pending.noise_floor_db,
             rolling_report: report,
         }))
     }
@@ -800,7 +813,13 @@ impl Engine {
                 job.audio_ms(),
                 transcript,
             )?;
-            log_release(job.release_at, "final", job.audio_ms(), job.voiced_ms);
+            log_release(
+                job.release_at,
+                "final",
+                job.press_ms,
+                job.voiced_ms,
+                job.noise_floor_db,
+            );
             if let Some(report) = job.rolling_report.as_ref() {
                 rolling::log_stream_vs_final(report, &out.record.transcript);
             }
@@ -829,14 +848,16 @@ impl Engine {
     ) -> Result<DictationOutcome, CoreError> {
         let release_at = job.release_at;
         let audio_ms = job.audio_ms();
+        let press_ms = job.press_ms;
         let voiced_ms = job.voiced_ms;
+        let noise_floor_db = job.noise_floor_db;
         let rolling_report = job.rolling_report.clone();
         let out = match run.report {
             Err(err) if Self::is_recognition_timeout(&err) => {
                 if let Some(report) = rolling_report.as_ref() {
                     rolling::log_stream_vs_final(report, "");
                 }
-                log_release(release_at, "timeout", audio_ms, voiced_ms);
+                log_release(release_at, "timeout", press_ms, voiced_ms, noise_floor_db);
                 return Ok(self.recognition_timeout(audio_ms));
             }
             Err(err) => {
@@ -880,7 +901,11 @@ impl Engine {
         if let Some(report) = rolling_report.as_ref() {
             rolling::log_stream_vs_final(report, &out.record.transcript);
         }
-        log_release(release_at, "final", audio_ms, voiced_ms);
+        log_release(release_at, "final", press_ms, voiced_ms, noise_floor_db);
+        stream_trace(&format!(
+            "step=final-end audio_ms={audio_ms} chars={}",
+            out.record.transcript.chars().count()
+        ));
         if out.notice.as_deref() != Some(RECOGNITION_TIMEOUT_NOTICE) {
             self.finish_session();
         }
@@ -1161,6 +1186,7 @@ impl Engine {
             && ggml_present(&self.settings.model_id, &self.model_search());
         let cap = selected_stream_cap(kind, Self::native_sidecar_ready(), whisper_ready);
         let (mode, notice) = session_stream_choice(self.settings.streaming_asr, cap);
+        stream_trace(&format!("step=session-arm mode={mode:?}"));
         self.session_model_id = self.settings.model_id.clone();
         self.session_polish = self.wants_end_polish();
         self.session_notice = notice;
@@ -1178,6 +1204,7 @@ impl Engine {
             .as_ref()
             .is_some_and(|session| session.mode() == StreamMode::Rolling);
         if !rolling || self.scripted.is_some() {
+            stream_trace("step=rolling-skip reason=batch-or-scripted");
             return;
         }
         let search = self.model_search();
@@ -1186,14 +1213,12 @@ impl Engine {
             &self.session_model_id,
             &search,
         ) else {
+            stream_trace("step=rolling-skip reason=no-ggml");
             return;
         };
         if pick.used_main && self.session_notice.is_none() {
             self.session_notice = Some(rolling::DRAFT_MAIN_NOTICE);
         }
-        let main_path = first_present_ggml(&self.session_model_id, &search)
-            .filter(|path| looks_like_whisper_model(path));
-        let share = main_path.as_ref() == Some(&pick.path);
         let cfg = StreamConfig {
             language: resolve_language_hint(self.settings.language.as_deref()),
             hotwords: self.session_hotwords.surfaces.clone(),
@@ -1205,14 +1230,19 @@ impl Engine {
         };
         let stream = match self
             .backends
-            .open_rolling(&pick.path, &pick.model_name, cfg, share)
+            .open_rolling(&pick.path, &pick.model_name, cfg, false)
         {
             Ok(stream) => stream,
             Err(err) => {
+                stream_trace(&format!("step=rolling-skip reason={err}"));
                 eprintln!("smartvoice: rolling not started ({err})");
                 return;
             }
         };
+        stream_trace(&format!(
+            "step=rolling-start model={} separate_context=1",
+            pick.model_name
+        ));
         let prompt = build_initial_prompt(
             self.settings.language.as_deref(),
             &self.session_hotwords.prompt_suffix,
@@ -1589,18 +1619,36 @@ impl From<smartvoice_backend::BackendError> for CoreError {
     }
 }
 
-fn draft_produced_no_speech(report: &rolling::RollingReport) -> bool {
-    if report.stats.steps == 0 {
-        return false;
+fn release_decision(duration_ms: u64, saw_speech: bool, preview: &str) -> Option<&'static str> {
+    if let Some(reason) = stream::discard_reason(duration_ms, saw_speech) {
+        return Some(match reason {
+            stream::DiscardReason::TooShort => "short-press",
+            stream::DiscardReason::NoSpeech => "no-speech",
+        });
     }
-    let text = report.stream_text.trim();
-    text.is_empty() || stream::is_hallucination_phrase(text)
+    if stream::is_hallucination_phrase(preview) {
+        return Some("hallucination");
+    }
+    None
 }
 
-fn log_release(release_at: std::time::Instant, outcome: &str, audio_ms: u64, voiced_ms: u32) {
+fn log_release(
+    release_at: std::time::Instant,
+    decision: &str,
+    press_ms: u64,
+    voiced_ms: u32,
+    noise_floor_db: i32,
+) {
+    if !rolling::stream_log_enabled() {
+        return;
+    }
+    let t = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or(0);
     eprintln!(
-        "smartvoice: release outcome={outcome} ms={} audio_ms={audio_ms} voiced_ms={voiced_ms}",
-        release_at.elapsed().as_millis()
+        "smartvoice: t={t} release press_ms={press_ms} voiced_ms={voiced_ms} noise_floor={noise_floor_db} decision={decision} release_to_outcome_ms={}",
+        elapsed_ms(release_at)
     );
 }
 
@@ -2121,6 +2169,14 @@ mod tests {
         }
     }
 
+    /// Quiet room, then a tone. The first 200 ms is the ambient floor, so the
+    /// tone has to rise above it before the gate calls it speech.
+    fn speech_clip(ms: usize) -> Vec<i16> {
+        let mut pcm = noise(3_200, 0.002, 3);
+        pcm.extend(tone(ms, 0.35, 220.0));
+        pcm
+    }
+
     fn tone(ms: usize, amp: f32, hz: f32) -> Vec<i16> {
         let n = ms.saturating_mul(16);
         (0..n)
@@ -2230,10 +2286,10 @@ mod tests {
         let started_decode = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&stuck);
         let entered = Arc::clone(&started_decode);
-        let mut engine = scripted(unique_paths(), "SHOULD_NOT_PASTE");
+        let mut engine = scripted(unique_paths(), "你好");
         arm_take(
             &mut engine,
-            &tone(1_600, 0.35, 220.0),
+            &speech_clip(1_600),
             move |_pcm, _s, _e, _p, _cancel| {
                 entered.store(true, Ordering::SeqCst);
                 let started = Instant::now();
@@ -2250,15 +2306,21 @@ mod tests {
         let started = Instant::now();
         let out = engine.finish_dictation(|_, _| {}).unwrap();
         let ms = started.elapsed();
-        eprintln!("smartvoice: test stuck-draft release_ms={}", ms.as_millis());
+        eprintln!(
+            "smartvoice: trace t={} case=speech-stuck-draft step=outcome notice={} transcript={} release_ms={}",
+            unix_ms(),
+            out.notice.as_deref().unwrap_or(""),
+            out.record.transcript,
+            ms.as_millis()
+        );
         assert!(
-            ms < Duration::from_millis(1_500),
+            ms < Duration::from_millis(400),
             "stuck draft release took {}ms",
             ms.as_millis()
         );
-        assert_eq!(out.notice.as_deref(), Some(RECOGNITION_TIMEOUT_NOTICE));
-        assert_ne!(out.record.transcript, "SHOULD_NOT_PASTE");
-        assert!(engine.list_history(10).unwrap().is_empty());
+        assert_ne!(out.notice.as_deref(), Some(RECOGNITION_TIMEOUT_NOTICE));
+        assert_eq!(out.record.transcript, "你好");
+        assert!(!engine.list_history(10).unwrap().is_empty());
     }
 
     #[test]
@@ -2266,7 +2328,7 @@ mod tests {
         let mut engine = scripted(unique_paths(), "SHOULD_NOT_PASTE");
         arm_take(
             &mut engine,
-            &tone(1_600, 0.35, 180.0),
+            &speech_clip(1_600),
             |_pcm, _s, _e, _p, _cancel| "谢谢观看".into(),
         );
         assert!(
@@ -2334,7 +2396,7 @@ mod tests {
             let mut guard = engine.lock().unwrap();
             arm_take(
                 &mut guard,
-                &tone(1_600, 0.35, 220.0),
+                &speech_clip(1_600),
                 move |_pcm, _s, _e, _p, _cancel| {
                     entered.store(true, Ordering::SeqCst);
                     let started = Instant::now();
@@ -2383,5 +2445,69 @@ mod tests {
             ms.as_millis()
         );
         worker.join().unwrap();
+    }
+
+    fn unix_ms() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+            .unwrap_or(0)
+    }
+
+    /// 60 Hz hum plus a slow drift, about -40..-30 dBFS. This is the Mac mic
+    /// floor that the fixed -55 dB gate treats as voiced speech.
+    fn room_hum(ms: usize) -> Vec<i16> {
+        let n = ms.saturating_mul(16);
+        let mut drift = 0.0f32;
+        let mut x = 11u32 | 1;
+        (0..n)
+            .map(|i| {
+                x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let unit = (x >> 8) as f32 / (1u32 << 24) as f32;
+                drift = drift * 0.985 + (unit * 2.0 - 1.0) * 0.004;
+                let t = i as f32 / 16_000.0;
+                let hum = (t * 60.0 * std::f32::consts::TAU).sin() * 0.015
+                    + (t * 120.0 * std::f32::consts::TAU).sin() * 0.008;
+                ((hum + drift) * 32_767.0).clamp(-32_768.0, 32_767.0) as i16
+            })
+            .collect()
+    }
+
+    fn trace_case(label: &str, pcm: &[i16]) -> (DictationOutcome, u128) {
+        let mut engine = scripted(unique_paths(), "SHOULD_NOT_PASTE");
+        arm_take(&mut engine, pcm, |_pcm, _s, _e, _p, _cancel| String::new());
+        let snap = engine.capture.speech_snapshot();
+        eprintln!(
+            "smartvoice: trace t={} case={label} step=snapshot press_ms={} saw_speech={} voiced_ms={} noise_floor={}",
+            unix_ms(),
+            snap.duration_ms,
+            snap.saw_speech,
+            snap.voiced_ms,
+            snap.noise_floor_db
+        );
+        let started = Instant::now();
+        let out = engine.finish_dictation(|_, _| {}).unwrap();
+        let release_ms = started.elapsed().as_millis();
+        eprintln!(
+            "smartvoice: trace t={} case={label} step=outcome notice={} transcript_empty={} release_ms={release_ms}",
+            unix_ms(),
+            out.notice.as_deref().unwrap_or(""),
+            out.record.transcript.is_empty(),
+        );
+        assert!(engine.list_history(10).unwrap().is_empty());
+        (out, release_ms)
+    }
+
+    #[test]
+    fn trace_one_second_silence_and_room_noise() {
+        let (silence, silence_ms) = trace_case("silence-1s", &vec![0i16; 16_000]);
+        assert_eq!(silence.notice.as_deref(), Some(NO_SPEECH_NOTICE));
+        assert!(silence.record.transcript.is_empty());
+        assert!(silence_ms < 300, "silence release took {silence_ms}ms");
+
+        let (room, room_ms) = trace_case("room-1s", &room_hum(1_000));
+        assert_eq!(room.notice.as_deref(), Some(NO_SPEECH_NOTICE));
+        assert!(room.record.transcript.is_empty());
+        assert!(room_ms < 300, "room release took {room_ms}ms");
     }
 }

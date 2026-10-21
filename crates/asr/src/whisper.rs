@@ -385,15 +385,29 @@ impl WhisperCppBackend {
                 }
                 Err(TryLockError::WouldBlock) => {
                     // Metal leaves this mutex held until the GPU graph returns.
-                    // A set abort flag means release already asked that graph
-                    // to stop; waiting out SLOT_WAIT (8s) is the stall.
-                    if self.gate.abort_requested() || started.elapsed() >= SLOT_WAIT {
+                    // A set abort flag means the owner was already asked to
+                    // stop; waiting out the budget is the stall.
+                    //
+                    // With a deadline armed (the final's 20s budget) that
+                    // deadline is the wait. SLOT_WAIT is only the cap when
+                    // nobody armed a deadline, so a cold warmup cannot turn a
+                    // real final into an 8s timeout, and a caller that did
+                    // not arm one still cannot sit forever.
+                    if self.gate.abort_requested() || self.slot_wait_elapsed(started) {
                         return Err(AsrError::Inference("识别超时".into()));
                     }
                     std::thread::sleep(Duration::from_millis(5));
                 }
             }
         }
+    }
+
+    fn slot_wait_elapsed(&self, started: Instant) -> bool {
+        let deadline = self.gate.deadline_unix_ms.load(Ordering::SeqCst);
+        if deadline == 0 {
+            return started.elapsed() >= SLOT_WAIT;
+        }
+        unix_ms() >= deadline
     }
 }
 
@@ -629,6 +643,33 @@ mod tests {
         assert!(
             elapsed < Duration::from_millis(200),
             "cancel should not wait out SLOT_WAIT, elapsed={elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn lock_timed_waits_out_the_armed_deadline_not_slot_wait() {
+        let backend = std::sync::Arc::new(WhisperCppBackend::unconfigured());
+        let _hold = backend.inner.lock().unwrap_or_else(|err| err.into_inner());
+        backend.arm_deadline(Duration::from_millis(80));
+        let worker = std::sync::Arc::clone(&backend);
+        let started = Instant::now();
+        let result = std::thread::spawn(move || {
+            worker
+                .lock_timed()
+                .map(|_| ())
+                .map_err(|err| err.to_string())
+        })
+        .join()
+        .expect("lock thread");
+        let elapsed = started.elapsed();
+        assert!(result.is_err(), "{result:?}");
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "armed deadline should not wait out SLOT_WAIT, elapsed={elapsed:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(50),
+            "returned before the armed deadline, elapsed={elapsed:?}"
         );
     }
 

@@ -232,23 +232,13 @@ impl AsrBackend for WhisperInProc {
                 AsrError::Inference(format!("不是可用的 ggml 模型: {}", path.display())).into(),
             );
         }
-        let share = share_resident
-            && self
-                .path_snapshot()
-                .as_ref()
-                .map(|current| current == path)
-                .unwrap_or(true);
-        if share {
-            if self.path_snapshot().is_none() {
-                *self.path.lock().unwrap_or_else(|err| err.into_inner()) = Some(path.to_path_buf());
-            }
-            self.runtime.set_desired(path);
-            return Ok(Box::new(RollingStream::whisper(
-                Arc::clone(&self.runtime),
-                model_name,
-                cfg,
-            )));
-        }
+        // The draft always loads its own WhisperContext. The resident context
+        // is the final pass. whisper.cpp is not thread-safe when two states
+        // on one context run together, and Metal does not poll abort inside a
+        // GPU graph, so sharing the runtime made a stuck draft (or the press
+        // warmup) fail the final with 识别超时. `share_resident` stays on the
+        // trait so older callers compile; it no longer clones the resident.
+        let _ = share_resident;
         let backend = Arc::new(WhisperCppBackend::unconfigured());
         backend.set_desired(path);
         Ok(Box::new(RollingStream::whisper(backend, model_name, cfg)))

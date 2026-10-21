@@ -312,6 +312,10 @@ impl RollingStream {
         let Some(plan) = plan else {
             return;
         };
+        stream_trace(&format!(
+            "step=draft-schedule start_ms={} end_ms={} speech_ok={}",
+            plan.start_ms, plan.end_ms, self.speech_ok as u8
+        ));
         self.last_step_ms = Some(plan.end_ms);
         let gen = self.shared.latest_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let mut pending = self
@@ -380,6 +384,12 @@ fn worker_loop(shared: Arc<Shared>, mut decoder: Decoder) {
         if pcm.is_empty() {
             continue;
         }
+        stream_trace(&format!(
+            "step=draft-decode start_ms={} end_ms={} samples={}",
+            job.start_ms,
+            job.end_ms,
+            pcm.len()
+        ));
         shared
             .decoded
             .lock()
@@ -481,6 +491,17 @@ fn run_decoder(
         }
         Decoder::Fun(fun) => fun(pcm, start_ms, end_ms, &prompt, &shared.cancel),
     }
+}
+
+fn stream_trace(step: &str) {
+    if !stream_log_enabled() {
+        return;
+    }
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or(0);
+    eprintln!("smartvoice: t={t} {step}");
 }
 
 fn stream_log_enabled() -> bool {

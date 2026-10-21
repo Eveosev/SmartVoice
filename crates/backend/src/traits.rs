@@ -83,8 +83,8 @@ pub trait AsrBackend: Send + Sync {
     fn final_threads(&self) -> i32 {
         0
     }
-    /// `share_resident` reuses this process's whisper context when the path matches.
-    /// A different draft file loads its own context and does not retarget the resident one.
+    /// The draft loads its own whisper context. `share_resident` is ignored:
+    /// the final pass must not wait on the draft's context.
     fn open_stream_at(
         &self,
         path: &std::path::Path,

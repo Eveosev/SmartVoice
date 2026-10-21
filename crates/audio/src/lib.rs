@@ -227,6 +227,8 @@ pub struct SpeechSnapshot {
     pub saw_speech: bool,
     /// Frames that passed the tonal / zero-crossing check, accumulated.
     pub voiced_ms: u32,
+    /// Ambient floor in dBFS, rounded. -55 before the first 200 ms settle.
+    pub noise_floor_db: i32,
 }
 
 /// What [`AudioCapture::stop_detailed`] returns. The chunk is already 16 kHz.
@@ -322,12 +324,14 @@ impl AudioCapture {
                 duration_ms: 0,
                 saw_speech: false,
                 voiced_ms: 0,
+                noise_floor_db: -55,
             };
         };
         SpeechSnapshot {
             duration_ms: pipe.ring.len_ms(),
             saw_speech: pipe.gate.saw_speech(),
             voiced_ms: pipe.gate.voiced_ms(),
+            noise_floor_db: pipe.gate.noise_floor_db().round() as i32,
         }
     }
 
@@ -671,13 +675,13 @@ mod tests {
     #[test]
     fn inject_and_poll_delta_reports_speech() {
         let cap = AudioCapture::new();
-        let tone: Vec<i16> = (0..16_000)
-            .map(|i| {
-                let s = (i as f32 * 220.0 * std::f32::consts::TAU / 16_000.0).sin() * 0.3;
-                (s.clamp(-1.0, 1.0) * 32767.0) as i16
-            })
-            .collect();
-        cap.inject_16k_for_test(&tone);
+        // 200 ms of silence locks the ambient floor. The tone then rises above it.
+        let mut pcm = vec![0i16; 3_200];
+        pcm.extend((0..12_800).map(|i| {
+            let s = (i as f32 * 220.0 * std::f32::consts::TAU / 16_000.0).sin() * 0.3;
+            (s.clamp(-1.0, 1.0) * 32767.0) as i16
+        }));
+        cap.inject_16k_for_test(&pcm);
         let view = cap.view();
         let delta = view.poll_delta();
         assert!(delta.saw_speech);

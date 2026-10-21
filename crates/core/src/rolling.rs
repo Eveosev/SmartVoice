@@ -165,7 +165,10 @@ fn run_feeder(
         let delta = launch.view.poll_delta();
         for event in delta.events {
             match event {
-                VadEvent::SpeechStart { .. } => speech_ok = true,
+                VadEvent::SpeechStart { .. } => {
+                    speech_ok = true;
+                    stream_trace("step=vad-speech-start");
+                }
                 VadEvent::SpeechEnd {
                     t_ms,
                     pause_ms,
@@ -356,6 +359,17 @@ pub fn log_stream_vs_final(report: &RollingReport, final_text: &str) {
     );
 }
 
+pub fn stream_trace(step: &str) {
+    if !stream_log_enabled() {
+        return;
+    }
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or(0);
+    eprintln!("smartvoice: t={t} {step}");
+}
+
 pub fn stream_log_enabled() -> bool {
     if std::env::var("SMARTVOICE_STREAM_LOG").ok().as_deref() == Some("1") {
         return true;
@@ -491,12 +505,11 @@ mod tests {
     fn feeder_emits_a_partial_from_injected_audio() {
         let capture = AudioCapture::new();
         capture.set_running_for_test(true);
-        let tone: Vec<i16> = (0..25_600)
-            .map(|i| {
-                let s = (i as f32 * 220.0 * std::f32::consts::TAU / 16_000.0).sin() * 0.3;
-                (s * 32767.0) as i16
-            })
-            .collect();
+        let mut tone = vec![0i16; 3_200];
+        tone.extend((0..25_600).map(|i| {
+            let s = (i as f32 * 220.0 * std::f32::consts::TAU / 16_000.0).sin() * 0.3;
+            (s * 32767.0) as i16
+        }));
         capture.inject_16k_for_test(&tone);
         let stream = RollingStream::scripted(vec!["今天通付".into()], StreamConfig::default());
         let handle = spawn_rolling(RollingLaunch {
@@ -559,12 +572,11 @@ mod tests {
             revision_enabled: true,
             session_id: "release".into(),
         });
-        let tone: Vec<i16> = (0..16_000 * 16 / 10)
-            .map(|i| {
-                let s = (i as f32 * 220.0 * std::f32::consts::TAU / 16_000.0).sin() * 0.3;
-                (s * 32767.0) as i16
-            })
-            .collect();
+        let mut tone = vec![0i16; 3_200];
+        tone.extend((0..16_000 * 16 / 10).map(|i| {
+            let s = (i as f32 * 220.0 * std::f32::consts::TAU / 16_000.0).sin() * 0.3;
+            (s * 32767.0) as i16
+        }));
         capture.inject_16k_for_test(&tone);
         let deadline = Instant::now() + Duration::from_secs(2);
         while !started.load(Ordering::SeqCst) {

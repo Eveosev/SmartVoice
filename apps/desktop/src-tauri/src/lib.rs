@@ -8,6 +8,7 @@ use smartvoice_core::{
     ReleaseStep, Role, Settings, TestReport, APP_NAME, BATCH_FALLBACK_NOTICE, FINAL_PASS_TIMEOUT,
     RECOGNITION_TIMEOUT_NOTICE, STATUS_EVENT,
 };
+use smartvoice_core::{stream_log_enabled, stream_trace};
 use smartvoice_hotkey::{
     dictation_hotkey_effect, DictationActivity, DictationHotkeyEffect, HotkeyWatcher, KeyBinding,
 };
@@ -142,6 +143,17 @@ fn emit_state(app: &AppHandle, extra: Option<UiState>) {
         .phase
         .write()
         .unwrap_or_else(|err| err.into_inner()) = state.phase.clone();
+    if stream_log_enabled() {
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis())
+            .unwrap_or(0);
+        eprintln!(
+            "smartvoice: t={t} step=overlay phase={:?} error={}",
+            state.phase,
+            state.error.as_deref().unwrap_or("")
+        );
+    }
     let _ = app.emit("dictation-state", state);
 }
 
@@ -340,14 +352,13 @@ fn finish_locked(app: &AppHandle) -> Result<DictationOutcome, String> {
         }
         ReleaseStep::Pending(pending) => pending,
     };
-    let mut pending = pending;
     drop(engine);
     emit_state(
         app,
         Some(ui(DictationPhase::Transcribing, None, None, hotkey_ok)),
     );
     let finished = spawn_final_watch(app);
-    pending.join_draft();
+    stream_trace("step=final-dispatch");
     let state = app.state::<AppState>();
     let mut engine = match state.engine.lock() {
         Ok(engine) => engine,
@@ -1324,9 +1335,11 @@ fn setup_hotkeys(app: &AppHandle) {
                     .unwrap_or(DictationActivity::Busy);
                 match dictation_hotkey_effect(hold_to_talk, event.kind, activity) {
                     DictationHotkeyEffect::Begin => {
+                        stream_trace(&format!("step=hotkey-down kind={:?}", event.kind));
                         let _ = begin_locked(&handle);
                     }
                     DictationHotkeyEffect::Finish => {
+                        stream_trace(&format!("step=hotkey-up kind={:?}", event.kind));
                         let _ = finish_locked(&handle);
                     }
                     DictationHotkeyEffect::Ignore => {}
