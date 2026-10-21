@@ -1,12 +1,15 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 
 use smartvoice_core::{
     detect_hardware, known_key_names, BackendKind, BackendStatus, CatalogModel, DictationOutcome,
     DictationPhase, DownloadSnap, EndpointView, Engine, FallbackDecideReport, FallbackDecision,
-    HardwareInfo, HostInfo, HotkeyAction, HotkeyEvent, KeyEventKind, Role, Settings, TestReport,
-    APP_NAME, STATUS_EVENT,
+    HardwareInfo, HostInfo, HotkeyAction, HotkeyEvent, Role, Settings, TestReport, APP_NAME,
+    STATUS_EVENT,
 };
-use smartvoice_hotkey::{HotkeyWatcher, KeyBinding};
+use smartvoice_hotkey::{
+    dictation_hotkey_effect, DictationActivity, DictationHotkeyEffect, HotkeyWatcher, KeyBinding,
+};
 use smartvoice_kb::{
     CardCommandError, CardQuery, CorrectionEvent, DuplicateHit, EntityCard, ImportReport,
     RetrievalLogEntry,
@@ -21,6 +24,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 struct AppState {
     engine: Mutex<Engine>,
     hotkeys: HotkeyWatcher,
+    level_epoch: AtomicU64,
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -105,7 +109,36 @@ fn begin_locked(app: &AppHandle) -> Result<(), String> {
             HotkeyWatcher::probe().is_ok(),
         )),
     );
+    spawn_level_pump(app);
     Ok(())
+}
+
+/// `audio://level` at ~30 Hz while the phase stays `recording`.
+fn spawn_level_pump(app: &AppHandle) {
+    let epoch = {
+        let state = app.state::<AppState>();
+        state.level_epoch.fetch_add(1, Ordering::Relaxed) + 1
+    };
+    let app = app.clone();
+    std::thread::Builder::new()
+        .name("smartvoice-level".into())
+        .spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_millis(33));
+            let state = app.state::<AppState>();
+            if state.level_epoch.load(Ordering::Relaxed) != epoch {
+                break;
+            }
+            let Ok(engine) = state.engine.try_lock() else {
+                continue;
+            };
+            if !matches!(engine.phase(), DictationPhase::Recording) {
+                break;
+            }
+            let level = engine.audio_level();
+            drop(engine);
+            let _ = app.emit("audio://level", level);
+        })
+        .expect("level pump");
 }
 
 fn finish_locked(app: &AppHandle) -> Result<DictationOutcome, String> {
@@ -970,13 +1003,31 @@ fn setup_hotkeys(app: &AppHandle) {
                 }
                 // The tap callback only enqueues. Capture, ASR, KB, and paste run here,
                 // off the hotkey thread, and this path does not call TSM / HIToolbox.
-                match event.kind {
-                    KeyEventKind::Press => {
+                let state = handle.state::<AppState>();
+                let hold_to_talk = state
+                    .hotkeys
+                    .bindings()
+                    .into_iter()
+                    .find(|binding| binding.action == HotkeyAction::Dictation)
+                    .map(|binding| binding.hold_to_talk)
+                    .unwrap_or(true);
+                let activity = state
+                    .engine
+                    .lock()
+                    .map(|engine| match engine.phase() {
+                        DictationPhase::Idle => DictationActivity::Idle,
+                        DictationPhase::Recording => DictationActivity::Recording,
+                        _ => DictationActivity::Busy,
+                    })
+                    .unwrap_or(DictationActivity::Busy);
+                match dictation_hotkey_effect(hold_to_talk, event.kind, activity) {
+                    DictationHotkeyEffect::Begin => {
                         let _ = begin_locked(&handle);
                     }
-                    KeyEventKind::Release => {
+                    DictationHotkeyEffect::Finish => {
                         let _ = finish_locked(&handle);
                     }
+                    DictationHotkeyEffect::Ignore => {}
                 }
             }
         })
@@ -1009,6 +1060,7 @@ pub fn run() {
         .manage(AppState {
             engine: Mutex::new(engine),
             hotkeys: HotkeyWatcher::new(),
+            level_epoch: AtomicU64::new(0),
         })
         .on_window_event(|window, event| {
             if window.label() != "main" {

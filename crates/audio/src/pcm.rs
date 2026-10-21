@@ -1,0 +1,500 @@
+//! Incremental 16 kHz PCM, a session buffer, and the energy-gate VAD.
+//!
+//! The capture callback feeds device-rate floats here. `stop` reads the ring
+//! instead of resampling the whole take at the end.
+
+use std::collections::VecDeque;
+
+use super::TARGET_SAMPLE_RATE_HZ;
+
+/// 20 ms at 16 kHz. The gate and level meter run on these frames.
+pub const FRAME_SAMPLES: usize = 320;
+
+/// One 16 kHz mono frame handed to a [`VoiceDetector`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioFrame {
+    pub t0_ms: u64,
+    pub pcm: Vec<i16>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VadEvent {
+    SpeechStart {
+        t_ms: u64,
+    },
+    SpeechEnd {
+        t_ms: u64,
+        pause_ms: u64,
+        long_pause: bool,
+    },
+}
+
+pub trait VoiceDetector: Send {
+    fn push(&mut self, frame: &AudioFrame) -> Option<VadEvent>;
+    /// Latest frame level in `0.0..=1.0`.
+    fn level(&self) -> f32;
+}
+
+/// Session PCM at 16 kHz. Stops growing at `max_session_s` and sets [`truncated`](Self::truncated).
+#[derive(Debug, Clone)]
+pub struct PcmRing {
+    samples: Vec<i16>,
+    rate: u32,
+    max_samples: usize,
+    truncated: bool,
+}
+
+impl PcmRing {
+    pub fn new(max_session_s: u64) -> Self {
+        let max_samples = (max_session_s as usize).saturating_mul(TARGET_SAMPLE_RATE_HZ as usize);
+        Self {
+            samples: Vec::new(),
+            rate: TARGET_SAMPLE_RATE_HZ,
+            max_samples: max_samples.max(1),
+            truncated: false,
+        }
+    }
+
+    pub fn push(&mut self, pcm: &[i16]) {
+        let room = self.max_samples.saturating_sub(self.samples.len());
+        if pcm.len() > room {
+            self.truncated = true;
+            self.samples.extend_from_slice(&pcm[..room]);
+        } else {
+            self.samples.extend_from_slice(pcm);
+        }
+    }
+
+    pub fn len_ms(&self) -> u64 {
+        if self.rate == 0 {
+            return 0;
+        }
+        self.samples.len() as u64 * 1000 / self.rate as u64
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.samples.is_empty()
+    }
+
+    pub fn truncated(&self) -> bool {
+        self.truncated
+    }
+
+    pub fn all(&self) -> &[i16] {
+        &self.samples
+    }
+
+    pub fn slice_ms(&self, start_ms: u64, end_ms: u64) -> &[i16] {
+        if end_ms <= start_ms || self.rate == 0 {
+            return &[];
+        }
+        let start = self.index_at(start_ms).min(self.samples.len());
+        let end = self.index_at(end_ms).min(self.samples.len());
+        if end <= start {
+            return &[];
+        }
+        &self.samples[start..end]
+    }
+
+    fn index_at(&self, ms: u64) -> usize {
+        (ms as u128 * self.rate as u128 / 1000) as usize
+    }
+}
+
+/// Stateful downmix + linear resample. Concatenated chunks match one-shot
+/// [`super::resample_to_16k_mono`] on the same samples.
+#[derive(Debug, Clone)]
+pub struct IncrementalResampler {
+    from_hz: u32,
+    channels: u16,
+    partial: Vec<f32>,
+    mono: VecDeque<f32>,
+    /// Absolute source-frame index of `mono[0]`.
+    mono_origin: usize,
+    input_frames: usize,
+    emitted: usize,
+}
+
+impl IncrementalResampler {
+    pub fn new(from_hz: u32, channels: u16) -> Self {
+        Self {
+            from_hz,
+            channels,
+            partial: Vec::new(),
+            mono: VecDeque::new(),
+            mono_origin: 0,
+            input_frames: 0,
+            emitted: 0,
+        }
+    }
+
+    pub fn push(&mut self, interleaved: &[f32]) -> Vec<i16> {
+        if self.from_hz == 0 || self.channels == 0 || interleaved.is_empty() {
+            return Vec::new();
+        }
+        self.partial.extend_from_slice(interleaved);
+        let ch = self.channels as usize;
+        let frames = self.partial.len() / ch;
+        if frames == 0 {
+            return Vec::new();
+        }
+        for i in 0..frames {
+            let mut acc = 0.0f32;
+            for c in 0..ch {
+                acc += self.partial[i * ch + c];
+            }
+            self.mono.push_back(acc / ch as f32);
+        }
+        let consumed = frames * ch;
+        self.partial.drain(..consumed);
+        self.input_frames += frames;
+        self.emit()
+    }
+
+    fn emit(&mut self) -> Vec<i16> {
+        let target = self.target_len();
+        let mut out = Vec::new();
+        while self.emitted < target {
+            let sample = if self.from_hz == TARGET_SAMPLE_RATE_HZ {
+                self.mono_at(self.emitted)
+            } else {
+                let ratio = TARGET_SAMPLE_RATE_HZ as f64 / self.from_hz as f64;
+                let src = self.emitted as f64 / ratio;
+                let last = self.input_frames - 1;
+                let i0 = (src.floor() as usize).min(last);
+                let i1 = (i0 + 1).min(last);
+                let t = (src - i0 as f64) as f32;
+                self.mono_at(i0) * (1.0 - t) + self.mono_at(i1) * t
+            };
+            out.push(sample_to_i16(sample));
+            self.emitted += 1;
+        }
+        self.trim();
+        out
+    }
+
+    fn target_len(&self) -> usize {
+        if self.input_frames == 0 {
+            return 0;
+        }
+        if self.from_hz == TARGET_SAMPLE_RATE_HZ {
+            return self.input_frames;
+        }
+        let ratio = TARGET_SAMPLE_RATE_HZ as f64 / self.from_hz as f64;
+        ((self.input_frames as f64) * ratio).round() as usize
+    }
+
+    fn mono_at(&self, index: usize) -> f32 {
+        self.mono[index - self.mono_origin]
+    }
+
+    fn trim(&mut self) {
+        let keep = if self.from_hz == TARGET_SAMPLE_RATE_HZ || self.from_hz == 0 {
+            self.emitted
+        } else {
+            let ratio = TARGET_SAMPLE_RATE_HZ as f64 / self.from_hz as f64;
+            (self.emitted as f64 / ratio).floor() as usize
+        };
+        let drop_n = keep.saturating_sub(self.mono_origin);
+        if drop_n > 0 && drop_n <= self.mono.len() {
+            self.mono.drain(..drop_n);
+            self.mono_origin = keep;
+        }
+    }
+}
+
+fn sample_to_i16(sample: f32) -> i16 {
+    (sample.clamp(-1.0, 1.0) * 32767.0) as i16
+}
+
+/// RMS gate. Speech frames are kept out of the noise floor so a take that
+/// starts loud can still cross `margin_db`. The floor is the 10th percentile
+/// of the last second of non-speech frames, or -55 dBFS until that window fills.
+#[derive(Debug, Clone)]
+pub struct EnergyGate {
+    margin_db: f32,
+    min_speech_ms: u32,
+    short_pause_ms: u32,
+    long_pause_ms: u32,
+    noise_db: VecDeque<f32>,
+    speech_run_ms: u32,
+    silence_run_ms: u32,
+    in_speech: bool,
+    ever_speech: bool,
+    ended_short: bool,
+    ended_long: bool,
+    level: f32,
+    cursor_ms: u64,
+}
+
+impl Default for EnergyGate {
+    fn default() -> Self {
+        Self::new(9.0, 280, 450, 1_200)
+    }
+}
+
+impl EnergyGate {
+    pub fn new(
+        margin_db: f32,
+        min_speech_ms: u32,
+        short_pause_ms: u32,
+        long_pause_ms: u32,
+    ) -> Self {
+        Self {
+            margin_db,
+            min_speech_ms,
+            short_pause_ms,
+            long_pause_ms,
+            noise_db: VecDeque::new(),
+            speech_run_ms: 0,
+            silence_run_ms: 0,
+            in_speech: false,
+            ever_speech: false,
+            ended_short: false,
+            ended_long: false,
+            level: 0.0,
+            cursor_ms: 0,
+        }
+    }
+
+    pub fn saw_speech(&self) -> bool {
+        self.ever_speech
+    }
+}
+
+impl VoiceDetector for EnergyGate {
+    fn push(&mut self, frame: &AudioFrame) -> Option<VadEvent> {
+        let frame_ms = frame_duration_ms(frame.pcm.len());
+        if frame_ms == 0 {
+            return None;
+        }
+        let db = rms_db(&frame.pcm);
+        self.level = level_from_db(db);
+        let floor = self.noise_floor();
+        let voiced = db > floor + self.margin_db;
+        self.cursor_ms = self.cursor_ms.saturating_add(frame_ms as u64);
+        if voiced {
+            self.silence_run_ms = 0;
+            self.ended_short = false;
+            self.ended_long = false;
+            self.speech_run_ms = self.speech_run_ms.saturating_add(frame_ms);
+            if !self.in_speech && self.speech_run_ms >= self.min_speech_ms {
+                self.in_speech = true;
+                self.ever_speech = true;
+                Some(VadEvent::SpeechStart {
+                    t_ms: self.cursor_ms,
+                })
+            } else {
+                None
+            }
+        } else {
+            self.remember_noise(db);
+            self.speech_run_ms = 0;
+            if self.in_speech || self.ended_short {
+                self.silence_run_ms = self.silence_run_ms.saturating_add(frame_ms);
+            }
+            if self.in_speech && self.silence_run_ms >= self.short_pause_ms {
+                self.in_speech = false;
+                self.ended_short = true;
+                Some(VadEvent::SpeechEnd {
+                    t_ms: self.cursor_ms,
+                    pause_ms: self.silence_run_ms as u64,
+                    long_pause: false,
+                })
+            } else if self.ended_short
+                && !self.ended_long
+                && self.silence_run_ms >= self.long_pause_ms
+            {
+                self.ended_long = true;
+                Some(VadEvent::SpeechEnd {
+                    t_ms: self.cursor_ms,
+                    pause_ms: self.silence_run_ms as u64,
+                    long_pause: true,
+                })
+            } else {
+                None
+            }
+        }
+    }
+
+    fn level(&self) -> f32 {
+        self.level
+    }
+}
+
+fn frame_duration_ms(samples: usize) -> u32 {
+    (samples as u64 * 1000 / TARGET_SAMPLE_RATE_HZ as u64) as u32
+}
+
+fn rms_db(pcm: &[i16]) -> f32 {
+    if pcm.is_empty() {
+        return -100.0;
+    }
+    let mut sum = 0.0f64;
+    for sample in pcm {
+        let x = *sample as f64 / 32768.0;
+        sum += x * x;
+    }
+    let rms = (sum / pcm.len() as f64).sqrt();
+    if rms < 1e-8 {
+        -100.0
+    } else {
+        (20.0 * rms.log10()) as f32
+    }
+}
+
+fn level_from_db(db: f32) -> f32 {
+    ((db + 60.0) / 60.0).clamp(0.0, 1.0)
+}
+
+impl EnergyGate {
+    fn noise_floor(&self) -> f32 {
+        if self.noise_db.len() < 10 {
+            return -55.0;
+        }
+        let mut values: Vec<f32> = self.noise_db.iter().copied().collect();
+        values.sort_by(|a, b| a.total_cmp(b));
+        let idx = ((values.len() as f32) * 0.10).floor() as usize;
+        values[idx.min(values.len() - 1)]
+    }
+
+    fn remember_noise(&mut self, db: f32) {
+        if !db.is_finite() {
+            return;
+        }
+        self.noise_db.push_back(db);
+        while self.noise_db.len() > 50 {
+            self.noise_db.pop_front();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resample_to_16k_mono;
+
+    #[test]
+    fn incremental_resample_matches_one_shot() {
+        let mut samples = Vec::new();
+        for i in 0..(48_000 * 2) {
+            let t = i as f32 / (48_000.0 * 2.0);
+            samples.push((t * 2.0 - 1.0) * 0.4);
+        }
+        let whole = resample_to_16k_mono(&samples, 48_000, 2);
+        let mut inc = IncrementalResampler::new(48_000, 2);
+        let mut got = Vec::new();
+        for chunk in samples.chunks(137) {
+            got.extend(inc.push(chunk));
+        }
+        assert_eq!(got, whole);
+    }
+
+    #[test]
+    fn incremental_passthrough_16k_mono() {
+        let samples: Vec<f32> = (0..1600).map(|i| (i as f32 / 2000.0).sin()).collect();
+        let whole = resample_to_16k_mono(&samples, 16_000, 1);
+        let mut inc = IncrementalResampler::new(16_000, 1);
+        let mut got = Vec::new();
+        for chunk in samples.chunks(100) {
+            got.extend(inc.push(chunk));
+        }
+        assert_eq!(got, whole);
+    }
+
+    #[test]
+    fn ring_slices_and_stops_at_cap() {
+        let mut ring = PcmRing::new(1);
+        ring.push(&[1, 2, 3, 4]);
+        assert_eq!(ring.slice_ms(0, 1), &[1, 2, 3, 4]);
+        let big = vec![7i16; TARGET_SAMPLE_RATE_HZ as usize + 10];
+        ring.push(&big);
+        assert!(ring.truncated());
+        assert_eq!(ring.all().len(), TARGET_SAMPLE_RATE_HZ as usize);
+        assert!(ring.slice_ms(5_000, 1).is_empty());
+    }
+
+    #[test]
+    fn energy_gate_marks_sine_and_ignores_silence() {
+        let mut gate = EnergyGate::default();
+        let mut events = Vec::new();
+        for frame in frames(&noise(16_000, 0.002, 7), 0) {
+            if let Some(event) = gate.push(&frame) {
+                events.push(event);
+            }
+        }
+        assert!(events.is_empty(), "noise alone is not speech: {events:?}");
+
+        let mut gate = EnergyGate::default();
+        let mut pcm = noise(16_000 / 5, 0.002, 3);
+        pcm.extend(sine(16_000, 0.3, 220.0));
+        // 1.5 s of silence so the long-pause edge (1.2 s) can fire.
+        pcm.extend(vec![0i16; 16_000 + 8_000]);
+        let mut events = Vec::new();
+        for frame in frames(&pcm, 0) {
+            if let Some(event) = gate.push(&frame) {
+                events.push(event);
+            }
+        }
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, VadEvent::SpeechStart { .. })),
+            "{events:?}"
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                VadEvent::SpeechEnd {
+                    long_pause: false,
+                    pause_ms,
+                    ..
+                } if *pause_ms >= 450 && *pause_ms < 1_200
+            )),
+            "{events:?}"
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                VadEvent::SpeechEnd {
+                    long_pause: true,
+                    pause_ms,
+                    ..
+                } if *pause_ms >= 1_200
+            )),
+            "{events:?}"
+        );
+        assert!(gate.level() >= 0.0 && gate.level() <= 1.0);
+        assert!(gate.saw_speech());
+    }
+
+    fn frames(pcm: &[i16], t0: u64) -> Vec<AudioFrame> {
+        pcm.chunks(FRAME_SAMPLES)
+            .enumerate()
+            .map(|(i, chunk)| AudioFrame {
+                t0_ms: t0 + i as u64 * 20,
+                pcm: chunk.to_vec(),
+            })
+            .collect()
+    }
+
+    fn sine(n: usize, amp: f32, hz: f32) -> Vec<i16> {
+        (0..n)
+            .map(|i| {
+                let s = (i as f32 * hz * std::f32::consts::TAU / 16_000.0).sin() * amp;
+                sample_to_i16(s)
+            })
+            .collect()
+    }
+
+    fn noise(n: usize, amp: f32, seed: u32) -> Vec<i16> {
+        let mut x = seed | 1;
+        (0..n)
+            .map(|_| {
+                x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let unit = (x >> 8) as f32 / (1u32 << 24) as f32;
+                sample_to_i16((unit * 2.0 - 1.0) * amp)
+            })
+            .collect()
+    }
+}
