@@ -52,11 +52,32 @@ fn ui(
     }
 }
 
+/// Routine command timings. Hidden unless `RUST_LOG` asks for `debug` or `trace`.
 fn log_cmd(name: &str, started: std::time::Instant) {
+    if !cmd_timing_enabled() {
+        return;
+    }
     eprintln!(
         "smartvoice: {name} took {}ms",
         started.elapsed().as_millis()
     );
+}
+
+fn cmd_timing_enabled() -> bool {
+    std::env::var("RUST_LOG")
+        .map(|raw| cmd_timing_requested(&raw))
+        .unwrap_or(false)
+}
+
+fn cmd_timing_requested(raw: &str) -> bool {
+    raw.split(',').any(|part| {
+        let level = part
+            .rsplit_once('=')
+            .map(|(_, level)| level)
+            .unwrap_or(part)
+            .trim();
+        level.eq_ignore_ascii_case("debug") || level.eq_ignore_ascii_case("trace")
+    })
 }
 
 fn emit_kb(app: &AppHandle, reason: &str) {
@@ -933,9 +954,12 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let record = MenuItem::with_id(app, "record", "开始 / 结束听写", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&show, &record, &quit])?;
-    let icon = Image::from_bytes(include_bytes!("../icons/icon.png"))?;
+    // 18pt template. The @2x bitmap is shown at 18pt, so retina bars stay sharp.
+    // Recording does not swap this icon.
+    let icon = Image::from_bytes(include_bytes!("../icons/trayTemplate@2x.png"))?;
     TrayIconBuilder::with_id("smartvoice")
         .icon(icon)
+        .icon_as_template(true)
         .menu(&menu)
         .show_menu_on_left_click(false)
         .tooltip("SmartVoice")
@@ -1162,4 +1186,19 @@ pub fn run() {
             #[cfg(not(target_os = "macos"))]
             let _ = (app, event);
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cmd_timing_requested;
+
+    #[test]
+    fn command_timings_stay_quiet_unless_debug_or_trace() {
+        assert!(!cmd_timing_requested(""));
+        assert!(!cmd_timing_requested("info"));
+        assert!(!cmd_timing_requested("warn,smartvoice_desktop=info"));
+        assert!(cmd_timing_requested("debug"));
+        assert!(cmd_timing_requested("TRACE"));
+        assert!(cmd_timing_requested("info,smartvoice_desktop=debug"));
+    }
 }

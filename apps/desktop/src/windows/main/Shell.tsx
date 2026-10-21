@@ -112,7 +112,9 @@ function Frame() {
     <div className="shell">
       <aside className="sidebar">
         <div className="brand">
-          <span className="logo" aria-hidden />
+          <svg className="logo" viewBox="0 0 72 72" aria-hidden>
+            <use href="../../../logo.svg#mark" width="72" height="72" />
+          </svg>
           SmartVoice
         </div>
         <nav aria-label="主导航">

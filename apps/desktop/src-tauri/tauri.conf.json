@@ -18,6 +18,7 @@
         "title": "SmartVoice",
         "width": 1080,
         "height": 720,
+        "backgroundColor": [250, 246, 238, 255],
         "url": "src/windows/main/index.html"
       },
       {
@@ -58,6 +59,12 @@
   "bundle": {
     "active": true,
     "targets": ["deb", "appimage", "dmg", "msi"],
-    "icon": ["icons/32x32.png", "icons/128x128.png", "icons/icon.png"]
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ]
   }
 }

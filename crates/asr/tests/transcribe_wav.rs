@@ -4,6 +4,7 @@
 //! `SMARTVOICE_WHISPER_MODEL` and `SMARTVOICE_REQUIRE_WHISPER=1`.
 
 use std::path::PathBuf;
+use std::time::Instant;
 
 use smartvoice_asr::{AsrBackend, AsrRequest, WhisperCppBackend};
 use smartvoice_audio::load_wav;
@@ -30,17 +31,31 @@ fn model_path() -> Option<PathBuf> {
     None
 }
 
-#[test]
-fn transcribe_hello_smartvoice_wav() {
-    let model = match model_path() {
-        Some(p) => p,
+fn require_model(test_name: &str) -> Option<PathBuf> {
+    match model_path() {
+        Some(path) => Some(path),
         None if std::env::var("SMARTVOICE_REQUIRE_WHISPER").is_ok() => {
             panic!("SMARTVOICE_WHISPER_MODEL is required in CI");
         }
         None => {
-            eprintln!("skip transcribe_hello_smartvoice_wav: no ggml model on disk");
-            return;
+            eprintln!("skip {test_name}: no ggml model on disk");
+            None
         }
+    }
+}
+
+fn english_request() -> AsrRequest {
+    AsrRequest {
+        language_hint: Some("en".into()),
+        hotwords: vec![],
+        initial_prompt: None,
+    }
+}
+
+#[test]
+fn transcribe_hello_smartvoice_wav() {
+    let Some(model) = require_model("transcribe_hello_smartvoice_wav") else {
+        return;
     };
 
     let wav =
@@ -51,16 +66,24 @@ fn transcribe_hello_smartvoice_wav() {
     assert!(chunk.duration_ms() > 500, "fixture too short");
 
     let asr = WhisperCppBackend::open(&model).expect("open model");
+    let started = Instant::now();
     let transcript = asr
-        .transcribe(
-            &chunk,
-            &AsrRequest {
-                language_hint: Some("en".into()),
-                hotwords: vec![],
-                initial_prompt: None,
-            },
-        )
+        .transcribe(&chunk, &english_request())
         .expect("transcribe");
+    let first_ms = started.elapsed().as_millis();
+    assert_eq!(asr.context_loads(), 1);
+    assert!(!asr.last_reused_context());
+    assert_eq!(asr.resident_states(), 2);
+    assert!((1..=4).contains(&asr.draft_threads()));
+
+    let started = Instant::now();
+    let again = asr
+        .transcribe(&chunk, &english_request())
+        .expect("second transcribe");
+    let second_ms = started.elapsed().as_millis();
+    assert_eq!(asr.context_loads(), 1, "second call rebuilt the context");
+    assert!(asr.last_reused_context());
+    eprintln!("MEASURE whisper_first_ms={first_ms} whisper_second_ms={second_ms}");
 
     let lower = transcript.text.to_lowercase();
     assert!(
@@ -69,4 +92,60 @@ fn transcribe_hello_smartvoice_wav() {
         model.display(),
         transcript.text
     );
+    let again_lower = again.text.to_lowercase();
+    assert!(
+        again_lower.contains("hello")
+            || again_lower.contains("smart")
+            || again_lower.contains("voice"),
+        "unexpected second transcript: {:?}",
+        again.text
+    );
+}
+
+#[test]
+fn warmup_then_transcribe_loads_the_context_once() {
+    let Some(model) = require_model("warmup_then_transcribe_loads_the_context_once") else {
+        return;
+    };
+    let wav =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../eval/fixtures/hello_smartvoice.wav");
+    let chunk = load_wav(&wav).expect("load wav");
+    let asr = WhisperCppBackend::open(&model).expect("open model");
+    asr.warmup().expect("warmup");
+    assert!(asr.warmed());
+    assert_eq!(asr.context_loads(), 1);
+    assert_eq!(asr.resident_states(), 2);
+    assert!((1..=4).contains(&asr.draft_threads()));
+    asr.transcribe(&chunk, &english_request())
+        .expect("transcribe after warmup");
+    assert_eq!(asr.context_loads(), 1);
+    assert!(asr.last_reused_context());
+}
+
+#[test]
+fn model_change_reloads_only_after_the_session_ends() {
+    let Some(model) = require_model("model_change_reloads_only_after_the_session_ends") else {
+        return;
+    };
+    let copy = std::env::temp_dir().join(format!(
+        "smartvoice-whisper-copy-{}-{}.bin",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ));
+    std::fs::copy(&model, &copy).expect("copy model");
+    let asr = WhisperCppBackend::open(&model).expect("open model");
+    asr.activate(&model, false).expect("first load");
+    assert_eq!(asr.context_loads(), 1);
+    asr.hold_session();
+    asr.activate(&copy, false).expect("defer");
+    assert_eq!(asr.context_loads(), 1);
+    assert_eq!(asr.loaded_path().as_deref(), Some(model.as_path()));
+    asr.release_session();
+    asr.activate(&copy, false).expect("reload");
+    assert_eq!(asr.context_loads(), 2);
+    assert_eq!(asr.loaded_path().as_deref(), Some(copy.as_path()));
+    let _ = std::fs::remove_file(&copy);
 }

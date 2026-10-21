@@ -7,7 +7,8 @@ use std::time::Instant;
 use async_trait::async_trait;
 
 use smartvoice_asr::{
-    file_present, find_model, AsrBackend as LegacyAsr, AsrError, ModelSearch, WhisperCppBackend,
+    file_present, find_model, looks_like_whisper_model, AsrBackend as LegacyAsr, AsrError,
+    ModelSearch, WhisperCppBackend,
 };
 use smartvoice_audio::AudioChunk;
 
@@ -63,6 +64,7 @@ pub struct WhisperInProc {
     id: BackendId,
     model_id: String,
     path: Arc<Mutex<Option<PathBuf>>>,
+    runtime: WhisperCppBackend,
 }
 
 impl WhisperInProc {
@@ -71,6 +73,7 @@ impl WhisperInProc {
             id: BackendId::new(BackendKind::WhisperInproc, model_id),
             model_id: model_id.to_string(),
             path: Arc::new(Mutex::new(None)),
+            runtime: WhisperCppBackend::unconfigured(),
         }
     }
 
@@ -123,8 +126,14 @@ impl AsrBackend for WhisperInProc {
     }
 
     async fn prepare(&self, opts: PrepareOpts) -> Result<(), BackendError> {
-        // Context load stays inside `transcribe`, matching today's per-utterance open.
-        let _ = opts.reason;
+        let Some(path) = self.path_snapshot() else {
+            return Ok(());
+        };
+        // Dummy catalog files and unfinished downloads must not enter whisper_init.
+        if !looks_like_whisper_model(&path) {
+            return Ok(());
+        }
+        self.runtime.activate(&path, opts.warmup)?;
         Ok(())
     }
 
@@ -139,7 +148,8 @@ impl AsrBackend for WhisperInProc {
             pcm: req.pcm_i16.to_vec(),
         };
         let started = Instant::now();
-        let transcript = LegacyAsr::transcribe(&WhisperCppBackend::open(&path)?, &audio, &legacy)?;
+        self.runtime.activate(&path, false)?;
+        let transcript = LegacyAsr::transcribe(&self.runtime, &audio, &legacy)?;
         let asr_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         Ok(AsrResult {
             text: transcript.text,
@@ -164,8 +174,20 @@ impl AsrBackend for WhisperInProc {
     }
 
     async fn unload(&self) -> Result<(), BackendError> {
-        *self.path.lock().unwrap_or_else(|err| err.into_inner()) = None;
+        let live = self.runtime.session_held();
+        self.runtime.unload_context();
+        if !live {
+            *self.path.lock().unwrap_or_else(|err| err.into_inner()) = None;
+        }
         Ok(())
+    }
+
+    fn set_session_live(&self, live: bool) {
+        if live {
+            self.runtime.hold_session();
+        } else {
+            self.runtime.release_session();
+        }
     }
 }
 
@@ -274,6 +296,7 @@ mod tests {
         assert!(matches!(err, BackendError::Asr(AsrError::ModelMissing(_))));
         block_on(backend.prepare(PrepareOpts {
             reason: PrepareReason::User,
+            warmup: false,
         }))
         .unwrap();
     }

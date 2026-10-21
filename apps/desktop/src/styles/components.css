@@ -26,9 +26,9 @@
 .logo {
   width: 22px;
   height: 22px;
-  border-radius: 7px;
-  background: var(--accent);
+  color: var(--accent);
   flex: none;
+  display: block;
 }
 
 .nav-section {
