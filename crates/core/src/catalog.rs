@@ -8,8 +8,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use smartvoice_asr::{
-    catalog_specs, check_existing, display_name_of, file_present, find_model, model_service,
-    pull_model, AsrError, DownloadTick, ModelSearch, ModelSpec,
+    canonicalize_directory, catalog_specs, check_existing, clear_partial_downloads, describe_model,
+    display_name_of, file_present, find_model, is_directory_model, list_partial_downloads,
+    model_service, pull_model, remove_installed, AsrError, DownloadTick, ModelSearch, ModelSpec,
+    PartialDownload, SGLANG_OMNI_DIRECT_NOTE,
 };
 use smartvoice_backend::{
     endpoint_account, secret_hint, BackendKind, BackendState, Role, ASR_KEY_ACCOUNT,
@@ -67,6 +69,14 @@ pub struct CatalogModel {
     pub download_total: Option<u64>,
     pub download_bps: u64,
     pub download_error: Option<String>,
+    /// Installed file or directory. Empty when the model is not on disk.
+    pub located_path: String,
+    /// Folder name when the weights live in a directory. Empty for a flat file.
+    pub folder_name: String,
+    /// The folder is recognized, and its name is not the model id.
+    pub alias_folder: bool,
+    /// Empty, or the note that this directory is a sglang-omni `--model` path.
+    pub direct_note: String,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -508,9 +518,9 @@ impl Engine {
         }
         let search = self.model_search();
         if let Some((path, _)) = file_present(&spec, &search) {
-            std::fs::remove_file(&path).map_err(|err| CoreError::Message(err.to_string()))?;
+            remove_installed(&path).map_err(CoreError::Message)?;
             let part = partial_path(&path);
-            if part.exists() {
+            if part.is_file() {
                 let _ = std::fs::remove_file(part);
             }
         }
@@ -589,6 +599,32 @@ impl Engine {
         }
         job.pause.store(true, Ordering::Relaxed);
         Ok(())
+    }
+
+    pub fn partial_downloads(&self) -> Vec<PartialDownload> {
+        list_partial_downloads(&self.model_search())
+    }
+
+    pub fn clear_partial_downloads(&self) -> Result<usize, CoreError> {
+        Ok(clear_partial_downloads(&self.model_search())?)
+    }
+
+    pub fn canonicalize_model_dir(&self, id: &str) -> Result<std::path::PathBuf, CoreError> {
+        let spec = require_spec(id)?;
+        if !is_directory_model(&spec) {
+            return Err(CoreError::Message("这个模型的权重是单个文件".into()));
+        }
+        for (_, root) in self.model_search().candidates() {
+            if !root.is_dir() {
+                continue;
+            }
+            match canonicalize_directory(&root, &spec) {
+                Ok(path) => return Ok(path),
+                Err(err) if err == "没有找到这个模型的目录" => continue,
+                Err(err) => return Err(CoreError::Message(err)),
+            }
+        }
+        Err(CoreError::Message("没有找到这个模型的目录".into()))
     }
 
     fn require_present(&self, id: &str) -> Result<(), CoreError> {
@@ -771,7 +807,25 @@ pub fn build_catalog(query: CatalogQuery) -> Vec<CatalogModel> {
 }
 
 fn catalog_row(spec: ModelSpec, service: String, query: &CatalogQuery) -> CatalogModel {
-    let present = file_present(&spec, &query.search).is_some();
+    let described = describe_model(&spec, &query.search);
+    let present = described.is_some();
+    let (located_path, folder_name, alias_folder, direct_note, disk_bytes) = match described {
+        Some((hit, _)) => {
+            let note = if hit.sglang_omni_direct {
+                SGLANG_OMNI_DIRECT_NOTE.to_string()
+            } else {
+                String::new()
+            };
+            (
+                hit.path.display().to_string(),
+                hit.folder_name,
+                hit.alias_folder,
+                note,
+                Some(hit.bytes),
+            )
+        }
+        None => (String::new(), String::new(), false, String::new(), None),
+    };
     let verified = present && query.verified.contains(&spec.id);
     let snap = query.snaps.get(&spec.id);
     let lang = spec
@@ -807,7 +861,7 @@ fn catalog_row(spec: ModelSpec, service: String, query: &CatalogQuery) -> Catalo
         id: spec.id,
         display_name,
         variant: spec.variant.unwrap_or_default(),
-        size_bytes: spec.size_bytes,
+        size_bytes: disk_bytes.filter(|bytes| *bytes > 0).or(spec.size_bytes),
         min_mem_gb: spec.min_mem_gb,
         lang_label: lang,
         context_tokens: spec.context_tokens,
@@ -823,6 +877,10 @@ fn catalog_row(spec: ModelSpec, service: String, query: &CatalogQuery) -> Catalo
         download_total: snap.and_then(|row| row.total),
         download_bps: snap.map(|row| row.bps).unwrap_or(0),
         download_error: snap.and_then(|row| row.error.clone()),
+        located_path,
+        folder_name,
+        alias_folder,
+        direct_note,
     }
 }
 

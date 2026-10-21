@@ -17,8 +17,9 @@ pub use catalog::{
 
 use serde::{Deserialize, Serialize};
 use smartvoice_asr::{
-    build_initial_prompt, default_models_dir, listed_asr_models, resolve_language_hint, status_for,
-    AsrBackend, AsrRequest, ModelSearch, ModelSpec, ModelStatus, ScriptedBackend,
+    build_initial_prompt, default_models_dir, listed_asr_models, prepare_search,
+    resolve_language_hint, status_for, AsrBackend, AsrRequest, ModelSearch, ModelSpec, ModelStatus,
+    ScriptedBackend,
 };
 use smartvoice_audio::{list_input_devices, AudioCapture, AudioChunk, AudioDeviceInfo};
 use smartvoice_backend::{
@@ -195,6 +196,7 @@ impl Engine {
             secret_cache: Mutex::new(BTreeMap::new()),
             verified_ids: Mutex::new(BTreeSet::new()),
         };
+        prepare_search(&engine.model_search());
         if engine.settings.asr_backend != "whisper_inproc" {
             let profile = engine.profile();
             let search = engine.model_search();
@@ -1093,7 +1095,14 @@ mod tests {
         );
         let st = engine.model_status().unwrap();
         if !st.present {
-            assert_eq!(st.path, engine.paths.models_dir.join("ggml-base.bin"));
+            assert_eq!(
+                st.path,
+                engine
+                    .paths
+                    .models_dir
+                    .join("whisper-base")
+                    .join("ggml-base.bin")
+            );
             assert_eq!(st.source, smartvoice_asr::ModelSource::Missing);
         }
     }

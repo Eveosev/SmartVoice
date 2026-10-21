@@ -45,14 +45,14 @@ Linux 依赖：`libwebkit2gtk-4.1-dev` `libayatana-appindicator3-dev` `librsvg2-
 
 ```bash
 npm install
-./scripts/download-models.sh whisper-base   # 默认写入 ~/.cache/smartvoice/models；macOS 应用也会搜这里
+./scripts/download-models.sh whisper-base   # 默认写入 ~/.cache/smartvoice/models/whisper-base/；macOS 应用也会搜这里
 npm run dev                                 # Tauri 2 + Vite
 
 # 只测 Rust
 cargo test --workspace
 # 带 tiny 模型的 WAV 集成测试
 ./scripts/download-models.sh whisper-tiny
-SMARTVOICE_WHISPER_MODEL=$HOME/.cache/smartvoice/models/ggml-tiny.bin \
+SMARTVOICE_WHISPER_MODEL=$HOME/.cache/smartvoice/models/whisper-tiny/ggml-tiny.bin \
   cargo test -p smartvoice-asr --test transcribe_wav
 ```
 

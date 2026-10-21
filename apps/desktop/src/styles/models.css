@@ -476,6 +476,22 @@
   color: var(--danger);
 }
 
+.m-banner.is-note {
+  background: var(--amber-soft);
+  border-color: color-mix(in srgb, var(--amber) 55%, var(--border));
+}
+
+.m-banner.is-note strong {
+  color: var(--amber);
+}
+
+.m-note {
+  margin: 0;
+  font-size: var(--text-xs);
+  line-height: 1.45;
+  color: var(--fg-2);
+}
+
 .m-banner .m-btns {
   margin-left: auto;
   display: flex;

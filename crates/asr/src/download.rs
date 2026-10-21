@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 use sha2::Sha256;
 
-use crate::manifest::{find_model, ModelSpec};
+use crate::layout::{self, ModelHit};
+use crate::manifest::{find_model, is_directory_model, ModelSpec};
 use crate::AsrError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,11 +113,49 @@ pub fn default_models_dir() -> PathBuf {
 }
 
 pub fn model_path(spec: &ModelSpec, dir: &Path) -> PathBuf {
+    if is_directory_model(spec) {
+        return dir.join(&spec.id);
+    }
     let filename = spec
         .filename
         .clone()
         .unwrap_or_else(|| format!("{}.bin", spec.id));
-    dir.join(filename)
+    dir.join(&spec.id).join(filename)
+}
+
+/// Move flat `ggml-*.bin` files and record aliased Hugging Face folders.
+pub fn prepare_search(search: &ModelSearch) {
+    for (_, dir) in search.candidates() {
+        layout::prepare_root(&dir);
+    }
+}
+
+pub fn describe_model(spec: &ModelSpec, search: &ModelSearch) -> Option<(ModelHit, ModelSource)> {
+    for (source, dir) in search.candidates() {
+        layout::prepare_root(&dir);
+        if let Some(hit) = layout::find_in_root(spec, &dir) {
+            return Some((hit, source));
+        }
+    }
+    None
+}
+
+pub fn list_partial_downloads(search: &ModelSearch) -> Vec<layout::PartialDownload> {
+    let roots: Vec<PathBuf> = search
+        .candidates()
+        .into_iter()
+        .map(|(_, dir)| dir)
+        .collect();
+    layout::list_partials(&roots)
+}
+
+pub fn clear_partial_downloads(search: &ModelSearch) -> Result<usize, AsrError> {
+    let roots: Vec<PathBuf> = search
+        .candidates()
+        .into_iter()
+        .map(|(_, dir)| dir)
+        .collect();
+    layout::clear_partials(&roots).map_err(AsrError::Download)
 }
 
 fn hash_hex(path: &Path, algo: &str) -> Result<String, AsrError> {
@@ -155,6 +194,12 @@ fn hash_hex(path: &Path, algo: &str) -> Result<String, AsrError> {
 
 /// Size (if listed) then sha256 / sha1 (if listed). Empty files are never valid.
 pub fn check_existing(path: &Path, spec: &ModelSpec) -> Result<(), AsrError> {
+    if is_directory_model(spec) {
+        if layout::markers_ok(path) {
+            return Ok(());
+        }
+        return Err(AsrError::ModelMissing(path.display().to_string()));
+    }
     let meta = fs::metadata(path).map_err(|e| AsrError::Download(e.to_string()))?;
     if !meta.is_file() {
         return Err(AsrError::ModelMissing(path.display().to_string()));
@@ -197,9 +242,11 @@ pub fn check_existing(path: &Path, spec: &ModelSpec) -> Result<(), AsrError> {
 
 pub fn resolve_model(spec: &ModelSpec, search: &ModelSearch) -> Option<(PathBuf, ModelSource)> {
     for (source, dir) in search.candidates() {
-        let path = model_path(spec, &dir);
-        if path.is_file() && check_existing(&path, spec).is_ok() {
-            return Some((path, source));
+        layout::prepare_root(&dir);
+        if let Some(hit) = layout::find_in_root(spec, &dir) {
+            if check_existing(&hit.path, spec).is_ok() {
+                return Some((hit.path, source));
+            }
         }
     }
     None
@@ -208,19 +255,7 @@ pub fn resolve_model(spec: &ModelSpec, search: &ModelSearch) -> Option<(PathBuf,
 /// Non-empty file in the search path. Does not hash. The models page uses this
 /// for the grid; [`check_existing`] runs only when the user clicks verify.
 pub fn file_present(spec: &ModelSpec, search: &ModelSearch) -> Option<(PathBuf, ModelSource)> {
-    for (source, dir) in search.candidates() {
-        let path = model_path(spec, &dir);
-        if non_empty_file(&path) {
-            return Some((path, source));
-        }
-    }
-    None
-}
-
-fn non_empty_file(path: &Path) -> bool {
-    std::fs::metadata(path)
-        .map(|meta| meta.is_file() && meta.len() > 0)
-        .unwrap_or(false)
+    describe_model(spec, search).map(|(hit, source)| (hit.path, source))
 }
 
 fn part_path(dest: &Path) -> PathBuf {
@@ -268,7 +303,8 @@ pub fn pull_model(
         .url
         .as_deref()
         .ok_or_else(|| AsrError::ModelMissing(format!("{} has no url", spec.id)))?;
-    fs::create_dir_all(&dir).map_err(|e| AsrError::Download(e.to_string()))?;
+    let parent = dest.parent().unwrap_or(dir.as_path());
+    fs::create_dir_all(parent).map_err(|e| AsrError::Download(e.to_string()))?;
     let tmp = part_path(&dest);
     let agent = ureq::AgentBuilder::new()
         .user_agent("SmartVoice/0.1 (https://github.com/Eveosev/SmartVoice)")
@@ -377,7 +413,8 @@ mod tests {
     }
 
     fn write(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
-        fs::create_dir_all(dir).unwrap();
+        let dir = dir.join("fixture");
+        fs::create_dir_all(&dir).unwrap();
         let p = dir.join(name);
         fs::write(&p, bytes).unwrap();
         p
@@ -511,7 +548,10 @@ mod tests {
         let st = status_for("whisper-base", &s).unwrap();
         assert!(!st.present);
         assert_eq!(st.source, ModelSource::Missing);
-        assert_eq!(st.path, s.download_dir().join("ggml-base.bin"));
+        assert_eq!(
+            st.path,
+            s.download_dir().join("whisper-base").join("ggml-base.bin")
+        );
     }
 
     #[test]

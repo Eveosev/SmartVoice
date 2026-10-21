@@ -30,7 +30,13 @@ sha1 = (spec.get("sha1") or "").strip()
 if not url:
     sys.exit(f"{model_id} has no download url")
 
-dest = os.path.join(dest_dir, filename)
+folder = os.path.join(dest_dir, model_id)
+dest = os.path.join(folder, filename)
+flat = os.path.join(dest_dir, filename)
+if os.path.isfile(flat) and not os.path.isfile(dest):
+    print(f"flat file left in place; the app moves it on startup: {flat}")
+    sys.exit(0)
+os.makedirs(folder, exist_ok=True)
 if os.path.isfile(dest) and sha1:
     h = hashlib.sha1()
     with open(dest, "rb") as fh:

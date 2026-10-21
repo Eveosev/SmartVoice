@@ -135,7 +135,13 @@ variant = "极速版"
 min_mem_gb = 4
 lang_label = "中/英/粤 + 30 语种"
 capabilities = ["流式识别", "热词偏置", "标点", "时间戳"]
-notes = "Dev default once the MLX sidecar is packaged. Weights are not in this repo."
+layout = "directory"
+aliases = ["Qwen3-ASR-0.6B-hf", "Qwen3-ASR-0.6B"]
+content_model_type = "qwen3_asr"
+content_hidden_size = 1024
+hf_repo = "Qwen/Qwen3-ASR-0.6B-hf"
+sglang_omni_direct = true
+notes = "Directory is the sglang-omni --model path. Hugging Face Qwen/Qwen3-ASR-0.6B-hf safetensors can be used as-is (confirmed on device). Weights are not in this repo."
 
 [[models]]
 id = "qwen3-asr-1.7b"
@@ -150,6 +156,11 @@ variant = "高精度版"
 min_mem_gb = 8
 lang_label = "中/英/粤 + 30 语种"
 capabilities = ["长音频", "热词偏置", "标点", "噪声鲁棒"]
+layout = "directory"
+aliases = ["Qwen3-ASR-1.7B", "Qwen3-ASR-1.7B-hf"]
+content_model_type = "qwen3_asr"
+content_hidden_size = 2048
+hf_repo = "Qwen/Qwen3-ASR-1.7B"
 notes = "Higher quality Qwen3-ASR. Sidecar runtime is a later milestone."
 
 [[models]]
@@ -165,6 +176,8 @@ variant = "4-bit 量化"
 min_mem_gb = 6
 lang_label = "中/英/粤 + 30 语种"
 capabilities = ["长音频", "热词偏置"]
+layout = "directory"
+aliases = ["Qwen3-ASR-1.7B-4bit", "Qwen3-ASR-1.7B-q4"]
 notes = "Quantized Qwen3-ASR. No download URL in this repo yet."
 
 [[models]]

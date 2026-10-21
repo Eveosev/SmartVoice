@@ -51,6 +51,27 @@ pub struct ModelSpec {
     /// Local model used when a remote endpoint is unreachable.
     #[serde(default)]
     pub fallback: bool,
+    /// `file` (default) or `directory`. Directory models are a folder of weights.
+    #[serde(default)]
+    pub layout: Option<String>,
+    /// Folder names that mean this model, besides `id`.
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    /// `config.json` `model_type` used to recognize a directory the user named themselves.
+    #[serde(default)]
+    pub content_model_type: Option<String>,
+    /// `text_config.hidden_size` (or `thinker_config.text_config.hidden_size`).
+    #[serde(default)]
+    pub content_hidden_size: Option<u64>,
+    #[serde(default)]
+    pub hf_repo: Option<String>,
+    /// The installed directory can be passed to sglang-omni as `--model`.
+    #[serde(default)]
+    pub sglang_omni_direct: bool,
+}
+
+pub fn is_directory_model(spec: &ModelSpec) -> bool {
+    spec.layout.as_deref() == Some("directory")
 }
 
 pub fn load_manifest() -> ManifestFile {

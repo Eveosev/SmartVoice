@@ -6,6 +6,7 @@ import {
   type BackendStatus,
   type CatalogModel,
   type DownloadSnap,
+  type PartialDownload,
   type EndpointView,
   type HostInfo,
   type ServiceId,
@@ -220,6 +221,8 @@ export function ModelBackend() {
   const [pendingDelete, setPendingDelete] = useState<{ kind: "model" | "endpoint"; id: string; name: string } | null>(
     null,
   );
+  const [partials, setPartials] = useState<PartialDownload[]>([]);
+  const [pendingCanon, setPendingCanon] = useState<{ id: string; folder: string; name: string } | null>(null);
   const [ready, setReady] = useState(pageCache.catalog !== null);
   const askedFallback = useRef(queryFlag("dialog"));
   const patchSettings = app.patchSettings;
@@ -243,12 +246,13 @@ export function ModelBackend() {
       pageCache.statuses = rows;
       setStatuses(rows);
     });
+    const partialsP = api.partialDownloads().then(setPartials);
     const settingsP = includeSettings
       ? api.settings().then((next) => {
           patchSettings(next);
         })
       : Promise.resolve();
-    return Promise.all([catalogP, endsP, hostP, statusP, settingsP]);
+    return Promise.all([catalogP, endsP, hostP, statusP, partialsP, settingsP]);
   };
 
   useEffect(() => {
@@ -549,6 +553,24 @@ export function ModelBackend() {
             </div>
           </div>
         ) : null}
+        {partials.length ? (
+          <div className="m-banner is-note">
+            <div>
+              <strong>发现未完成下载</strong>
+              <br />
+              {partials.length} 个 .part 文件还在模型目录里。应用不会自动删除它们。
+            </div>
+            <div className="m-btns">
+              <button
+                type="button"
+                className="m-btn"
+                onClick={() => void run(() => api.clearPartialDownloads(), "已清理未完成下载")}
+              >
+                清理
+              </button>
+            </div>
+          </div>
+        ) : null}
         {service === "tts" || source === "local" ? (
           <>
             <div className="m-group">
@@ -571,6 +593,16 @@ export function ModelBackend() {
                     onPause={() => void run(() => api.pauseDownload(model.id), "已暂停")}
                     onVerify={() => void run(() => api.verifyModel(model.id), model.verified ? "校验通过" : "已校验")}
                     onDelete={() => setPendingDelete({ kind: "model", id: model.id, name: model.display_name })}
+                    onCanonicalize={
+                      model.alias_folder
+                        ? () =>
+                            setPendingCanon({
+                              id: model.id,
+                              folder: model.folder_name,
+                              name: model.display_name,
+                            })
+                        : undefined
+                    }
                   />
                 ))}
               </div>
@@ -597,6 +629,16 @@ export function ModelBackend() {
                   onPause={() => void run(() => api.pauseDownload(model.id))}
                   onVerify={() => void run(() => api.verifyModel(model.id))}
                   onDelete={() => setPendingDelete({ kind: "model", id: model.id, name: model.display_name })}
+                  onCanonicalize={
+                    model.alias_folder
+                      ? () =>
+                          setPendingCanon({
+                            id: model.id,
+                            folder: model.folder_name,
+                            name: model.display_name,
+                          })
+                      : undefined
+                  }
                 />
               ))}
             </div>
@@ -700,6 +742,16 @@ export function ModelBackend() {
                   onPause={() => void run(() => api.pauseDownload(fallback.id))}
                   onVerify={() => void run(() => api.verifyModel(fallback.id))}
                   onDelete={() => setPendingDelete({ kind: "model", id: fallback.id, name: fallback.display_name })}
+                  onCanonicalize={
+                    fallback.alias_folder
+                      ? () =>
+                          setPendingCanon({
+                            id: fallback.id,
+                            folder: fallback.folder_name,
+                            name: fallback.display_name,
+                          })
+                      : undefined
+                  }
                 />
               ) : (
                 <div className="m-empty">还没有本机兜底模型。</div>
@@ -879,6 +931,32 @@ export function ModelBackend() {
           </div>
         </div>
       ) : null}
+      {pendingCanon ? (
+        <div className="m-mask">
+          <div className="m-dialog" role="dialog" aria-modal="true" aria-labelledby="canon-title">
+            <h3 id="canon-title">改为规范目录名？</h3>
+            <p>
+              把目录 {pendingCanon.folder || pendingCanon.name} 改名为 {pendingCanon.id}？不会删除 .git。
+            </p>
+            <div className="m-row">
+              <button type="button" className="m-btn is-ghost" onClick={() => setPendingCanon(null)}>
+                取消
+              </button>
+              <button
+                type="button"
+                className="m-btn is-primary"
+                onClick={() => {
+                  const target = pendingCanon;
+                  setPendingCanon(null);
+                  void run(() => api.canonicalizeModelDir(target.id), "已改为规范目录名");
+                }}
+              >
+                改名
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -894,6 +972,7 @@ function ModelCard({
   onPause,
   onVerify,
   onDelete,
+  onCanonicalize,
 }: {
   model: CatalogModel;
   planned: boolean;
@@ -905,6 +984,7 @@ function ModelCard({
   onPause: () => void;
   onVerify: () => void;
   onDelete: () => void;
+  onCanonicalize?: () => void;
 }) {
   const downloading = model.download_state === "running" || model.download_state === "paused";
   const total = model.download_total || model.size_bytes || 0;
@@ -935,6 +1015,19 @@ function ModelCard({
               {chip}
             </span>
           ))}
+        </div>
+      ) : null}
+      {model.alias_folder && model.folder_name ? (
+        <p className="m-note">
+          当前目录名 {model.folder_name}，规范名 {model.id}
+        </p>
+      ) : null}
+      {model.direct_note ? <p className="m-note">{model.direct_note}</p> : null}
+      {model.alias_folder && onCanonicalize ? (
+        <div>
+          <button type="button" className="m-btn is-ghost" onClick={onCanonicalize}>
+            改为规范目录名
+          </button>
         </div>
       ) : null}
       <div className="m-act">

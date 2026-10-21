@@ -108,6 +108,15 @@ export type CatalogModel = {
   download_total: number | null;
   download_bps: number;
   download_error: string | null;
+  located_path: string;
+  folder_name: string;
+  alias_folder: boolean;
+  direct_note: string;
+};
+
+export type PartialDownload = {
+  path: string;
+  bytes: number;
 };
 
 export type HostInfo = {
@@ -381,6 +390,9 @@ export const api = {
   verifyModel: (id: string) => invoke<ModelStatus>("verify_model", { id }),
   downloadModel: (id: string) => invoke<void>("download_model", { id }),
   pauseDownload: (id: string) => invoke<void>("pause_download", { id }),
+  partialDownloads: () => invoke<unknown>("partial_downloads").then(normalizePartials).catch(() => []),
+  clearPartialDownloads: () => invoke<number>("clear_partial_downloads"),
+  canonicalizeModelDir: (id: string) => invoke<void>("canonicalize_model_dir", { id }),
   endpoints: (service?: string | null) =>
     invoke<unknown>("list_endpoints", { service: service ?? null }).then(normalizeEndpoints).catch(() => []),
   upsertEndpoint: (endpoint: StoredEndpoint) => invoke<EndpointView>("upsert_endpoint", { endpoint }),
@@ -449,8 +461,22 @@ export function normalizeCatalog(raw: unknown): CatalogModel[] {
         download_total: asNum(row.download_total),
         download_bps: asNum(row.download_bps) ?? 0,
         download_error: typeof row.download_error === "string" ? row.download_error : null,
+        located_path: asText(row.located_path),
+        folder_name: asText(row.folder_name),
+        alias_folder: asBool(row.alias_folder),
+        direct_note: asText(row.direct_note),
       },
     ];
+  });
+}
+
+export function normalizePartials(raw: unknown): PartialDownload[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.flatMap((item) => {
+    if (!item || typeof item !== "object") return [];
+    const row = item as Partial<PartialDownload>;
+    if (typeof row.path !== "string" || !row.path.trim()) return [];
+    return [{ path: row.path, bytes: asNum(row.bytes) ?? 0 }];
   });
 }
 

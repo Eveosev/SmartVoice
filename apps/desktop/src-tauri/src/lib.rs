@@ -731,6 +731,38 @@ fn pause_download(state: State<AppState>, id: String) -> Result<(), String> {
 }
 
 #[tauri::command(rename_all = "snake_case")]
+fn partial_downloads(
+    state: State<AppState>,
+) -> Result<Vec<smartvoice_asr::PartialDownload>, String> {
+    Ok(state
+        .engine
+        .lock()
+        .map_err(|e| e.to_string())?
+        .partial_downloads())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn clear_partial_downloads(state: State<AppState>) -> Result<usize, String> {
+    state
+        .engine
+        .lock()
+        .map_err(|e| e.to_string())?
+        .clear_partial_downloads()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn canonicalize_model_dir(state: State<AppState>, id: String) -> Result<(), String> {
+    state
+        .engine
+        .lock()
+        .map_err(|e| e.to_string())?
+        .canonicalize_model_dir(&id)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
 async fn list_endpoints(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1122,6 +1154,9 @@ pub fn run() {
             verify_model,
             download_model,
             pause_download,
+            partial_downloads,
+            clear_partial_downloads,
+            canonicalize_model_dir,
             list_endpoints,
             upsert_endpoint,
             delete_endpoint,
