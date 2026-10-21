@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+mod align;
 mod catalog;
 mod stream;
 
@@ -36,6 +37,7 @@ use smartvoice_storage::{AppSettings, HistoryRecord};
 use thiserror::Error;
 use uuid::Uuid;
 
+pub use align::{tokenize, Revision, StableAligner, TextLayers, Unit};
 pub use smartvoice_backend::{
     detect_hardware, host_info, BackendKind, BackendManager, BackendState, BackendStatus,
     FallbackDecideReport, FallbackDecision, FallbackPolicy, HardwareInfo, HostInfo, Role,
