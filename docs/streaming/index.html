@@ -1,0 +1,1674 @@
+<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SmartVoice 边说边出字 · 技术方案与 PRD</title><style>
+:root{--bg:#FAF6EE;--side:#F3EDE2;--surface:#FFFDF8;--control:#EFE7DA;--border:#E6DCCB;--fg:#2B2520;--fg2:#5E544A;--muted:#8C8173;--accent:#C2410C;--accent-soft:#FBE7D6}
+*{box-sizing:border-box}html,body{height:100%;margin:0;overflow:hidden;background:var(--bg);color:var(--fg);font:15px/1.7 "PingFang SC","Noto Sans CJK SC",system-ui,sans-serif}
+.app{display:flex;height:100vh}.side{width:280px;flex-shrink:0;background:var(--side);border-right:1px solid var(--border);overflow:auto;padding:18px 12px}
+.side h1{font-size:16px;margin:0 6px 4px}.side .hint{font-size:12px;color:var(--muted);margin:0 6px 14px}
+.gname{font-weight:700;font-size:13px;color:var(--accent);margin:14px 6px 4px;letter-spacing:.05em}
+.side a{display:block;padding:5px 10px;border-radius:8px;color:var(--fg2);font-size:13.5px;text-decoration:none}
+.side a:hover{background:var(--control)}.side a.on{background:var(--accent-soft);color:var(--accent);font-weight:600}
+main{flex:1;overflow:auto;padding:32px 48px 80px}section{display:none;max-width:980px}section.on{display:block}
+.crumb{font-size:12px;color:var(--muted);margin-bottom:6px}h1,h2{line-height:1.3}h2{font-size:24px;margin:0 0 14px}h3{margin-top:26px;font-size:17px}
+a{color:var(--accent)}code{font:13px ui-monospace,Menlo,monospace;background:var(--control);padding:1px 5px;border-radius:4px}
+pre{background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:12px 14px;overflow:auto}pre code{background:none;padding:0}
+table{border-collapse:collapse;width:100%;margin:12px 0;background:var(--surface);font-size:14px}th,td{border:1px solid var(--border);padding:6px 10px;text-align:left;vertical-align:top}th{background:var(--control)}
+blockquote{margin:0 0 14px;padding:8px 14px;border-left:3px solid var(--accent);background:var(--surface);color:var(--fg2)}
+.mm{background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:14px;margin:14px 0}details summary{cursor:pointer;font-size:12px;color:var(--muted)}
+figure{margin:16px 0}figure img{max-width:100%;border:1px solid var(--border);border-radius:12px}figcaption{font-size:12px;color:var(--muted)}
+.pager{display:flex;justify-content:space-between;margin-top:40px;font-size:13px}
+</style></head><body><div class="app"><nav class="side"><h1>边说边出字</h1><p class="hint">SmartVoice · 2026-10-21 已确认<br>j / k 或 ↑ ↓ 切换章节</p><div class="grp"><div class="gname">技术方案</div><a href="#tech-0" data-id="tech-0">概览</a><a href="#tech-1" data-id="tech-1">1. 目标与非目标</a><a href="#tech-2" data-id="tech-2">2. 现状与目标架构</a><a href="#tech-3" data-id="tech-3">3. 时序图</a><a href="#tech-4" data-id="tech-4">4. StreamSession 状态机</a><a href="#tech-5" data-id="tech-5">5. 音频：环形缓冲与能量门 v0</a><a href="#tech-6" data-id="tech-6">6. 窗口与回看解码</a><a href="#tech-7" data-id="tech-7">7. 稳定前缀与修订对齐算法</a><a href="#tech-8" data-id="tech-8">8. Whisper context 常驻与预热修复</a><a href="#tech-9" data-id="tech-9">9. AsrStream trait 与能力协商</a><a href="#tech-10" data-id="tech-10">10. KB：SessionCandidatePool 与阶段 A</a><a href="#tech-11" data-id="tech-11">11. 润色模式</a><a href="#tech-12" data-id="tech-12">12. 事件与 JSON Schema</a><a href="#tech-13" data-id="tech-13">13. Rust 签名汇总（core）</a><a href="#tech-14" data-id="tech-14">14. 设置项</a><a href="#tech-15" data-id="tech-15">15. 分模块改动清单</a><a href="#tech-16" data-id="tech-16">16. 性能预算（目标，未实测）</a><a href="#tech-17" data-id="tech-17">17. 风险</a><a href="#tech-18" data-id="tech-18">18. 测试计划</a><a href="#tech-19" data-id="tech-19">19. PR 切片与验收</a><a href="#tech-20" data-id="tech-20">20. 设计稿</a><a href="#tech-21" data-id="tech-21">21. 已决与仍开放</a><a href="#tech-22" data-id="tech-22">附录：决策记录（2026-10-21，Payne）</a></div><div class="grp"><div class="gname">PRD</div><a href="#prd-0" data-id="prd-0">概览</a><a href="#prd-1" data-id="prd-1">1. 背景与问题</a><a href="#prd-2" data-id="prd-2">2. 用户故事</a><a href="#prd-3" data-id="prd-3">3. 体验走查</a><a href="#prd-4" data-id="prd-4">4. 浮窗状态与线框</a><a href="#prd-5" data-id="prd-5">5. 修订交互规则</a><a href="#prd-6" data-id="prd-6">6. 设置页条目与文案</a><a href="#prd-7" data-id="prd-7">7. 边界情况</a><a href="#prd-8" data-id="prd-8">8. 指标</a><a href="#prd-9" data-id="prd-9">9. 分切片验收</a><a href="#prd-10" data-id="prd-10">10. 不在本期</a><a href="#prd-11" data-id="prd-11">11. 已决与仍开放</a><a href="#prd-12" data-id="prd-12">附录：决策记录（2026-10-21，Payne）</a></div></nav>
+<main id="main"><section id="s-tech-0" data-id="tech-0"><div class="crumb">技术方案 / 概览</div><h1>SmartVoice 边说边出字 · 技术方案</h1>
+<blockquote>
+<p>状态：已确认（2026-10-21，Payne）。决策已折入正文；文末附录保留决议原文，与正文冲突时以正文为准。<br />
+日期：2026-10-21（Asia/Shanghai）<br />
+基线：<code>Eveosev/SmartVoice</code> main @ <code>08d892f</code>（现状见 <a href="CURRENT_PIPELINE.md">CURRENT_PIPELINE.md</a>）<br />
+主路径：sglang-omni（MLX）+ Qwen3-ASR <strong>原生流式</strong>。whisper 滚动伪流式只在 sglang-omni 不可用或未安装时作备选。<br />
+说明：文中所有延迟、耗时、占用数字均为<strong>设计目标</strong>，不是实测值。早期草图已并入本文，不再另存一份以 whisper 为先的计划。<br />
+上游接口的字段、默认间隔和源码位置在里程碑 1 的第一刀（M1-1）核对后写入 <a href="SGLANG_OMNI_STREAM_API.md">SGLANG_OMNI_STREAM_API.md</a>。本文只锁定要用的那条接口，不把 HTTP 短窗或 SSE 整文件上传当成边说边出字。</p>
+</blockquote>
+<hr /><hr /></section><section id="s-tech-1" data-id="tech-1"><div class="crumb">技术方案 / 1. 目标与非目标</div><h2>1. 目标与非目标</h2>
+<h3>1.1 目标</h3>
+<ol>
+<li>按住热键开口后，录音浮窗<strong>即时显示识别文字</strong>。主路径走 sglang-omni（MLX）上 Qwen3-ASR 的原生流式接口；该运行时不可用或未安装时，退到本地 whisper 滚动伪流式。两条路径共用同一套三层文本。</li>
+<li>文本分三层：<strong>partial</strong>（最新猜测）、<strong>tentative</strong>（暂定，回看窗口内可被后文修订）、<strong>final</strong>（松手后整段终态）。</li>
+<li><strong>后文可以纠正前文</strong>：在回看窗口（默认 8 s，或到上一次长停顿）内，连续 2 次一致的新结果可替换旧文本，改动处淡入。</li>
+<li><strong>粘贴只用 final</strong>：松手后用主模型 + 会话热词对整段重识别，再走 KB 阶段 B →（可选）润色 → 粘贴。</li>
+<li>KB 说话中只做<strong>阶段 A</strong>（收集候选、更新热词），<strong>不改写浮窗正文</strong>；修订后按新文本重算。</li>
+<li>每个能力都能在设置里关；后端不支持流式时自动退回批量，并在设置页和浮窗提示。</li>
+<li>顺带修复审计发现的问题：whisper 每次重建 context、<code>asr_warmup</code> 无效、<code>audio://level</code> 从未发出、只在 stop 时 resample。</li>
+</ol>
+<h3>1.2 非目标（本期）</h3>
+<ul>
+<li>把 partial / tentative 实时键入目标输入框。</li>
+<li>对每个 partial 跑 LLM 润色。</li>
+<li>把云端或局域网的实时通道当作默认路径。LAN/云要等服务端提供原生流式接口后再接；<strong>不做</strong> HTTP 短窗伪流式（反复上传 lookback WAV）。</li>
+<li>真 VAD 模型（Silero 等）。本里程碑只用能量门 v0。sglang-omni 原生 MLX 的实时会话不接受服务端 VAD，语音起止由客户端能量门判断。</li>
+<li>新增专用取消键。Esc 方案暂缓，取消交互的完整设计仍待定。本里程碑只做两件事：极短按压或全程无有效语音时自动丢弃；浮窗上的 × 按钮（浮窗保持可拖动）。</li>
+<li>点按模式缺陷不在非目标里：热键线程忽略 <code>hold_to_talk=false</code>、松开即结束，在 M1-1 修复。</li>
+</ul>
+<hr /><hr /></section><section id="s-tech-2" data-id="tech-2"><div class="crumb">技术方案 / 2. 现状与目标架构</div><h2>2. 现状与目标架构</h2>
+<h3>2.1 现状（批量）</h3>
+<div class="mm"><div class="mermaid">
+flowchart LR
+  P[Press] --&gt; HW[select_hotwords] --&gt; CAP[cpal 缓冲 f32]
+  CAP --&gt; R[Release]
+  R --&gt; RS[stop 时 resample 16k]
+  RS --&gt; ASR[whisper 新建 context&lt;br/&gt;整段 full]
+  ASR --&gt; KB[retrieve 单阶段 phase=2]
+  KB --&gt; RW[apply_rewrite]
+  RW --&gt; L{llm_enabled}
+  L --&gt;|是| POL[polish 非流式]
+  L --&gt;|否| OUT
+  POL --&gt; OUT[文本]
+  OUT --&gt; INJ[剪贴板 + Cmd+V]
+</div><details><summary>查看 mermaid 源码（图未渲染时的备用）</summary><pre><code>flowchart LR
+  P[Press] --&gt; HW[select_hotwords] --&gt; CAP[cpal 缓冲 f32]
+  CAP --&gt; R[Release]
+  R --&gt; RS[stop 时 resample 16k]
+  RS --&gt; ASR[whisper 新建 context&lt;br/&gt;整段 full]
+  ASR --&gt; KB[retrieve 单阶段 phase=2]
+  KB --&gt; RW[apply_rewrite]
+  RW --&gt; L{llm_enabled}
+  L --&gt;|是| POL[polish 非流式]
+  L --&gt;|否| OUT
+  POL --&gt; OUT[文本]
+  OUT --&gt; INJ[剪贴板 + Cmd+V]</code></pre></details></div>
+<h3>2.2 目标（流式）</h3>
+<div class="mm"><div class="mermaid">
+flowchart TD
+  P[Press] --&gt; HW[select_hotwords] --&gt; SS[StreamSession::start]
+  SS --&gt; CAP[cpal 回调 → 实时 resample → RingBuffer 16k]
+  CAP --&gt; LV[audio://level 节流 30Hz]
+  CAP --&gt; VAD{能量门 v0}
+  VAD --&gt;|语音| SCH[窗口调度 hop=400ms]
+  SCH --&gt; DEC[解码：sglang-omni 原生流&lt;br/&gt;不可用时 whisper 滚动备选]
+  DEC --&gt; ALN[对齐器 StableAligner]
+  ALN --&gt; EV[dictation-partial&lt;br/&gt;partial/tentative/修订范围]
+  ALN --&gt;|tentative 变化| KBA[KB 阶段 A：候选池]
+  KBA --&gt;|热词差量| SCH
+  R[Release] --&gt; FIN[整段终态重识别&lt;br/&gt;主模型 + 会话热词]
+  FIN --&gt; MRG[与流式结果对齐，记录差异]
+  MRG --&gt; KBB[KB 阶段 B：retrieve + rewrite]
+  KBB --&gt; PM{polish_mode}
+  PM --&gt;|end_only| POL[整段润色 + validate]
+  PM --&gt;|off| OUT
+  POL --&gt; OUT[final]
+  OUT --&gt; FEV[dictation-final] --&gt; INJ[粘贴]
+  X[浮窗 × / 极短或无语音] --&gt; CAN[丢弃会话 不粘贴]
+</div><details><summary>查看 mermaid 源码（图未渲染时的备用）</summary><pre><code>flowchart TD
+  P[Press] --&gt; HW[select_hotwords] --&gt; SS[StreamSession::start]
+  SS --&gt; CAP[cpal 回调 → 实时 resample → RingBuffer 16k]
+  CAP --&gt; LV[audio://level 节流 30Hz]
+  CAP --&gt; VAD{能量门 v0}
+  VAD --&gt;|语音| SCH[窗口调度 hop=400ms]
+  SCH --&gt; DEC[解码：sglang-omni 原生流&lt;br/&gt;不可用时 whisper 滚动备选]
+  DEC --&gt; ALN[对齐器 StableAligner]
+  ALN --&gt; EV[dictation-partial&lt;br/&gt;partial/tentative/修订范围]
+  ALN --&gt;|tentative 变化| KBA[KB 阶段 A：候选池]
+  KBA --&gt;|热词差量| SCH
+  R[Release] --&gt; FIN[整段终态重识别&lt;br/&gt;主模型 + 会话热词]
+  FIN --&gt; MRG[与流式结果对齐，记录差异]
+  MRG --&gt; KBB[KB 阶段 B：retrieve + rewrite]
+  KBB --&gt; PM{polish_mode}
+  PM --&gt;|end_only| POL[整段润色 + validate]
+  PM --&gt;|off| OUT
+  POL --&gt; OUT[final]
+  OUT --&gt; FEV[dictation-final] --&gt; INJ[粘贴]
+  X[浮窗 × / 极短或无语音] --&gt; CAN[丢弃会话 不粘贴]</code></pre></details></div>
+<hr /><hr /></section><section id="s-tech-3" data-id="tech-3"><div class="crumb">技术方案 / 3. 时序图</div><h2>3. 时序图</h2>
+<h3>3.1 正常会话</h3>
+<div class="mm"><div class="mermaid">
+sequenceDiagram
+  actor U as 用户
+  participant W as dictation worker
+  participant S as StreamSession
+  participant D as Decoder 线程
+  participant K as KB 阶段 A
+  participant O as 浮窗
+  U-&gt;&gt;W: Press
+  W-&gt;&gt;S: start(hotwords)
+  W-&gt;&gt;O: dictation-state listening
+  loop 每 hop（有语音时）
+    S-&gt;&gt;D: DecodeJob(lookback+新音频, hotwords)
+    D--&gt;&gt;S: Hypothesis
+    S-&gt;&gt;S: StableAligner.update
+    S-&gt;&gt;O: dictation-partial
+    opt tentative 有增量
+      S-&gt;&gt;K: on_stable_fragment
+      K--&gt;&gt;S: hotword delta
+    end
+  end
+</div><details><summary>查看 mermaid 源码（图未渲染时的备用）</summary><pre><code>sequenceDiagram
+  actor U as 用户
+  participant W as dictation worker
+  participant S as StreamSession
+  participant D as Decoder 线程
+  participant K as KB 阶段 A
+  participant O as 浮窗
+  U-&gt;&gt;W: Press
+  W-&gt;&gt;S: start(hotwords)
+  W-&gt;&gt;O: dictation-state listening
+  loop 每 hop（有语音时）
+    S-&gt;&gt;D: DecodeJob(lookback+新音频, hotwords)
+    D--&gt;&gt;S: Hypothesis
+    S-&gt;&gt;S: StableAligner.update
+    S-&gt;&gt;O: dictation-partial
+    opt tentative 有增量
+      S-&gt;&gt;K: on_stable_fragment
+      K--&gt;&gt;S: hotword delta
+    end
+  end</code></pre></details></div>
+<h3>3.2 后文修订前文</h3>
+<div class="mm"><div class="mermaid">
+sequenceDiagram
+  participant D as Decoder
+  participant A as StableAligner
+  participant O as 浮窗
+  D--&gt;&gt;A: hyp#5 &quot;今天通付微电发布&quot;
+  A-&gt;&gt;O: tentative &quot;今天通付&quot; partial &quot;微电发布&quot;
+  D--&gt;&gt;A: hyp#6 &quot;今天通富微电发布了&quot;
+  A-&gt;&gt;A: 冲突段 [2,4) 新值 &quot;通富微电&quot; 计数 1/2，不替换
+  D--&gt;&gt;A: hyp#7 &quot;今天通富微电发布了三季&quot;
+  A-&gt;&gt;A: 计数 2/2 且在回看窗口内 → 替换
+  A-&gt;&gt;O: dictation-partial revisions=[{2..4 → &quot;通富微电&quot;}]
+  O-&gt;&gt;O: 修订处淡入高亮
+</div><details><summary>查看 mermaid 源码（图未渲染时的备用）</summary><pre><code>sequenceDiagram
+  participant D as Decoder
+  participant A as StableAligner
+  participant O as 浮窗
+  D--&gt;&gt;A: hyp#5 &quot;今天通付微电发布&quot;
+  A-&gt;&gt;O: tentative &quot;今天通付&quot; partial &quot;微电发布&quot;
+  D--&gt;&gt;A: hyp#6 &quot;今天通富微电发布了&quot;
+  A-&gt;&gt;A: 冲突段 [2,4) 新值 &quot;通富微电&quot; 计数 1/2，不替换
+  D--&gt;&gt;A: hyp#7 &quot;今天通富微电发布了三季&quot;
+  A-&gt;&gt;A: 计数 2/2 且在回看窗口内 → 替换
+  A-&gt;&gt;O: dictation-partial revisions=[{2..4 → &quot;通富微电&quot;}]
+  O-&gt;&gt;O: 修订处淡入高亮</code></pre></details></div>
+<h3>3.3 松手定稿</h3>
+<div class="mm"><div class="mermaid">
+sequenceDiagram
+  actor U as 用户
+  participant W as worker
+  participant S as StreamSession
+  participant M as 主模型
+  participant KB as KB 阶段 B
+  participant L as LLM
+  participant I as inject
+  U-&gt;&gt;W: Release
+  W-&gt;&gt;S: finish()
+  S-&gt;&gt;S: 取消排队中的草稿解码
+  W--&gt;&gt;U: dictation-state finalizing
+  S-&gt;&gt;M: 整段 PCM + 会话热词 + 阶段 A 候选
+  M--&gt;&gt;S: final transcript
+  S-&gt;&gt;KB: retrieve(final, prior=候选池)
+  KB--&gt;&gt;S: rewrite + inject_cards
+  opt polish_mode=end_only 且 llm_enabled
+    S-&gt;&gt;L: polish
+    L--&gt;&gt;S: text → validate_polish
+  end
+  S-&gt;&gt;I: insert_text(final)
+  W--&gt;&gt;U: dictation-final + state idle
+</div><details><summary>查看 mermaid 源码（图未渲染时的备用）</summary><pre><code>sequenceDiagram
+  actor U as 用户
+  participant W as worker
+  participant S as StreamSession
+  participant M as 主模型
+  participant KB as KB 阶段 B
+  participant L as LLM
+  participant I as inject
+  U-&gt;&gt;W: Release
+  W-&gt;&gt;S: finish()
+  S-&gt;&gt;S: 取消排队中的草稿解码
+  W--&gt;&gt;U: dictation-state finalizing
+  S-&gt;&gt;M: 整段 PCM + 会话热词 + 阶段 A 候选
+  M--&gt;&gt;S: final transcript
+  S-&gt;&gt;KB: retrieve(final, prior=候选池)
+  KB--&gt;&gt;S: rewrite + inject_cards
+  opt polish_mode=end_only 且 llm_enabled
+    S-&gt;&gt;L: polish
+    L--&gt;&gt;S: text → validate_polish
+  end
+  S-&gt;&gt;I: insert_text(final)
+  W--&gt;&gt;U: dictation-final + state idle</code></pre></details></div>
+<h3>3.4 后端不支持流式（回退批量）</h3>
+<div class="mm"><div class="mermaid">
+sequenceDiagram
+  participant W as worker
+  participant B as BackendManager
+  participant O as 浮窗
+  W-&gt;&gt;B: caps(asr)
+  B--&gt;&gt;W: StreamCap::None（LAN/云在有原生流式接口之前都是 None）
+  W-&gt;&gt;O: dictation-state recording + notice &quot;当前后端不支持边说边出字&quot;
+  Note over W: 只缓冲音频，不做 HTTP 短窗
+  W-&gt;&gt;B: Release 后 dictate(整段) — 与现网一致
+</div><details><summary>查看 mermaid 源码（图未渲染时的备用）</summary><pre><code>sequenceDiagram
+  participant W as worker
+  participant B as BackendManager
+  participant O as 浮窗
+  W-&gt;&gt;B: caps(asr)
+  B--&gt;&gt;W: StreamCap::None（LAN/云在有原生流式接口之前都是 None）
+  W-&gt;&gt;O: dictation-state recording + notice &quot;当前后端不支持边说边出字&quot;
+  Note over W: 只缓冲音频，不做 HTTP 短窗
+  W-&gt;&gt;B: Release 后 dictate(整段) — 与现网一致</code></pre></details></div>
+<p>用户自填 <code>api_url</code> 的后端不可达时沿用 <a href="../BACKEND_DESIGN.md">BACKEND_DESIGN.md</a>：浮窗警告（服务名 + 地址 + 原因）；降级到本地 whisper <strong>必须用户确认</strong>（<code>fallback_policy=ask</code>）。不可达不会静默改走本地流式。</p>
+<h3>3.5 取消</h3>
+<div class="mm"><div class="mermaid">
+sequenceDiagram
+  actor U as 用户
+  participant W as worker
+  participant S as StreamSession
+  alt 显式取消（本里程碑就做）
+    U-&gt;&gt;W: 点浮窗 ×
+    W-&gt;&gt;S: cancel()
+  else 自动丢弃（本里程碑就做）
+    W-&gt;&gt;S: Release 且（时长很短且无有效语音，或全程无语音）
+  end
+  S-&gt;&gt;S: 停采集、丢弃队列、清候选池
+  W--&gt;&gt;U: 提示后回到 idle（不写历史、不粘贴）
+</div><details><summary>查看 mermaid 源码（图未渲染时的备用）</summary><pre><code>sequenceDiagram
+  actor U as 用户
+  participant W as worker
+  participant S as StreamSession
+  alt 显式取消（本里程碑就做）
+    U-&gt;&gt;W: 点浮窗 ×
+    W-&gt;&gt;S: cancel()
+  else 自动丢弃（本里程碑就做）
+    W-&gt;&gt;S: Release 且（时长很短且无有效语音，或全程无语音）
+  end
+  S-&gt;&gt;S: 停采集、丢弃队列、清候选池
+  W--&gt;&gt;U: 提示后回到 idle（不写历史、不粘贴）</code></pre></details></div>
+<p>不新增 Esc 或其他专用取消键。已粘贴的文本用目标 App 自己的 Cmd+Z 撤销。取消交互还要不要别的入口，仍待定，不在本里程碑实现。</p>
+<hr /><hr /></section><section id="s-tech-4" data-id="tech-4"><div class="crumb">技术方案 / 4. StreamSession 状态机</div><h2>4. StreamSession 状态机</h2>
+<div class="mm"><div class="mermaid">
+stateDiagram-v2
+  [*] --&gt; Idle
+  Idle --&gt; Listening: Press
+  Listening --&gt; Streaming: 能量门检测到语音 ≥ min_speech_ms
+  Listening --&gt; Finalizing: Release
+  Streaming --&gt; Streaming: 每 hop 解码 / 修订
+  Streaming --&gt; Finalizing: Release
+  Listening --&gt; Cancelled: 浮窗 × / 无语音松开
+  Streaming --&gt; Cancelled: 浮窗 ×
+  Finalizing --&gt; Polishing: polish 开启
+  Finalizing --&gt; Done: polish 关闭
+  Polishing --&gt; Done
+  Finalizing --&gt; Error: 主后端失败
+  Error --&gt; Finalizing: 用户确认降级本地
+  Error --&gt; Idle: 放弃（录音已暂存）
+  Done --&gt; Idle
+  Cancelled --&gt; Idle
+</div><details><summary>查看 mermaid 源码（图未渲染时的备用）</summary><pre><code>stateDiagram-v2
+  [*] --&gt; Idle
+  Idle --&gt; Listening: Press
+  Listening --&gt; Streaming: 能量门检测到语音 ≥ min_speech_ms
+  Listening --&gt; Finalizing: Release
+  Streaming --&gt; Streaming: 每 hop 解码 / 修订
+  Streaming --&gt; Finalizing: Release
+  Listening --&gt; Cancelled: 浮窗 × / 无语音松开
+  Streaming --&gt; Cancelled: 浮窗 ×
+  Finalizing --&gt; Polishing: polish 开启
+  Finalizing --&gt; Done: polish 关闭
+  Polishing --&gt; Done
+  Finalizing --&gt; Error: 主后端失败
+  Error --&gt; Finalizing: 用户确认降级本地
+  Error --&gt; Idle: 放弃（录音已暂存）
+  Done --&gt; Idle
+  Cancelled --&gt; Idle</code></pre></details></div>
+<p><code>DictationPhase</code> 扩展：<code>Listening</code>、<code>Streaming</code>、<code>Finalizing</code>、<code>Polishing</code>、<code>Cancelled</code>；旧值 <code>Recording</code>/<code>Transcribing</code> 保留作批量路径兼容（前端 normalize 两套映射）。</p>
+<hr /><hr /></section><section id="s-tech-5" data-id="tech-5"><div class="crumb">技术方案 / 5. 音频：环形缓冲与能量门 v0</div><h2>5. 音频：环形缓冲与能量门 v0</h2>
+<h3>5.1 现状问题</h3>
+<p><code>AudioCapture</code> 只在 <code>stop()</code> 时把 f32 缓冲 resample 成 16 kHz，说话中拿不到可用 PCM。</p>
+<h3>5.2 改法</h3>
+<ul>
+<li>cpal 回调中做<strong>增量</strong>下混 + 线性重采样（保留上一块尾部样本保证连续），写入 <code>PcmRing</code>（16 kHz i16）。</li>
+<li><code>PcmRing</code> 保存整段（松手终态需要），按会话上限 <code>max_session_s</code>（默认 300 s）截断并提示。</li>
+<li>回调里只做拷贝与轻量计算，不加锁阻塞：单生产者单消费者无锁队列（如 <code>rtrb</code>），消费者线程写入 <code>PcmRing</code>。</li>
+</ul>
+<pre><code class="language-rust">pub struct PcmRing { samples: Vec&lt;i16&gt;, rate: u32 /*16000*/ }
+impl PcmRing {
+    pub fn len_ms(&amp;self) -&gt; u64;
+    pub fn slice_ms(&amp;self, start_ms: u64, end_ms: u64) -&gt; &amp;[i16];
+    pub fn all(&amp;self) -&gt; &amp;[i16];
+}
+pub struct AudioFrame { pub t0_ms: u64, pub pcm: Vec&lt;i16&gt; } // 20 ms
+</code></pre>
+<h3>5.3 能量门 v0（替代 <code>VoiceActivity</code> stub）</h3>
+<ul>
+<li>20 ms 帧算 RMS（dBFS）；噪声底用最近 1 s 最低 10% 分位的滑动估计。</li>
+<li>语音：<code>rms &gt; noise + vad_margin_db</code>（默认 9 dB）连续 ≥ <code>stream_min_speech_ms</code>（默认 280）。</li>
+<li>静音：低于门限持续 ≥ <code>commit_silence_ms</code>（默认 450）→ 发 <code>SpeechEnd</code>，作为「短停顿」；≥ <code>long_pause_ms</code>（默认 1200）→ 「长停顿」，用于回看锁定边界。</li>
+<li>输出 <code>VadEvent::{SpeechStart{t_ms}, SpeechEnd{t_ms, pause_ms}}</code>；同时给 <code>audio://level</code> 提供归一化 0..1 电平（30 Hz 节流）。</li>
+<li>B3 接入正式 VAD 时只替换 <code>VoiceDetector</code> 实现。</li>
+</ul>
+<pre><code class="language-rust">pub trait VoiceDetector: Send {
+    fn push(&amp;mut self, frame: &amp;AudioFrame) -&gt; Option&lt;VadEvent&gt;;
+    fn level(&amp;self) -&gt; f32; // 0..1
+}
+pub struct EnergyGate { margin_db: f32, min_speech_ms: u32, short_pause_ms: u32, long_pause_ms: u32, /* … */ }
+</code></pre>
+<hr /><hr /></section><section id="s-tech-6" data-id="tech-6"><div class="crumb">技术方案 / 6. 窗口与回看解码</div><h2>6. 窗口与回看解码</h2>
+<h3>6.1 参数（默认，均可在高级设置改）</h3>
+<table>
+<thead>
+<tr>
+<th>Key</th>
+<th>默认</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>stream_hop_ms</code></td>
+<td>400</td>
+<td>两次解码间隔</td>
+</tr>
+<tr>
+<td><code>stream_window_ms</code></td>
+<td>1200</td>
+<td>新音频最小窗；不足时等待</td>
+</tr>
+<tr>
+<td><code>stream_lookback_ms</code></td>
+<td>8000</td>
+<td>左上下文上限</td>
+</tr>
+<tr>
+<td><code>stream_min_speech_ms</code></td>
+<td>280</td>
+<td>首次解码前最少语音</td>
+</tr>
+<tr>
+<td><code>partial_min_interval_ms</code></td>
+<td>200</td>
+<td>浮窗刷新节流</td>
+</tr>
+<tr>
+<td><code>stream_revision_confirm</code></td>
+<td>2</td>
+<td>修订需连续一致次数</td>
+</tr>
+</tbody>
+</table>
+<h3>6.2 解码窗口</h3>
+<p>每次解码的音频区间：</p>
+<pre><code>lock_ms   = 软锁定边界（见 §7.4）
+start_ms  = max(lock_ms, now_ms - stream_lookback_ms)
+end_ms    = now_ms
+audio     = ring.slice_ms(start_ms, end_ms)
+prompt    = 已锁定文本尾部(≤ 64 token) + 会话热词 prompt_suffix
+</code></pre>
+<ul>
+<li>已锁定部分不重解码，只作为文本 prompt 给模型上下文（whisper <code>initial_prompt</code>）。</li>
+<li>解码结果只覆盖 <code>[start_ms, end_ms)</code> 对应的文本区段；对齐器负责与已有 tentative 合并。</li>
+<li><strong>单解码队列</strong>：同一时刻只跑一个草稿解码；新任务到来时若上一个未完成，丢弃排队中的旧任务（保留最新），避免积压。</li>
+<li>无语音（Listening 或长停顿中）不发起解码。</li>
+</ul>
+<h3>6.3 草稿模型（只给 whisper 备选路径）</h3>
+<p>原生流式不使用 whisper 草稿。只有退到 <code>RollingWhisperStream</code> 时才用：</p>
+<ul>
+<li><code>stream_draft_model</code> 默认 <code>whisper-base</code>。允许额外下载。用户在本机 Mac 上<strong>第一次打开</strong>「边说边出字」时，走模型页已有的下载与校验；下载完成前不启伪流式。</li>
+<li>用户拒绝下载时，备选路径改用当前主模型出字，并在设置里写明。</li>
+<li>松手终态永远用主模型，不用草稿模型。</li>
+</ul>
+<hr /><hr /></section><section id="s-tech-7" data-id="tech-7"><div class="crumb">技术方案 / 7. 稳定前缀与修订对齐算法</div><h2>7. 稳定前缀与修订对齐算法</h2>
+<h3>7.1 数据模型</h3>
+<pre><code class="language-rust">pub struct TextLayers {
+    pub locked: String,      // 软锁定：超出回看窗口，仅终态可改
+    pub tentative: String,   // 暂定：回看窗口内可修订
+    pub partial: String,     // 最新猜测尾部
+    pub revisions: Vec&lt;Revision&gt;, // 本次更新中被替换的区段（相对 locked+tentative）
+}
+pub struct Revision { pub start: usize, pub end: usize, pub old: String, pub new: String } // 字符索引
+
+struct Pending { span: (usize, usize), new: String, count: u8 }
+
+pub struct StableAligner {
+    locked: Vec&lt;Unit&gt;, tentative: Vec&lt;Unit&gt;, partial: Vec&lt;Unit&gt;,
+    last_hyp: Vec&lt;Unit&gt;,         // 上一次本区段解码结果
+    pending: Vec&lt;Pending&gt;,
+    confirm: u8,                 // stream_revision_confirm
+    lock_ms: u64,
+}
+pub struct Unit { pub text: String, pub t_ms: Option&lt;u64&gt; } // 中文按字，英文按词
+</code></pre>
+<h3>7.2 切分单元</h3>
+<ul>
+<li>中文：按字（<code>is_han</code>）；英文/数字：按词（与 <code>kb::matcher::windows_for</code> 同规则）；标点单独一个单元，但对齐时<strong>忽略标点与大小写</strong>（比较用归一化键，显示用原文）。</li>
+<li>whisper 段时间戳粗略映射到单元，用于回看锁定。</li>
+</ul>
+<h3>7.3 每次更新</h3>
+<pre><code class="language-text">fn update(hyp_units, region_start_ms):
+    # hyp 覆盖从 region 起点开始的文本；对应 old = tentative+partial
+    old = tentative ++ partial
+    # 1) 扩展前缀：hyp 与 last_hyp 的最长公共前缀（LCP，按归一化键）
+    agree = lcp(hyp, last_hyp)
+    # 2) 与 old 做编辑对齐（Myers diff / Levenshtein 回溯），得到操作序列
+    ops = align(old, hyp)        # equal / replace / insert / delete
+    new_tentative = []
+    for op in ops within hyp[0..agree]:
+        if op.equal: keep old 单元
+        elif op 落在 old.tentative 范围 (修订候选):
+            p = pending.find_or_insert(op.span_in_old, op.new_text)
+            if p.new == op.new_text: p.count += 1 else p.reset(op.new_text)
+            if p.count &gt;= confirm: apply replacement; emit Revision; drop p
+            else: keep old 单元
+        else:  # 落在 old.partial 或新增尾部
+            take hyp 单元（升为 tentative，因为两次一致）
+    tentative = new_tentative
+    partial   = hyp[agree..]
+    # 3) 清理：old 中已不存在的 pending 区段删除；未被本次结果再次提出的 pending 计数清零
+    last_hyp = hyp
+</code></pre>
+<p>要点：</p>
+<ul>
+<li><strong>升 tentative</strong>：某前缀在相邻两次 hyp 里一致（LCP）即升级，等价于「连续 2 次一致」。</li>
+<li><strong>修订 tentative</strong>：必须同一区段同一新值连续 <code>confirm</code> 次出现才替换；中间结果不同则重置计数，防止来回跳。</li>
+<li><strong>删除</strong>：模型后续不再输出某段（幻觉回收）也按 delete 计数确认后删除。</li>
+<li>每次输出的 <code>revisions</code> 用于前端淡入。</li>
+</ul>
+<h3>7.4 回看锁定</h3>
+<pre><code class="language-text">on VadEvent::SpeechEnd{pause_ms &gt;= long_pause_ms} or 句末标点:
+    candidate_lock = 停顿起点对应的单元位置
+lock if (now_ms - unit.t_ms) &gt; lookback_ms or 单元在 candidate_lock 之前:
+    move tentative[..k] -&gt; locked; lock_ms = 对应时间
+</code></pre>
+<p>锁定后：不再参与解码与修订；只有终态可以改。</p>
+<h3>7.5 与终态合并</h3>
+<pre><code class="language-text">fn merge_final(final_text, layers):
+    stream = locked ++ tentative ++ partial
+    diff = align(stream, final_units)
+    record stats: 修订字数、终态与流式差异率（只入本地日志，便于调参）
+    return final_text   # 粘贴以终态为准，不做投票
+</code></pre>
+<p>浮窗在 Finalizing 结束时用终态替换显示；差异处同样淡入。</p>
+<h3>7.6 单元测试用例（必须覆盖）</h3>
+<table>
+<thead>
+<tr>
+<th>用例</th>
+<th>输入序列</th>
+<th>期望</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>前缀增长</td>
+<td>"今天" → "今天通" → "今天通富"</td>
+<td>tentative 逐步增长，无 revision</td>
+</tr>
+<tr>
+<td><strong>后文纠正前文</strong></td>
+<td>"今天通付" → "今天通付微电发布" → "今天通富微电发布了" → "今天通富微电发布了三季"</td>
+<td>第 3 次只计数 1/2；第 4 次替换 "通付"→"通富"，revisions 含 [2,4)</td>
+</tr>
+<tr>
+<td>来回跳不替换</td>
+<td>"通付"/"通富"/"通付"/"通富" 交替</td>
+<td>不替换（计数不断重置）</td>
+</tr>
+<tr>
+<td>超出回看</td>
+<td>修订落在 lock 之前</td>
+<td>不替换，留给终态</td>
+</tr>
+<tr>
+<td>标点/大小写差异</td>
+<td>"pilotdeck，" vs "PilotDeck"</td>
+<td>视为 equal，不产生 revision</td>
+</tr>
+<tr>
+<td>中英混合</td>
+<td>"用 Pilot Deck 打开" → "用 PilotDeck 打开"</td>
+<td>词级对齐，确认后合并</td>
+</tr>
+<tr>
+<td>幻觉删除</td>
+<td>尾部 "谢谢观看" 后续不再出现</td>
+<td>2 次确认后删除</td>
+</tr>
+<tr>
+<td>空结果</td>
+<td>hyp 为空</td>
+<td>保持原状</td>
+</tr>
+<tr>
+<td>终态覆盖</td>
+<td>流式 "通付"，终态 "通富微电"</td>
+<td>merge_final 返回终态</td>
+</tr>
+</tbody>
+</table>
+<hr /><hr /></section><section id="s-tech-8" data-id="tech-8"><div class="crumb">技术方案 / 8. Whisper context 常驻与预热修复</div><h2>8. Whisper context 常驻与预热修复</h2>
+<p>现状：<code>WhisperCppBackend::run</code> 每次 <code>WhisperContext::new_with_params</code>；<code>WhisperInProc::prepare</code> 是空操作；<code>asr_warmup</code> 未生效。</p>
+<p>改法：</p>
+<pre><code class="language-rust">pub struct WhisperRuntime {
+    ctx: Arc&lt;WhisperContext&gt;,           // 按模型路径缓存，切换模型时重建
+    final_state: Mutex&lt;WhisperState&gt;,   // 终态专用
+    draft_state: Mutex&lt;WhisperState&gt;,   // 草稿专用（同 ctx 或草稿模型 ctx）
+}
+</code></pre>
+<ul>
+<li><code>prepare(reason)</code>：加载 ctx 并创建 state；<code>asr_warmup=true</code> 时在<strong>应用启动后</strong>与<strong>模型切换后</strong>后台执行（不阻塞 UI），并在 Press 时若尚未就绪立即触发。</li>
+<li>预热跑一次 0.5 s 静音推理，让内核/Metal 编译完成。</li>
+<li><code>unload</code>：释放 ctx/state（模型页「停止」）。</li>
+<li>草稿与终态共享 ctx 时用两个 state；线程数：草稿 <code>min(4, n)</code>，终态 <code>min(8, n)</code>，避免草稿解码拖慢终态。</li>
+<li>松手时先取消草稿任务再跑终态。</li>
+</ul>
+<hr /><hr /></section><section id="s-tech-9" data-id="tech-9"><div class="crumb">技术方案 / 9. AsrStream trait 与能力协商</div><h2>9. AsrStream trait 与能力协商</h2>
+<h3>9.1 能力</h3>
+<pre><code class="language-rust">pub struct AsrCaps {
+    pub hotwords: bool,
+    pub prompt: bool,
+    pub languages: Vec&lt;String&gt;,
+    pub stream: StreamCap,          // 由 bool 扩为枚举（serde 兼容旧 bool）
+}
+pub enum StreamCap {
+    None,          // 只能批量。LAN/云在服务端提供原生流式之前保持 None
+    Rolling,       // 本地 whisper 重叠窗重解码（备选）
+    Native,        // sglang-omni MLX + Qwen3-ASR 的 /v1/realtime
+}
+</code></pre>
+<h3>9.2 Trait</h3>
+<pre><code class="language-rust">pub struct StreamConfig {
+    pub language: Option&lt;String&gt;,
+    pub hotwords: Vec&lt;String&gt;,
+    pub prompt_suffix: String,
+    pub hop_ms: u32, pub window_ms: u32, pub lookback_ms: u32,
+}
+pub struct Hypothesis {
+    pub region_start_ms: u64,
+    pub units: Vec&lt;Unit&gt;,
+    pub is_final: bool,
+    pub model: String,
+    pub decode_ms: u64,
+}
+
+#[async_trait]
+pub trait AsrStream: Send {
+    async fn push(&amp;mut self, frame: &amp;[i16], t0_ms: u64) -&gt; Result&lt;(), BackendError&gt;;
+    async fn poll(&amp;mut self) -&gt; Result&lt;Option&lt;Hypothesis&gt;, BackendError&gt;;
+    fn update_hotwords(&amp;mut self, delta: &amp;HotwordDelta);
+    async fn cancel(&amp;mut self);
+}
+
+pub trait AsrBackend {
+    // 既有方法不变 …
+    fn open_stream(&amp;self, cfg: StreamConfig) -&gt; Result&lt;Box&lt;dyn AsrStream&gt;, BackendError&gt; {
+        Err(BackendError::unsupported(&quot;stream&quot;))
+    }
+}
+</code></pre>
+<p>实现：</p>
+<table>
+<thead>
+<tr>
+<th>实现</th>
+<th>StreamCap</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>NativeOmniStream</code></td>
+<td>Native</td>
+<td><strong>主路径</strong>。连接本机 sglang-omni MLX 的 WebSocket <code>/v1/realtime</code>，推 16 kHz PCM16，收同一 <code>segment_id</code> 的整段替换（<code>is_final=false</code> 可修订，<code>is_final=true</code> 锁定该段）。客户端能量门决定何时 <code>input_audio_buffer.commit</code></td>
+</tr>
+<tr>
+<td><code>RollingWhisperStream</code></td>
+<td>Rolling</td>
+<td><strong>备选</strong>。sglang-omni 未安装或起不来时，用常驻 whisper context 按 §6 做重叠窗</td>
+</tr>
+<tr>
+<td>批量适配</td>
+<td>None</td>
+<td>不打开流。LAN/云、以及两个本地引擎都不可用时，Release 走 <code>dictate</code></td>
+</tr>
+</tbody>
+</table>
+<p>没有 <code>RollingHttpStream</code>。不为 LAN/云做 HTTP 短窗。</p>
+<h3>9.3 原生接口要守的约束</h3>
+<p>M1-1 对照上游仓库把字段钉死。设计上已经确定、实现不得另起协议的有：</p>
+<ul>
+<li>边说边出字用 WebSocket <code>/v1/realtime</code>，不用 <code>POST /v1/audio/transcriptions</code> 的 <code>stream=true</code>。后者要等整段上传完才返回，不是开口即出字。</li>
+<li>会话是手动轮次：<code>turn_detection</code> 为空。不要发 <code>server_vad</code>，原生 MLX 会话会拒绝。</li>
+<li>音频是小端 PCM16、单声道、16 kHz，base64 放在 <code>input_audio_buffer.append</code>。</li>
+<li>松手时 <code>input_audio_buffer.commit</code>，再 <code>transcription.done</code>，用 <code>transcription.completed</code> 的文本对齐终态；粘贴仍以主模型整段终态为准（§7.5）。</li>
+<li>部分结果是<strong>整段替换</strong>，不是只追加的 delta。对齐器按替换来做修订，不要假设 token 只会变长。</li>
+<li><code>GET /health</code> 用来判断 sidecar 是否就绪。用户自填的远程 <code>api_url</code> 不可达时只警告，降级须确认，不把远程 HTTP 转录伪装成流式。</li>
+</ul>
+<h3>9.4 协商流程</h3>
+<pre><code class="language-text">if !settings.streaming_asr { Batch }
+else if 本机 sglang-omni 就绪 &amp;&amp; caps 含 Native { Native }
+else if 本地 whisper 可用 { Rolling }
+else { Batch，浮窗提示「当前后端不支持边说边出字，松开后识别」 }
+</code></pre>
+<p>会话开始时冻结这次选择。说话中切换后端或模型，下次会话再生效。<code>streaming_asr=false</code> 时行为与现在的批量路径一致。</p>
+<hr /><hr /></section><section id="s-tech-10" data-id="tech-10"><div class="crumb">技术方案 / 10. KB：SessionCandidatePool 与阶段 A</div><h2>10. KB：SessionCandidatePool 与阶段 A</h2>
+<h3>10.1 结构</h3>
+<pre><code class="language-rust">pub struct SessionCandidatePool {
+    hits: HashMap&lt;String /*card_id*/, PoolEntry&gt;,
+    version: u64,
+}
+pub struct PoolEntry { pub card_id: String, pub best_score: f32, pub spans: Vec&lt;(usize, usize)&gt;, pub seen: u32 }
+pub struct HotwordDelta { pub add: Vec&lt;String&gt;, pub remove: Vec&lt;String&gt; }
+
+impl RetrievalPipeline {
+    /// 已存在的空壳改为真实实现。不改写文本。
+    pub fn on_stable_fragment(&amp;mut self, text: &amp;str, range: (usize, usize), pool: &amp;mut SessionCandidatePool) -&gt; HotwordDelta;
+    /// 修订后在受影响区段重算
+    pub fn recompute_range(&amp;mut self, full_tentative: &amp;str, changed: (usize, usize), pool: &amp;mut SessionCandidatePool) -&gt; HotwordDelta;
+    /// 阶段 B：接受候选池作为 prior
+    pub fn retrieve_with_prior(&amp;self, tr: &amp;Transcript, ctx: &amp;ContextSnapshot, prior: &amp;SessionCandidatePool) -&gt; RetrievalOutcome;
+}
+</code></pre>
+<h3>10.2 规则</h3>
+<ul>
+<li>触发：tentative 有新增或修订时（不对 partial 跑）；节流：同一会话两次之间 ≥ 300 ms。</li>
+<li>匹配：复用 <code>normalize_text</code> + <code>find_exact</code> + <code>find_fuzzy</code>，只扫「变化区段 ± 8 字」窗口，避免全量。</li>
+<li>修订：<code>recompute_range</code> 删除落在被改区段的旧 span，重新匹配，<code>seen</code> 归零的条目移除。</li>
+<li>热词差量：候选池 Top-N 新卡名加入后续窗口 prompt；总热词仍受 <code>compose_whisper_prompt</code> token 预算裁剪。</li>
+<li><strong>不改写浮窗正文</strong>；可选 <code>kb_stream_rewrite_high_only</code>（默认关）只影响浮窗显示，不影响终态逻辑。</li>
+<li>阶段 B：<code>retrieve_with_prior</code> 对池中卡给小幅加分（建议 +0.05，可调），最终以阶段 B 分级为准；<code>retrieval_log</code> 中阶段 A 条目 <code>phase=1</code>，阶段 B <code>phase=2</code>（字段已预留）。</li>
+<li><code>kb_stream_phase_a = auto | always | never</code>；<code>auto</code> 在低端机（例如非 Apple Silicon 或草稿解码持续超过 hop）时关闭。</li>
+</ul>
+<p>预算目标：阶段 A 单次 &lt; 15 ms（目标）。</p>
+<hr /><hr /></section><section id="s-tech-11" data-id="tech-11"><div class="crumb">技术方案 / 11. 润色模式</div><h2>11. 润色模式</h2>
+<table>
+<thead>
+<tr>
+<th><code>polish_mode</code></th>
+<th>行为</th>
+<th>默认</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>end_only</code></td>
+<td>松手后对终态+KB 文本润色一次（现网行为）</td>
+<td>✔</td>
+</tr>
+<tr>
+<td><code>debounce</code></td>
+<td>说话中对<strong>已锁定</strong>段落在静音 800 ms 后做轻量润色，仅用于浮窗显示；松手仍以终态整段润色为准</td>
+<td>里程碑 1 之后，默认关</td>
+</tr>
+<tr>
+<td><code>off</code></td>
+<td>不润色</td>
+<td>—</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>总开关仍是 <code>llm_enabled</code>；<code>polish_mode</code> 只在其开启时生效。</li>
+<li><code>debounce</code> 请求必须可取消（用户继续说话或修订触发作废），且只对 locked 段，避免与修订冲突。</li>
+<li>校验沿用 <code>validate_polish</code>；超时沿用 <code>polish_timeout_secs</code>。</li>
+<li>可选：润色请求 <code>stream:true</code> 让浮窗显示润色进度（S5，可关）。</li>
+</ul>
+<hr /><hr /></section><section id="s-tech-12" data-id="tech-12"><div class="crumb">技术方案 / 12. 事件与 JSON Schema</div><h2>12. 事件与 JSON Schema</h2>
+<h3>12.1 <code>dictation-state</code>（扩展）</h3>
+<pre><code class="language-json">{
+  &quot;phase&quot;: {&quot;kind&quot;: &quot;listening|streaming|finalizing|polishing|cancelled|idle|recording|transcribing|downloading&quot;},
+  &quot;session_id&quot;: &quot;uuid&quot;,
+  &quot;stream_mode&quot;: &quot;native|rolling|batch&quot;,
+  &quot;notice&quot;: &quot;stream_unsupported|stream_network_slow|null&quot;,
+  &quot;last_text&quot;: null, &quot;error&quot;: null, &quot;hotkey_ok&quot;: true, &quot;applied_cards&quot;: []
+}
+</code></pre>
+<h3>12.2 <code>dictation-partial</code></h3>
+<pre><code class="language-json">{
+  &quot;$schema&quot;: &quot;https://json-schema.org/draft/2020-12/schema&quot;,
+  &quot;title&quot;: &quot;dictation-partial&quot;,
+  &quot;type&quot;: &quot;object&quot;,
+  &quot;required&quot;: [&quot;session_id&quot;, &quot;seq&quot;, &quot;locked&quot;, &quot;tentative&quot;, &quot;partial&quot;],
+  &quot;properties&quot;: {
+    &quot;session_id&quot;: {&quot;type&quot;: &quot;string&quot;},
+    &quot;seq&quot;: {&quot;type&quot;: &quot;integer&quot;, &quot;description&quot;: &quot;单调递增，前端丢弃乱序&quot;},
+    &quot;locked&quot;: {&quot;type&quot;: &quot;string&quot;},
+    &quot;tentative&quot;: {&quot;type&quot;: &quot;string&quot;},
+    &quot;partial&quot;: {&quot;type&quot;: &quot;string&quot;},
+    &quot;revisions&quot;: {
+      &quot;type&quot;: &quot;array&quot;,
+      &quot;items&quot;: {
+        &quot;type&quot;: &quot;object&quot;,
+        &quot;required&quot;: [&quot;start&quot;, &quot;end&quot;, &quot;new&quot;],
+        &quot;properties&quot;: {
+          &quot;start&quot;: {&quot;type&quot;: &quot;integer&quot;, &quot;description&quot;: &quot;字符偏移，基于 locked+tentative&quot;},
+          &quot;end&quot;: {&quot;type&quot;: &quot;integer&quot;},
+          &quot;old&quot;: {&quot;type&quot;: &quot;string&quot;},
+          &quot;new&quot;: {&quot;type&quot;: &quot;string&quot;}
+        }
+      }
+    },
+    &quot;candidates&quot;: {&quot;type&quot;: &quot;array&quot;, &quot;items&quot;: {&quot;type&quot;: &quot;string&quot;}, &quot;description&quot;: &quot;阶段 A 命中卡名，仅调试/角标&quot;},
+    &quot;elapsed_ms&quot;: {&quot;type&quot;: &quot;integer&quot;},
+    &quot;model&quot;: {&quot;type&quot;: &quot;string&quot;}
+  }
+}
+</code></pre>
+<p>示例：</p>
+<pre><code class="language-json">{&quot;session_id&quot;:&quot;7f…&quot;,&quot;seq&quot;:7,&quot;locked&quot;:&quot;&quot;,&quot;tentative&quot;:&quot;今天通富微电发布了&quot;,&quot;partial&quot;:&quot;三季&quot;,
+ &quot;revisions&quot;:[{&quot;start&quot;:2,&quot;end&quot;:4,&quot;old&quot;:&quot;通付&quot;,&quot;new&quot;:&quot;通富微电&quot;}],&quot;candidates&quot;:[&quot;通富微电&quot;],&quot;elapsed_ms&quot;:3200,&quot;model&quot;:&quot;whisper-base&quot;}
+</code></pre>
+<h3>12.3 <code>dictation-final</code></h3>
+<pre><code class="language-json">{
+  &quot;title&quot;: &quot;dictation-final&quot;,
+  &quot;type&quot;: &quot;object&quot;,
+  &quot;required&quot;: [&quot;session_id&quot;, &quot;text&quot;, &quot;source&quot;, &quot;injected&quot;],
+  &quot;properties&quot;: {
+    &quot;session_id&quot;: {&quot;type&quot;: &quot;string&quot;},
+    &quot;history_id&quot;: {&quot;type&quot;: &quot;string&quot;},
+    &quot;transcript&quot;: {&quot;type&quot;: &quot;string&quot;, &quot;description&quot;: &quot;终态 ASR 原文&quot;},
+    &quot;text&quot;: {&quot;type&quot;: &quot;string&quot;, &quot;description&quot;: &quot;粘贴文本&quot;},
+    &quot;source&quot;: {&quot;enum&quot;: [&quot;asr&quot;, &quot;kb&quot;, &quot;polish&quot;]},
+    &quot;injected&quot;: {&quot;type&quot;: &quot;boolean&quot;},
+    &quot;applied_cards&quot;: {&quot;type&quot;: &quot;array&quot;, &quot;items&quot;: {&quot;type&quot;: &quot;string&quot;}},
+    &quot;stream_diff_chars&quot;: {&quot;type&quot;: &quot;integer&quot;, &quot;description&quot;: &quot;流式显示与终态差异字数（本地统计）&quot;},
+    &quot;timings&quot;: {&quot;type&quot;: &quot;object&quot;, &quot;properties&quot;: {&quot;final_asr_ms&quot;: {&quot;type&quot;: &quot;integer&quot;}, &quot;kb_ms&quot;: {&quot;type&quot;: &quot;integer&quot;}, &quot;polish_ms&quot;: {&quot;type&quot;: &quot;integer&quot;}, &quot;total_ms&quot;: {&quot;type&quot;: &quot;integer&quot;}}}
+  }
+}
+</code></pre>
+<h3>12.4 <code>audio://level</code></h3>
+<pre><code class="language-json">{&quot;title&quot;: &quot;audio://level&quot;, &quot;type&quot;: &quot;number&quot;, &quot;minimum&quot;: 0, &quot;maximum&quot;: 1, &quot;description&quot;: &quot;归一化电平，≤30Hz，仅录音中发送&quot;}
+</code></pre>
+<p>（overlay 已在监听该事件，保持 number 负载以兼容。）</p>
+<hr /><hr /></section><section id="s-tech-13" data-id="tech-13"><div class="crumb">技术方案 / 13. Rust 签名汇总（core）</div><h2>13. Rust 签名汇总（core）</h2>
+<pre><code class="language-rust">pub enum StreamMode { Native, Rolling, Batch }
+
+pub struct StreamSession {
+    id: Uuid,
+    mode: StreamMode,
+    ring: Arc&lt;Mutex&lt;PcmRing&gt;&gt;,
+    vad: Box&lt;dyn VoiceDetector&gt;,
+    stream: Option&lt;Box&lt;dyn AsrStream&gt;&gt;,
+    aligner: StableAligner,
+    pool: SessionCandidatePool,
+    hotwords: HotwordSet,
+    started: Instant,
+    seq: u64,
+}
+
+pub trait SessionSink: Send + Sync {
+    fn state(&amp;self, s: &amp;UiState);
+    fn partial(&amp;self, p: &amp;PartialEvent);
+    fn level(&amp;self, v: f32);
+    fn final_(&amp;self, f: &amp;FinalEvent);
+}
+
+impl Engine {
+    pub fn begin_dictation(&amp;mut self, sink: Arc&lt;dyn SessionSink&gt;) -&gt; Result&lt;(), CoreError&gt;;
+    pub fn finish_dictation(&amp;mut self, on_download: impl FnMut(u64, Option&lt;u64&gt;)) -&gt; Result&lt;DictationOutcome, CoreError&gt;;
+    pub fn cancel_dictation(&amp;mut self) -&gt; Result&lt;(), CoreError&gt;;
+}
+</code></pre>
+<p>线程模型：</p>
+<ul>
+<li>采集回调 → 无锁队列 → <code>stream-feeder</code> 线程（写 ring、VAD、level）。</li>
+<li>主路径把 16 kHz PCM 推给 sglang-omni 的实时套接字，把 <code>transcription.segment</code> 交给对齐器。</li>
+<li>备选路径用 <code>stream-decoder</code> 线程（单队列）跑 whisper 草稿解码。两条路径都经 <code>SessionSink</code> 发事件。</li>
+<li><strong>流式循环不持有 <code>Engine</code> 的全局 Mutex</strong>：<code>StreamSession</code> 放在独立 <code>Arc&lt;Mutex&lt;…&gt;&gt;</code>，避免 UI 命令（设置页、模型页）与流式互相阻塞；KB 索引用 <code>Arc&lt;MatcherIndex&gt;</code> 只读快照。</li>
+<li>Release 仍在 dictation worker 上串行执行终态链路。</li>
+</ul>
+<hr /><hr /></section><section id="s-tech-14" data-id="tech-14"><div class="crumb">技术方案 / 14. 设置项</div><h2>14. 设置项</h2>
+<table>
+<thead>
+<tr>
+<th>Key</th>
+<th>默认</th>
+<th>说明</th>
+<th>UI</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>streaming_asr</code></td>
+<td><code>true</code>（实验）</td>
+<td>边说边出字总开关；关闭 = 现网批量</td>
+<td>通用 / 听写</td>
+</tr>
+<tr>
+<td><code>show_partial_in_overlay</code></td>
+<td><code>true</code></td>
+<td>浮窗显示 partial 灰字</td>
+<td>听写</td>
+</tr>
+<tr>
+<td><code>stream_revision_enabled</code></td>
+<td><code>true</code></td>
+<td>允许后文修订前文；关 = tentative 只增不改</td>
+<td>高级</td>
+</tr>
+<tr>
+<td><code>stream_lookback_ms</code></td>
+<td>8000</td>
+<td>回看窗口</td>
+<td>高级</td>
+</tr>
+<tr>
+<td><code>stream_revision_confirm</code></td>
+<td>2</td>
+<td>修订确认次数</td>
+<td>高级</td>
+</tr>
+<tr>
+<td><code>stream_hop_ms</code> / <code>stream_window_ms</code></td>
+<td>400 / 1200</td>
+<td>窗口</td>
+<td>高级</td>
+</tr>
+<tr>
+<td><code>stream_min_speech_ms</code></td>
+<td>280</td>
+<td>首包门限</td>
+<td>高级</td>
+</tr>
+<tr>
+<td><code>vad_margin_db</code></td>
+<td>9</td>
+<td>能量门灵敏度</td>
+<td>高级</td>
+</tr>
+<tr>
+<td><code>stream_draft_model</code></td>
+<td><code>whisper-base</code></td>
+<td>仅 whisper 备选路径的草稿模型；首次开启时下载</td>
+<td>模型与后端</td>
+</tr>
+<tr>
+<td><code>kb_stream_phase_a</code></td>
+<td><code>auto</code></td>
+<td>说话中候选池</td>
+<td>词典 / 高级</td>
+</tr>
+<tr>
+<td><code>kb_stream_rewrite_high_only</code></td>
+<td><code>false</code></td>
+<td>浮窗显示高置信专名替换</td>
+<td>高级</td>
+</tr>
+<tr>
+<td><code>polish_mode</code></td>
+<td><code>end_only</code></td>
+<td><code>end_only</code> / <code>debounce</code> / <code>off</code></td>
+<td>模型与后端 · LLM</td>
+</tr>
+<tr>
+<td><code>asr_warmup</code></td>
+<td><code>true</code>（已有）</td>
+<td>现在真正生效：whisper 常驻，以及 sglang-omni 预热</td>
+<td>模型与后端</td>
+</tr>
+</tbody>
+</table>
+<p>不增加 <code>cancel_key</code>，也不增加 <code>stream_remote</code>。取消只走自动丢弃和浮窗 ×。每个上表开关都能单独关掉。</p>
+<p>全部 <code>#[serde(default)]</code>，旧 <code>settings.json</code> 无需迁移。</p>
+<hr /><hr /></section><section id="s-tech-15" data-id="tech-15"><div class="crumb">技术方案 / 15. 分模块改动清单</div><h2>15. 分模块改动清单</h2>
+<table>
+<thead>
+<tr>
+<th>文件</th>
+<th>改动</th>
+<th>PR</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>docs/streaming/SGLANG_OMNI_STREAM_API.md</code></td>
+<td>核对 sglang-omni / Voxt 的实时接口并钉住 commit</td>
+<td>M1-1</td>
+</tr>
+<tr>
+<td><code>crates/backend/src/traits.rs</code>、<code>stream.rs</code></td>
+<td><code>StreamCap</code>、<code>AsrStream</code>、<code>open_stream</code> 默认不支持、<code>negotiate_stream</code></td>
+<td>M1-1</td>
+</tr>
+<tr>
+<td><code>crates/core</code> 的 <code>StreamSession</code></td>
+<td>状态机骨架；极短 / 无语音自动丢弃判定</td>
+<td>M1-1</td>
+</tr>
+<tr>
+<td><code>crates/audio/src/lib.rs</code></td>
+<td>增量 resample、<code>PcmRing</code>、<code>EnergyGate</code>、电平</td>
+<td>M1-1</td>
+</tr>
+<tr>
+<td><code>crates/hotkey</code> + <code>src-tauri</code> 热键线程</td>
+<td><code>hold_to_talk=false</code> 改为点按切换；松开不结束</td>
+<td>M1-1</td>
+</tr>
+<tr>
+<td><code>apps/desktop/src-tauri</code></td>
+<td>录音中发出 <code>audio://level</code></td>
+<td>M1-1</td>
+</tr>
+<tr>
+<td><code>crates/storage</code>、设置页</td>
+<td>新设置键，默认可关；旧 <code>settings.json</code> 仍能读</td>
+<td>M1-2</td>
+</tr>
+<tr>
+<td><code>BackendManager</code></td>
+<td>协商接到会话；不支持时提示；会话中不切后端</td>
+<td>M1-2</td>
+</tr>
+<tr>
+<td><code>crates/asr</code> whisper runtime</td>
+<td>常驻 context、双 state、<code>prepare</code> / <code>asr_warmup</code> 真加载</td>
+<td>M1-3</td>
+</tr>
+<tr>
+<td><code>StableAligner</code></td>
+<td>三层文本与修订，含「通付→通富微电」单测</td>
+<td>M1-4</td>
+</tr>
+<tr>
+<td><code>RollingWhisperStream</code></td>
+<td>whisper 备选；首次开启下载 <code>whisper-base</code></td>
+<td>M1-5</td>
+</tr>
+<tr>
+<td>sglang-omni sidecar</td>
+<td>拉起 Qwen3-ASR-0.6B、<code>/health</code>、预热；不可达只警告</td>
+<td>M1-6</td>
+</tr>
+<tr>
+<td><code>NativeOmniStream</code></td>
+<td>按 M1-1 的协议推 PCM、收 segment</td>
+<td>M1-7</td>
+</tr>
+<tr>
+<td>浮窗、<code>dictation-partial</code>、样式、× 按钮</td>
+<td>三层文本、修订淡入、可拖动、暖色浅色 / 深绿深色</td>
+<td>M1-8</td>
+</tr>
+<tr>
+<td><code>crates/kb</code> 阶段 A</td>
+<td>候选池与热词差量，不改浮窗正文</td>
+<td>第二批</td>
+</tr>
+<tr>
+<td><code>polish_mode=debounce</code></td>
+<td>停顿预览，默认关</td>
+<td>第二批之后，可选</td>
+</tr>
+</tbody>
+</table>
+<hr /><hr /></section><section id="s-tech-16" data-id="tech-16"><div class="crumb">技术方案 / 16. 性能预算（目标，未实测）</div><h2>16. 性能预算（目标，未实测）</h2>
+<table>
+<thead>
+<tr>
+<th>指标</th>
+<th>目标</th>
+<th>备注</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>开口到首批字（主路径）</td>
+<td>≤ 1.0 s</td>
+<td>Apple Silicon + Qwen3-ASR-0.6B 原生流式；以 Payne 的 Mac 实测为准</td>
+</tr>
+<tr>
+<td>开口到首批字（whisper 备选）</td>
+<td>≤ 1.0 s</td>
+<td>同一台机器、<code>whisper-base</code> 草稿；达不到就拉长 hop 或本次改松开后识别</td>
+</tr>
+<tr>
+<td>partial 刷新间隔</td>
+<td>主路径跟随服务端预览；备选 ≈ hop（400 ms）</td>
+<td>浮窗节流 200 ms</td>
+</tr>
+<tr>
+<td>单次草稿解码</td>
+<td>&lt; hop</td>
+<td>只约束 whisper 备选。超过则自动拉长 hop 或降为仅终态</td>
+</tr>
+<tr>
+<td>能量门 + resample</td>
+<td>&lt; 1 ms / 20 ms 帧</td>
+<td></td>
+</tr>
+<tr>
+<td>对齐器单次</td>
+<td>&lt; 2 ms</td>
+<td>回看 8 s 内字符量</td>
+</tr>
+<tr>
+<td>KB 阶段 A</td>
+<td>&lt; 15 ms</td>
+<td></td>
+</tr>
+<tr>
+<td>松手到粘贴</td>
+<td>≤ 批量路径 × 1.2</td>
+<td>常驻 ctx 预计抵消部分开销</td>
+</tr>
+<tr>
+<td>额外内存</td>
+<td>草稿 state 一份 + PCM 环形缓冲（5 min ≈ 9.6 MB）</td>
+<td></td>
+</tr>
+</tbody>
+</table>
+<p>自适应：若连续 3 次草稿解码 &gt; hop，会话内 hop ×1.5（上限 1200 ms）；仍不足则停止流式并提示「本机性能不足，松开后识别」。</p>
+<hr /><hr /></section><section id="s-tech-17" data-id="tech-17"><div class="crumb">技术方案 / 17. 风险</div><h2>17. 风险</h2>
+<table>
+<thead>
+<tr>
+<th>风险</th>
+<th>对策</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>原生运行时不可用</td>
+<td>明确提示后改走 whisper 备选；备选模型未下载则本次批量。用户自填 api_url 不可达只警告，降级须确认</td>
+</tr>
+<tr>
+<td>whisper 备选算力高、风扇噪声</td>
+<td>草稿模型；只在有语音时解码；单队列丢旧任务；自适应 hop</td>
+</tr>
+<tr>
+<td>修订造成文字跳动</td>
+<td>确认次数 2；回看锁定；淡入不整行闪；可关修订</td>
+</tr>
+<tr>
+<td>whisper 短窗幻觉（「谢谢观看」）</td>
+<td>能量门过滤静音；删除也需确认；终态覆盖</td>
+</tr>
+<tr>
+<td>终态与流式不一致让用户困惑</td>
+<td>终态替换时淡入差异；粘贴前浮窗显示终态</td>
+</tr>
+<tr>
+<td>锁竞争导致 UI 卡顿</td>
+<td>流式不占 Engine 全局锁</td>
+</tr>
+<tr>
+<td>把 HTTP 短窗误当成流式</td>
+<td>不实现该路径。LAN/云保持批量，直到服务端有原生流式</td>
+</tr>
+<tr>
+<td>会话中切后端</td>
+<td>会话内冻结后端配置，新设置下次生效</td>
+</tr>
+<tr>
+<td>长录音内存</td>
+<td>300 s 上限 + 提示</td>
+</tr>
+</tbody>
+</table>
+<hr /><hr /></section><section id="s-tech-18" data-id="tech-18"><div class="crumb">技术方案 / 18. 测试计划</div><h2>18. 测试计划</h2>
+<h3>18.1 单元测试</h3>
+<ul>
+<li><code>StableAligner</code>：§7.6 全部用例，<strong>特别是「后文纠正前文」</strong>：</li>
+</ul>
+<pre><code class="language-rust">#[test]
+fn later_frames_correct_earlier_text() {
+    let mut a = StableAligner::new(2, 8_000);
+    a.update(hyp(&quot;今天通付&quot;), 0);
+    a.update(hyp(&quot;今天通付微电发布&quot;), 0);
+    assert_eq!(a.layers().tentative, &quot;今天通付&quot;);
+    let l = a.update(hyp(&quot;今天通富微电发布了&quot;), 0);
+    assert!(l.revisions.is_empty());              // 只计数 1/2
+    let l = a.update(hyp(&quot;今天通富微电发布了三季&quot;), 0);
+    assert_eq!(l.revisions[0].old, &quot;通付&quot;);
+    assert!(l.tentative.starts_with(&quot;今天通富微电发布&quot;));
+}
+</code></pre>
+<ul>
+<li><code>EnergyGate</code>：合成正弦 + 白噪声，验证 SpeechStart/End 与 long pause。</li>
+<li><code>PcmRing</code> 与增量 resample：分块结果与整段结果的误差在阈值内。</li>
+<li><code>SessionCandidatePool</code>：修订后旧命中被移除；热词差量正确（第二批）。</li>
+<li>设置：旧 <code>settings.json</code> 反序列化默认值（M1-2）。</li>
+<li>能力协商：Native / Rolling / None × <code>streaming_asr</code> 开关。</li>
+<li>热键：<code>hold_to_talk=false</code> 时松开不结束，再次按下才结束。</li>
+<li>自动丢弃：无语音的松开、以及短于 300 ms 且未确认语音的松开，不进入识别。</li>
+</ul>
+<h3>18.2 集成测试</h3>
+<ul>
+<li><code>ScriptedStream</code>：按脚本吐 hypothesis，跑完整 <code>StreamSession</code>，断言事件序列（partial seq 递增、revisions、final）。M1-1 只断言骨架状态和丢弃判定，不接解码器。</li>
+<li>WAV 回放：用 <code>eval/fixtures/hello_smartvoice.wav</code> 和 TTS 合成的专名句子（<code>eval/tts</code>），按实时速度喂入，检查 final 与批量路径一致（M1-5 / M1-7）。</li>
+<li>原生协议：用上游事件 JSON 做契约测试，不在 CI 里要求 Metal（M1-7）。</li>
+<li>取消：浮窗 × 与自动丢弃都不写历史、不调用 inject。</li>
+<li><code>streaming_asr=false</code> 回归：事件与历史与现网一致。</li>
+<li>不写「连续 3 次 HTTP 短窗超时」的测试。这条路径不做。</li>
+</ul>
+<h3>18.3 手测（含录屏）</h3>
+<ol>
+<li>浅色/深色各录一段浮窗出字过程（含一次「通付→通富微电」修订）。</li>
+<li>短按（&lt; 300 ms）、长静音、浮窗 ×、拔网线后的 LAN 后端（应警告并等确认，不应短窗上传）、切换模型后立即听写。</li>
+<li>用 Activity Monitor 观察 CPU，记录实测首字延迟（填入文档，取代目标值）。</li>
+</ol>
+<hr /><hr /></section><section id="s-tech-19" data-id="tech-19"><div class="crumb">技术方案 / 19. PR 切片与验收</div><h2>19. PR 切片与验收</h2>
+<p>文档先落库（本目录）。实现按下面的顺序<strong>一次一个 PR</strong>，不把整段里程碑塞进同一个改动。</p>
+<h3>19.1 里程碑 1：sglang-omni 流式听写</h3>
+<p>范围：sglang-omni 能拉起 Qwen3-ASR-0.6B 并预热、原生流式、whisper 常驻上下文与滚动备选、能量门、浮窗实时出字、点按模式和 <code>audio://level</code> 两个缺陷。取消只做自动丢弃和浮窗 ×。</p>
+<table>
+<thead>
+<tr>
+<th>PR</th>
+<th>内容</th>
+<th>验收</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>M1-1</strong></td>
+<td>核对 sglang-omni 原生流式接口并写入 <code>SGLANG_OMNI_STREAM_API.md</code>。<code>StreamCap</code> + <code>AsrStream</code> + <code>open_stream</code> 默认返回不支持。<code>negotiate_stream</code>。<code>StreamSession</code> 骨架（含极短 / 无语音自动丢弃判定）。<code>PcmRing</code> 与增量 resample。<code>EnergyGate</code>。录音中发出 <code>audio://level</code>。<code>hold_to_talk=false</code> 时松开不结束</td>
+<td>上述单测通过。点按模式的按下/松开序列有测试。不接真实解码器，不出三层文本 UI</td>
+</tr>
+<tr>
+<td><strong>M1-2</strong></td>
+<td>设置键全部可关，<code>#[serde(default)]</code>。协商接到会话：Native，否则 Rolling，否则批量并提示。会话中不切后端</td>
+<td>旧 <code>settings.json</code> 能读。开关组合有测试。关 <code>streaming_asr</code> 与现网批量一致</td>
+</tr>
+<tr>
+<td><strong>M1-3</strong></td>
+<td>whisper context 常驻、草稿/终态两个 state、<code>prepare</code> 与 <code>asr_warmup</code> 真的加载</td>
+<td>同一次进程里第二次转写不再新建 context</td>
+</tr>
+<tr>
+<td><strong>M1-4</strong></td>
+<td><code>StableAligner</code> 与 §7.6，重点是后文纠正前文</td>
+<td>「通付→通富微电」单测通过</td>
+</tr>
+<tr>
+<td><strong>M1-5</strong></td>
+<td><code>RollingWhisperStream</code>。首次开启边说边出字时下载 <code>whisper-base</code>。只在 Native 不可用时使用</td>
+<td>备选路径能出 partial。未下载草稿时不悄悄换一个别的流式引擎</td>
+</tr>
+<tr>
+<td><strong>M1-6</strong></td>
+<td>打包并拉起 sglang-omni MLX，Qwen3-ASR-0.6B 可过 <code>/health</code> 并预热。起不来只警告</td>
+<td>非 Mac 的 CI 用状态机桩。用户自填 api_url 不可达仍要确认才降级</td>
+</tr>
+<tr>
+<td><strong>M1-7</strong></td>
+<td><code>NativeOmniStream</code> 按 M1-1 钉住的协议推 PCM、收 <code>transcription.segment</code>，把整段替换交给对齐器</td>
+<td>契约测试用录下来的事件 JSON，不要求 CI 有 Metal</td>
+</tr>
+<tr>
+<td><strong>M1-8</strong></td>
+<td><code>dictation-partial</code> / <code>dictation-final</code>。浮窗三层文本、修订淡入、可拖动、× 按钮。浅色暖色（#FFFDF8 / #FAF6EE / #C2410C）与现有深色绿色。设置页文案。松手仍走现网终态、KB、润色、粘贴</td>
+<td>关总开关恢复现状。× 和自动丢弃都不粘贴、不写历史。设计稿在 <code>assets/</code></td>
+</tr>
+</tbody>
+</table>
+<h3>19.2 之后的批次</h3>
+<table>
+<thead>
+<tr>
+<th>批次</th>
+<th>内容</th>
+<th>不包含</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>第二批</td>
+<td>KB 阶段 A（候选池、热词差量、<code>phase=1</code> 日志）；取消交互里还没定的部分；Qwen3-ASR 0.6B / 1.7B 评测</td>
+<td>不把未定的取消键提前做进里程碑 1</td>
+</tr>
+<tr>
+<td>第三批</td>
+<td>SQLCipher、置信度加权、断点续传、首次引导</td>
+<td></td>
+</tr>
+<tr>
+<td>再往后</td>
+<td>TTS；LAN/云的<strong>原生</strong>流式</td>
+<td>HTTP 短窗伪流式</td>
+</tr>
+</tbody>
+</table>
+<p>可选的 <code>polish_mode=debounce</code> 放在第二批之后，默认关，且不影响终态。</p>
+<hr /><hr /></section><section id="s-tech-20" data-id="tech-20"><div class="crumb">技术方案 / 20. 设计稿</div><h2>20. 设计稿</h2>
+<p><figure><img src="assets/stream_states.png" alt="流式浮窗三层文本（设计稿）"><figcaption>流式浮窗三层文本（设计稿）</figcaption></figure></p>
+<p><figure><img src="assets/revision_moment.png" alt="修订时刻：通付 → 通富微电（设计稿）"><figcaption>修订时刻：通付 → 通富微电（设计稿）</figcaption></figure></p>
+<p><figure><img src="assets/fallback_states.png" alt="异常与降级（设计稿）"><figcaption>异常与降级（设计稿）</figcaption></figure></p>
+<hr /><hr /></section><section id="s-tech-21" data-id="tech-21"><div class="crumb">技术方案 / 21. 已决与仍开放</div><h2>21. 已决与仍开放</h2>
+<p>已决（详见附录，并已写进上文）：</p>
+<ol>
+<li>草稿模型默认 <code>whisper-base</code>，首次开启边说边出字时下载；松手终态用主模型。</li>
+<li>回看 8000 ms，修订确认 2 次。</li>
+<li>不新增取消键。本里程碑只做自动丢弃和浮窗 ×。已粘贴后用目标 App 的 Cmd+Z。</li>
+<li>点按模式缺陷在 M1-1 修。</li>
+<li>不做 LAN/云的 HTTP 短窗。主路径是 sglang-omni 原生流式，whisper 滚动是备选。</li>
+<li>排期见 §19。</li>
+</ol>
+<p>仍开放，本里程碑不实现：</p>
+<ol>
+<li>取消交互除了自动丢弃和 × 之外，还要不要别的入口。Esc 继续暂缓。</li>
+<li>密码框里浮窗是否显示实时文字。建议不显示，M1-8 按「不显示」做，除非另有决定。</li>
+<li><code>overlay_enabled=false</code> 时是否仍在后台流式。默认不流式，省算力。</li>
+<li>终态和流式文本的差异要不要出现在历史页。只允许本地，默认先不展示。</li>
+</ol>
+<hr /><hr /></section><section id="s-tech-22" data-id="tech-22"><div class="crumb">技术方案 / 附录：决策记录（2026-10-21，Payne）</div><h2>附录：决策记录（2026-10-21，Payne）</h2>
+<p>以下为当日决议原文。上文已经按这些决议改过；若附录的旧编号（S1、S3）和正文的 M1-x 不一致，以 §19 为准。</p>
+<ol>
+<li><strong>草稿模型</strong>：允许额外下载。默认草稿模型 <code>whisper-base</code>，在用户本机 Mac 上首次开启「边说边出字」时下载（走模型页的下载与校验流程），主模型仍负责松手终态。</li>
+<li><strong>默认参数</strong>：回看 <code>stream_lookback_ms=8000</code>、改字确认 <code>stream_revision_confirm=2</code> 确认采用。</li>
+<li><strong>取消</strong>：原则是尽量减少用户主动触发，不新增专用取消键（Esc 方案暂缓）。完整取消交互仍待定。里程碑 1 只实现下面前三条里的自动丢弃和 ×；Cmd+Z 沿用目标 App，不另做机制：
+   - 极短按压（如 &lt; 300 ms）且无有效语音 → 自动丢弃，不粘贴；
+   - 按住期间 VAD 全程无语音 → 自动丢弃；
+   - 浮窗上的 × 按钮（浮窗本身可拖动）作为显式兜底；
+   - 已粘贴后用目标 App 自带的 Cmd+Z 撤销，不另做机制。</li>
+<li><strong>点按模式 bug</strong>（热键线程忽略 <code>hold_to_talk=false</code>，松开即结束）：放进里程碑 1 的 M1-1。</li>
+<li><strong>LAN/云流式</strong>：不做 HTTP 短窗伪流式；等服务端提供原生流式接口后再接入。能力协商和回退批量放在 M1-2，不单独做短窗 PR。</li>
+<li><strong>主路径调整</strong>：流式主路径直接使用 sglang-omni（MLX）+ Qwen3-ASR 的原生流式接口；whisper 滚动伪流式保留为备选（sglang-omni 不可用或未安装时使用）。</li>
+<li><strong>排期</strong>：第一批里程碑「sglang-omni 流式听写」= B3（sglang-omni 打包 + Qwen3-ASR-0.6B 可启动 + 预热/whisper 常驻上下文）+ 原生流式 + whisper 伪流式备选 + VAD + 浮窗实时出字 + 修复点按模式与音量事件两个 bug；本文档随第一个 PR 进仓库。第二批：KB 阶段 A、取消交互、0.6B/1.7B 评测。第三批：SQLCipher/置信度加权、断点续传、首次引导。往后：TTS、LAN/云流式。</li>
+</ol><hr /></section><section id="s-prd-0" data-id="prd-0"><div class="crumb">PRD / 概览</div><h1>SmartVoice 边说边出字 · PRD</h1>
+<blockquote>
+<p>状态：已确认（2026-10-21，Payne）。与技术方案冲突时以 <a href="STREAMING_TECH_DESIGN.md">STREAMING_TECH_DESIGN.md</a> §19 的 PR 顺序为准。<br />
+日期：2026-10-21（Asia/Shanghai）<br />
+配套：<a href="STREAMING_TECH_DESIGN.md">STREAMING_TECH_DESIGN.md</a>（技术方案）、<a href="CURRENT_PIPELINE.md">CURRENT_PIPELINE.md</a>（现状）<br />
+文中的延迟数字都是目标，不是实测。<br />
+主路径是 sglang-omni（MLX）+ Qwen3-ASR 原生流式；whisper 滚动伪流式只是备选。</p>
+</blockquote>
+<hr /><hr /></section><section id="s-prd-1" data-id="prd-1"><div class="crumb">PRD / 1. 背景与问题</div><h2>1. 背景与问题</h2>
+<p>现在按住右 Option 说话时，浮窗只有波形和计时；松手后才开始识别，再做词典纠错、润色、粘贴。说得越长，松手后等得越久，用户也不知道「它听对了没有」。</p>
+<p>要解决的：</p>
+<ol>
+<li>说话时看不到字，缺少反馈。</li>
+<li>长句松手后的等待明显。</li>
+<li>专名（如「通富微电」）早期常被听成近音词，用户在过程中就想看到它被纠正。</li>
+</ol>
+<hr /><hr /></section><section id="s-prd-2" data-id="prd-2"><div class="crumb">PRD / 2. 用户故事</div><h2>2. 用户故事</h2>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>作为…</th>
+<th>我希望…</th>
+<th>以便…</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>U1</td>
+<td>写文档的用户</td>
+<td>开口后很快在浮窗看到字</td>
+<td>确认麦克风和识别在工作</td>
+</tr>
+<tr>
+<td>U2</td>
+<td>说长句的用户</td>
+<td>字随说随出、前面的字逐渐稳定</td>
+<td>不用等到松手</td>
+</tr>
+<tr>
+<td>U3</td>
+<td>常说公司名的用户</td>
+<td>前面听错的专名在我说完后文后被自动改对</td>
+<td>不用事后手改</td>
+</tr>
+<tr>
+<td>U4</td>
+<td>在意准确性的用户</td>
+<td>粘贴进去的永远是最终整理好的文本</td>
+<td>不会把半成品打进文档</td>
+</tr>
+<tr>
+<td>U5</td>
+<td>用局域网/云服务的用户</td>
+<td>后端不支持流式时被明确告知，仍能正常听写</td>
+<td>不会以为坏了</td>
+</tr>
+<tr>
+<td>U6</td>
+<td>低配电脑用户</td>
+<td>能关掉边说边出字</td>
+<td>节省算力、风扇不吵</td>
+</tr>
+<tr>
+<td>U7</td>
+<td>说错开头的用户</td>
+<td>点浮窗上的 ×，或只是极短地按了一下 / 没说出声音</td>
+<td>不粘贴、不留历史。不设专用取消键</td>
+</tr>
+</tbody>
+</table>
+<hr /><hr /></section><section id="s-prd-3" data-id="prd-3"><div class="crumb">PRD / 3. 体验走查</div><h2>3. 体验走查</h2>
+<ol>
+<li><strong>按下右 Option</strong>：浮窗（可拖动的悬浮胶囊）出现，显示「聆听中」和「请开始说话…」。右上角有 ×。</li>
+<li><strong>开口</strong>：目标 ≤ 1 秒内出现浅灰色的字（partial）。本机已装好 sglang-omni 时走 Qwen3-ASR；否则走 whisper 备选，并在设置里能看出来。</li>
+<li><strong>继续说</strong>：前面连续两次一致的字变成正常颜色（暂定）；最后几个字仍是灰色，随时变化。</li>
+<li><strong>后文纠正前文</strong>：说完「通付微电发布了…」后，前面的「通付」被替换成「通富微电」，替换处淡入一层浅橙底色，约 300 ms 后消失。</li>
+<li><strong>停顿较久后继续说</strong>：停顿前的内容变得更稳定（只在松手终态时还可能改）。</li>
+<li><strong>松手</strong>：状态变「整理中」，系统对整段重新识别并做词典纠错，浮窗文字更新为最终版本（差异处淡入）。</li>
+<li><strong>润色（如开启）</strong>：状态「正在润色…」。</li>
+<li><strong>完成</strong>：文本粘贴到光标处，浮窗显示「已粘贴」和命中的词条角标，然后收起。</li>
+</ol>
+<hr /><hr /></section><section id="s-prd-4" data-id="prd-4"><div class="crumb">PRD / 4. 浮窗状态与线框</div><h2>4. 浮窗状态与线框</h2>
+<p>浮窗保持现有可拖动胶囊。浅色主题背景 #FFFDF8 / 页面 #FAF6EE，强调色赤陶 #C2410C；深色沿用绿色系。</p>
+<pre><code>① 聆听中
+┌──────────────────────────────────────────────┐
+│ ●  ▁▃▅▂▆▃  0:01   ⠿          聆听中        │
+│ 请开始说话…                                   │  ← 浅灰
+└──────────────────────────────────────────────┘
+
+② partial
+│ ●  ▁▃▅▂▆▃  0:02               识别中        │
+│ 今天通付                                      │  ← 全部浅灰
+
+③ 暂定 + partial
+│ 今天通付 微电发布了                            │  ← 前段正常色，后段浅灰
+
+④ 修订时刻
+│ 今天[通富微电]发布了 三季度                     │  ← [ ] 浅橙底色淡入
+
+⑤ 整理中
+│ ●(琥珀)                          整理中        │
+│ 今天通富微电发布了三季度财报                     │
+
+⑥ 正在润色
+│                                正在润色…       │
+
+⑦ 已粘贴
+│ ●(绿)                           已粘贴         │
+│ 今天通富微电发布了三季度财报。 [通富微电]         │
+
+⑧ 错误 / 降级
+│ 连接失败：连不上「局域网服务」http://192.168.1.20:8000/v1 │
+│ [用本地识别] [重试] [检查设置]   录音已保存        │
+│ 未点「用本地识别」之前，不会改走本地                │
+
+⑨ 当前后端不支持流式（LAN/云，或两个本地引擎都不可用）
+│ ●  ▁▃▅▂▆▃  0:03               录音中        │
+│ 当前后端不支持边说边出字，松开后识别             │
+
+⑩ 已丢弃（×，或极短 / 无语音）
+│ 没有听到声音                                   │
+</code></pre>
+<p>设计稿：</p>
+<p><figure><img src="assets/stream_states.png" alt="流式浮窗三层文本（设计稿）"><figcaption>流式浮窗三层文本（设计稿）</figcaption></figure></p>
+<p><figure><img src="assets/revision_moment.png" alt="修订时刻（设计稿）"><figcaption>修订时刻（设计稿）</figcaption></figure></p>
+<p><figure><img src="assets/fallback_states.png" alt="异常与降级（设计稿）"><figcaption>异常与降级（设计稿）</figcaption></figure></p>
+<hr /><hr /></section><section id="s-prd-5" data-id="prd-5"><div class="crumb">PRD / 5. 修订交互规则</div><h2>5. 修订交互规则</h2>
+<ol>
+<li>只有「暂定」层可以被改；灰色 partial 每次都会换，不算修订。</li>
+<li>同一处修改需要连续 2 次识别结果一致才生效，避免来回跳。</li>
+<li>只改最近约 8 秒内或上一次长停顿之后的内容；更早的内容只在松手整理时可能变化。</li>
+<li>修改处浅橙底色淡入（深色主题为绿色描边），约 300 ms 后恢复，不整行闪烁。</li>
+<li>浮窗里的字只用于看；<strong>粘贴永远用松手后的最终文本</strong>。</li>
+<li>词典在说话中只做「记下可能的专名」，<strong>不会在浮窗里替换文字</strong>（可在高级设置打开「说话中显示高置信专名替换」）。</li>
+<li>用户可在设置关掉「允许后文修订前文」，此时暂定文字只增不改。</li>
+</ol>
+<hr /><hr /></section><section id="s-prd-6" data-id="prd-6"><div class="crumb">PRD / 6. 设置页条目与文案</div><h2>6. 设置页条目与文案</h2>
+<h3>6.1 通用 · 听写</h3>
+<table>
+<thead>
+<tr>
+<th>条目</th>
+<th>控件</th>
+<th>默认</th>
+<th>说明文案</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>边说边出字（实验）</td>
+<td>开关</td>
+<td>开</td>
+<td>说话时在浮窗即时显示识别结果。松开后仍会整段整理再粘贴。</td>
+</tr>
+<tr>
+<td>浮窗显示未确认的字</td>
+<td>开关</td>
+<td>开</td>
+<td>最新几个字会以浅灰色显示，可能随后变化。</td>
+</tr>
+<tr>
+<td>允许后文修订前文</td>
+<td>开关</td>
+<td>开</td>
+<td>说到后面时，前面识别错的词可以被自动改对。</td>
+</tr>
+</tbody>
+</table>
+<h3>6.2 热键</h3>
+<p>不新增「取消听写」热键。点按 / 按住仍用现有的 <code>hold_to_talk</code>：点按模式下按下开始、再按结束，松开不算结束。</p>
+<h3>6.3 模型与后端</h3>
+<table>
+<thead>
+<tr>
+<th>条目</th>
+<th>默认</th>
+<th>文案</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>预热 ASR 模型</td>
+<td>开</td>
+<td>启动后提前加载模型，第一次说话更快。</td>
+</tr>
+<tr>
+<td>边说边出字的引擎</td>
+<td>本机 sglang-omni</td>
+<td>优先用 Qwen3-ASR 原生流式。没装好时改用本地小模型边说边出字。</td>
+</tr>
+<tr>
+<td>实时识别小模型</td>
+<td>whisper-base</td>
+<td>只在上面的备选路径使用。第一次打开边说边出字时下载。松开后仍用主模型定稿。</td>
+</tr>
+<tr>
+<td>润色时机（LLM）</td>
+<td>仅松开后</td>
+<td>选项：仅松开后 / 说话停顿时预览（实验）/ 关闭</td>
+</tr>
+<tr>
+<td>流式能力提示</td>
+<td>—</td>
+<td>「当前后端支持边说边出字」/「当前后端不支持，松开后识别」</td>
+</tr>
+</tbody>
+</table>
+<p>没有「远程服务也边说边出字」。局域网和云在服务端提供原生流式之前，一律松开后识别。</p>
+<h3>6.4 词典</h3>
+<table>
+<thead>
+<tr>
+<th>条目</th>
+<th>默认</th>
+<th>文案</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>说话中识别专名</td>
+<td>自动</td>
+<td>说话时提前记下可能出现的词条，帮助后面识别更准。低配电脑自动关闭。</td>
+</tr>
+</tbody>
+</table>
+<h3>6.5 高级</h3>
+<p>回看时长（默认 8 秒）、修订确认次数（2）、识别步长（400 ms）、识别窗口（1200 ms）、最短语音（280 ms）、语音检测灵敏度、说话中显示高置信专名替换（关）。每项附「恢复默认」。</p>
+<hr /><hr /></section><section id="s-prd-7" data-id="prd-7"><div class="crumb">PRD / 7. 边界情况</div><h2>7. 边界情况</h2>
+<table>
+<thead>
+<tr>
+<th>场景</th>
+<th>期望行为</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>极短按（&lt; 300 ms 且无有效语音）</td>
+<td>不出字；松手后不粘贴、不写历史；浮窗提示「没有听到声音」并收起</td>
+</tr>
+<tr>
+<td>全程没有检测到语音</td>
+<td>同上面，不粘贴、不写历史</td>
+</tr>
+<tr>
+<td>点浮窗 ×</td>
+<td>立即停止，不写历史，不粘贴</td>
+</tr>
+<tr>
+<td>长时间静音</td>
+<td>不发起识别（省电）；浮窗保持「聆听中」；超过 5 分钟提示并自动结束</td>
+</tr>
+<tr>
+<td>后端不可达</td>
+<td>浮窗警告（服务名 + 地址 + 原因）；降级本地识别必须用户点确认；录音保存。不静默改走本地流式</td>
+</tr>
+<tr>
+<td>后端不支持流式</td>
+<td>浮窗提示一次；松开后整段识别，和现在一样</td>
+</tr>
+<tr>
+<td>低配电脑（whisper 备选）</td>
+<td>自动拉长识别间隔；仍跟不上则本次停止实时出字并提示；可在设置关闭</td>
+</tr>
+<tr>
+<td>说话中切换后端/模型</td>
+<td>本次会话不受影响，新设置下次生效</td>
+</tr>
+<tr>
+<td>密码框</td>
+<td>不检索、不粘贴（同现在）；浮窗仍可显示文字？→ 默认不显示，见开放问题</td>
+</tr>
+<tr>
+<td>浮窗被关闭（overlay_enabled=关）</td>
+<td>仍在后台流式（用于热词）或直接批量？→ 默认批量，省算力</td>
+</tr>
+<tr>
+<td>模型未下载</td>
+<td>同现在的下载流程；下载完成前不流式</td>
+</tr>
+</tbody>
+</table>
+<hr /><hr /></section><section id="s-prd-8" data-id="prd-8"><div class="crumb">PRD / 8. 指标</div><h2>8. 指标</h2>
+<p>只在本地统计，不上传（无遥测）。</p>
+<table>
+<thead>
+<tr>
+<th>指标</th>
+<th>定义</th>
+<th>目标</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>首字延迟</td>
+<td>检测到语音 → 第一条 partial</td>
+<td>≤ 1.0 s（目标）</td>
+</tr>
+<tr>
+<td>松手到粘贴</td>
+<td>Release → inject 完成</td>
+<td>≤ 批量 × 1.2（目标）</td>
+</tr>
+<tr>
+<td>修订次数/分钟</td>
+<td>暂定层被改次数</td>
+<td>观察项，过高说明抖动</td>
+</tr>
+<tr>
+<td>终态差异率</td>
+<td>浮窗最后显示与终态的差异字数/总字数</td>
+<td>观察项</td>
+</tr>
+<tr>
+<td>流式回退率</td>
+<td>因不支持/网络/性能回退的会话比例</td>
+<td>观察项</td>
+</tr>
+<tr>
+<td>丢弃率</td>
+<td>× 或自动丢弃的会话比例</td>
+<td>观察项</td>
+</tr>
+</tbody>
+</table>
+<hr /><hr /></section><section id="s-prd-9" data-id="prd-9"><div class="crumb">PRD / 9. 分切片验收</div><h2>9. 分切片验收</h2>
+<p>顺序和范围以技术方案 §19 为准。里程碑 1 对用户可见的变化落在最后几刀，前面几刀主要是接口和音频基础。</p>
+<table>
+<thead>
+<tr>
+<th>PR</th>
+<th>用户可见变化</th>
+<th>验收标准</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>M1-1 基础</td>
+<td>点按模式松开不再立刻结束。录音时浮窗波形跟着音量走。极短或无语音的一次按下不会粘贴</td>
+<td>热键单测；电平事件在录音中发出；无语音不写历史</td>
+</tr>
+<tr>
+<td>M1-2 开关与回退</td>
+<td>设置里可以关掉边说边出字。不支持流式的后端有一句提示</td>
+<td>关掉之后和现在一样；LAN/云不可达仍要确认才用本地</td>
+</tr>
+<tr>
+<td>M1-3 到 M1-5</td>
+<td>还没装 sglang-omni 时，本机 whisper 也能边说边出字</td>
+<td>首字延迟记一笔实测；关开关恢复批量</td>
+</tr>
+<tr>
+<td>M1-6 到 M1-7</td>
+<td>装好 sglang-omni 后改走 Qwen3-ASR，出字不必再跑 whisper 小窗</td>
+<td>协议契约测试通过；起不来时有警告，并落到备选或批量</td>
+</tr>
+<tr>
+<td>M1-8 浮窗</td>
+<td>三层文字、修订淡入、可拖动、×。浅色暖色，深色仍是绿色</td>
+<td>「通付→通富微电」有录屏；粘贴质量不低于现在</td>
+</tr>
+<tr>
+<td>第二批 词典阶段 A</td>
+<td>专名在后面更容易听对</td>
+<td>浮窗不因词典改字；可关</td>
+</tr>
+<tr>
+<td>再往后</td>
+<td>停顿时的润色预览</td>
+<td>默认关；不影响最终粘贴</td>
+</tr>
+</tbody>
+</table>
+<hr /><hr /></section><section id="s-prd-10" data-id="prd-10"><div class="crumb">PRD / 10. 不在本期</div><h2>10. 不在本期</h2>
+<ul>
+<li>把未定稿的字直接打进目标输入框。</li>
+<li>每次刷新都调用 LLM 润色。</li>
+<li>局域网 / 云的 HTTP 短窗，或把云端实时通道当作默认。</li>
+<li>专用取消键（Esc）。</li>
+<li>正式 VAD 模型。本里程碑用能量门。</li>
+<li>截图/屏幕上下文。</li>
+</ul>
+<hr /><hr /></section><section id="s-prd-11" data-id="prd-11"><div class="crumb">PRD / 11. 已决与仍开放</div><h2>11. 已决与仍开放</h2>
+<p>已决：草稿模型用 <code>whisper-base</code> 并在首次开启时下载；回看 8 秒、确认 2 次；不设取消键，里程碑 1 做自动丢弃和浮窗 ×；点按模式在 M1-1 修；主路径是 sglang-omni 原生流式，whisper 是备选；不做 HTTP 短窗。</p>
+<p>仍开放：取消交互还要不要别的入口；密码框是否显示实时文字（M1-8 默认不显示）；关掉浮窗后是否后台流式（默认不流式）。首字 1 秒仍是目标，用 Payne 的 Mac 实测后再改数字。</p>
+<hr /><hr /></section><section id="s-prd-12" data-id="prd-12"><div class="crumb">PRD / 附录：决策记录（2026-10-21，Payne）</div><h2>附录：决策记录（2026-10-21，Payne）</h2>
+<p>正文已经按这些决议改过。旧切片号 S1–S5 不再使用，实现顺序见技术方案 §19。</p>
+<ol>
+<li><strong>草稿模型</strong>：允许额外下载。默认草稿模型 <code>whisper-base</code>，在用户本机 Mac 上首次开启「边说边出字」时下载（走模型页的下载与校验流程），主模型仍负责松手终态。</li>
+<li><strong>默认参数</strong>：回看 <code>stream_lookback_ms=8000</code>、改字确认 <code>stream_revision_confirm=2</code> 确认采用。</li>
+<li><strong>取消</strong>：原则是尽量减少用户主动触发，不新增专用取消键（Esc 方案暂缓）。完整取消交互仍待定。里程碑 1 只实现自动丢弃和浮窗 ×：
+   - 极短按压（如 &lt; 300 ms）且无有效语音 → 自动丢弃，不粘贴；
+   - 按住期间 VAD 全程无语音 → 自动丢弃；
+   - 浮窗上的 × 按钮（浮窗本身可拖动）作为显式兜底；
+   - 已粘贴后用目标 App 自带的 Cmd+Z 撤销，不另做机制。</li>
+<li><strong>点按模式 bug</strong>（热键线程忽略 <code>hold_to_talk=false</code>，松开即结束）：放进里程碑 1 的 M1-1。</li>
+<li><strong>LAN/云流式</strong>：不做 HTTP 短窗伪流式；等服务端提供原生流式接口后再接入。能力协商和回退批量放在 M1-2。</li>
+<li><strong>主路径调整</strong>：流式主路径直接使用 sglang-omni（MLX）+ Qwen3-ASR 的原生流式接口；whisper 滚动伪流式保留为备选（sglang-omni 不可用或未安装时使用）。</li>
+<li><strong>排期</strong>：第一批里程碑「sglang-omni 流式听写」= B3（sglang-omni 打包 + Qwen3-ASR-0.6B 可启动 + 预热/whisper 常驻上下文）+ 原生流式 + whisper 伪流式备选 + VAD + 浮窗实时出字 + 修复点按模式与音量事件两个 bug；本文档随第一个 PR 进仓库。第二批：KB 阶段 A、取消交互、0.6B/1.7B 评测。第三批：SQLCipher/置信度加权、断点续传、首次引导。往后：TTS、LAN/云流式。</li>
+</ol></section><div class="pager"><a href="#" id="prev">← 上一节</a><a href="#" id="next">下一节 →</a></div></main></div>
+<script type="module">
+const ids=[...document.querySelectorAll('section')].map(s=>s.dataset.id);
+let mm=null;try{mm=(await import('https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.esm.min.mjs')).default;mm.initialize({startOnLoad:false,theme:'base',themeVariables:{primaryColor:'#FBE7D6',primaryBorderColor:'#C2410C',lineColor:'#8C8173',fontFamily:'PingFang SC, Noto Sans CJK SC'}});}catch(e){document.querySelectorAll('.mm details').forEach(d=>d.open=true);}
+async function show(id){if(!ids.includes(id))id=ids[0];document.querySelectorAll('section').forEach(s=>s.classList.toggle('on',s.dataset.id===id));
+document.querySelectorAll('.side a').forEach(a=>a.classList.toggle('on',a.dataset.id===id));document.getElementById('main').scrollTop=0;
+const sec=document.getElementById('s-'+id);if(mm){const n=[...sec.querySelectorAll('.mermaid:not([data-processed])')];if(n.length){try{await mm.run({nodes:n})}catch(e){sec.querySelectorAll('.mm details').forEach(d=>d.open=true)}}}
+const i=ids.indexOf(id);document.getElementById('prev').href='#'+(ids[i-1]||id);document.getElementById('next').href='#'+(ids[i+1]||id);}
+window.addEventListener('hashchange',()=>show(location.hash.slice(1)));
+document.addEventListener('keydown',e=>{if(e.target.closest('input,textarea'))return;const i=ids.indexOf(location.hash.slice(1)||ids[0]);
+if(e.key==='j'||e.key==='ArrowDown'){location.hash=ids[Math.min(i+1,ids.length-1)];e.preventDefault()}if(e.key==='k'||e.key==='ArrowUp'){location.hash=ids[Math.max(i-1,0)];e.preventDefault()}});
+show(location.hash.slice(1));
+</script></body></html>

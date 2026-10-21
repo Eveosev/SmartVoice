@@ -40,10 +40,11 @@
 5. 复用已有离线模型（M1 的模型路径解析顺序），不重复下载。
 
 **非目标（本期不做）**
-- 流式边说边出字（M5；本文只预留 `stream` 能力位与接口）。
 - 我们自己托管云服务；云端只接用户自填的 OpenAI 兼容接口。
 - 在 SmartVoice 内部署/运维 3090 服务器（只提供部署说明和连接测试）。
 - Windows/Linux 的 MLX（MLX 仅 Apple Silicon）。
+
+流式边说边出字不再标成 M5 或非目标。规格在 [streaming/STREAMING_TECH_DESIGN.md](streaming/STREAMING_TECH_DESIGN.md)：主路径是本文 §3.1 的 sglang-omni 原生 MLX 运行上的 Qwen3-ASR 实时接口；whisper 滚动伪流式是备选。局域网和云在服务端提供原生流式之前保持批量，**不做** HTTP 短窗上传。`stream` 能力位改成 `None` / `Rolling` / `Native`，不再是「留给 M5 的布尔值」。用户自填 `api_url` 不可达时的警告和确认降级仍按本文 §4.4，不因流式而静默切换。
 
 ---
 
@@ -117,7 +118,7 @@ flowchart LR
 pub trait AsrBackend: Send + Sync {
     fn id(&self) -> &BackendId;
     fn kind(&self) -> BackendKind;
-    fn capabilities(&self) -> AsrCaps;            // hotwords, prompt, languages, stream(预留)
+    fn capabilities(&self) -> AsrCaps;            // hotwords, prompt, languages, stream: None|Rolling|Native
     async fn health(&self) -> BackendHealth;       // 映射为统一状态
     async fn prepare(&self, opts: PrepareOpts) -> Result<(), BackendError>; // 加载/预热
     async fn transcribe(&self, req: AsrRequest) -> Result<AsrResult, BackendError>;
@@ -808,6 +809,8 @@ pub struct PendingAudio { pub id: Uuid, pub created_at: DateTime<Utc>, pub path:
 | B7 | 3090 部署说明（SGLang/vLLM 启动命令、Qwen3-ASR、润色 LLM）和连接测试实测 | `docs/LAN_SERVER.md` | PR #11 |
 
 顺序理由：B1 不改变行为，可以先合并；B2+B3 合并后就能用 3090；B4 依赖 Mac 实测，放在后面。PR #4 的 polish 设置在 B1 并入 `llm_*`。
+
+边说边出字不另起 B 编号。它使用 B4 的 sglang-omni sidecar，PR 顺序写在 [streaming/STREAMING_TECH_DESIGN.md](streaming/STREAMING_TECH_DESIGN.md) §19。那一组改动不把流式重新标成 M5。
 
 ---
 

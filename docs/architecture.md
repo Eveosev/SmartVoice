@@ -28,7 +28,7 @@ Rust 侧按 crate 拆分，全部在同一进程（后续 sidecar 仅用于常�
 |---|---|---|
 | `smartvoice-audio` | 16 kHz 单声道 PCM、VAD | M1 |
 | `smartvoice-hotkey` | 全局热键；Linux evdev；macOS CGEventTap（keycode only） | M1 |
-| `smartvoice-asr` | ASR trait：whisper.cpp / SenseVoice / OmniServer | M1 / M5 |
+| `smartvoice-asr` | ASR trait：whisper.cpp；流式主路径是 sglang-omni MLX 上的 Qwen3-ASR | M1，流式见下文 |
 | `smartvoice-llm` | OpenAI 兼容 + Ollama；自写 prompt | M2 / M3 |
 | `smartvoice-kb` | 实体卡片、匹配、两阶段检索、自动学习 | M2 |
 | `smartvoice-storage` | SQLCipher、迁移 | M0–M2 |
@@ -59,6 +59,14 @@ Rust 侧按 crate 拆分，全部在同一进程（后续 sidecar 仅用于常�
 - 密码框不采集、不插入。
 - 首次下载模型、检查更新、用户自带云端 API Key 是仅有的可选联网点。
 
+## 边说边出字
+
+流式听写已经立项，不再放在「M5 / 非目标」里。方案、PRD、现状摸底和设计稿在 [streaming/STREAMING_TECH_DESIGN.md](streaming/STREAMING_TECH_DESIGN.md)、[streaming/STREAMING_PRD.md](streaming/STREAMING_PRD.md)、[streaming/CURRENT_PIPELINE.md](streaming/CURRENT_PIPELINE.md)。浏览器目录是 [streaming/index.html](streaming/index.html)。
+
+主路径是本机 sglang-omni（MLX）+ Qwen3-ASR 的原生流式接口。whisper 滚动伪流式只在 sglang-omni 不可用时使用。局域网和云不做 HTTP 短窗，等服务端有原生流式再接。用户自填的 `api_url` 不可达时警告，降级必须确认。每个开关都能在设置里关掉。浮窗保持可拖动；浅色用暖色，深色沿用绿色。
+
+知识库两阶段里的「说话中只召回、不改字」仍是目标，排在流式里程碑 1 之后。
+
 ## 当前状态
 
-**M0 + M1：** Tauri 2 主窗口 / 录音悬浮条 / 托盘已接通。听写路径为本地 16 kHz PCM → whisper.cpp（`whisper-rs`）→ 剪贴板 + 模拟粘贴 → SQLite `history`。模型按 `models/manifest.toml` 首次下载并用官方 SHA-1 校验。默认模型 `whisper-base`。无遥测；除模型下载外不发起网络请求。LLM 润色、知识库、IBus 直接插入仍为后续里程碑。
+**M0 + M1：** Tauri 2 主窗口 / 录音悬浮条 / 托盘已接通。听写路径为本地 16 kHz PCM → whisper.cpp（`whisper-rs`）→ 剪贴板 + 模拟粘贴 → SQLite `history`。模型按 `models/manifest.toml` 首次下载并用官方 SHA-1 校验。默认模型 `whisper-base`。无遥测；除模型下载外不发起网络请求。LLM 润色、知识库、IBus 直接插入仍为后续里程碑。边说边出字的代码按技术方案 §19 逐个 PR 进入，合入之前运行时仍是上面的批量路径。
