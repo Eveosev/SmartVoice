@@ -12,9 +12,8 @@ pub struct AsrCaps {
     pub hotwords: bool,
     pub prompt: bool,
     pub languages: Vec<String>,
-    /// `None` until a streaming adapter exists. Whisper reports `Rolling`
-    /// only after `RollingWhisperStream` (M1-5). The MLX sidecar reports
-    /// `Native` once it can speak `/v1/realtime`.
+    /// Whisper reports `Rolling` (M1-5). The MLX sidecar reports `Native`
+    /// once it can speak `/v1/realtime` (M1-7).
     pub stream: StreamCap,
 }
 
@@ -68,13 +67,25 @@ pub trait AsrBackend: Send + Sync {
     fn set_session_live(&self, live: bool) {
         let _ = live;
     }
-    /// Default is batch-only. M1-5 and M1-7 override this.
+    /// Default is batch-only. Whisper overrides this for Rolling.
     fn open_stream(
         &self,
         cfg: crate::stream::StreamConfig,
     ) -> Result<Box<dyn crate::stream::AsrStream>, BackendError> {
         let _ = cfg;
         Err(BackendError::unsupported("边说边出字"))
+    }
+    /// `share_resident` reuses this process's whisper context when the path matches.
+    /// A different draft file loads its own context and does not retarget the resident one.
+    fn open_stream_at(
+        &self,
+        path: &std::path::Path,
+        model_name: &str,
+        cfg: crate::stream::StreamConfig,
+        share_resident: bool,
+    ) -> Result<Box<dyn crate::stream::AsrStream>, BackendError> {
+        let _ = (path, model_name, share_resident);
+        self.open_stream(cfg)
     }
 }
 

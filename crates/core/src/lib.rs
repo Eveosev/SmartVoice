@@ -9,6 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 mod align;
 mod catalog;
+mod rolling;
 mod stream;
 
 pub use catalog::{
@@ -18,13 +19,14 @@ pub use catalog::{
 
 use serde::{Deserialize, Serialize};
 use smartvoice_asr::{
-    build_initial_prompt, default_models_dir, listed_asr_models, resolve_language_hint, status_for,
-    AsrBackend, AsrRequest, ModelSearch, ModelSpec, ModelStatus, ScriptedBackend,
+    build_initial_prompt, default_models_dir, listed_asr_models, looks_like_whisper_model,
+    resolve_language_hint, status_for, AsrBackend, AsrRequest, ModelSearch, ModelSpec, ModelStatus,
+    ScriptedBackend,
 };
 use smartvoice_audio::{list_input_devices, AudioCapture, AudioChunk, AudioDeviceInfo};
 use smartvoice_backend::{
-    ggml_present, selected_stream_cap, session_stream_choice, BackendProfile, DictateReport,
-    OsSecretStore, SecretStore, ASR_KEY_ACCOUNT, LLM_KEY_ACCOUNT,
+    first_present_ggml, ggml_present, selected_stream_cap, session_stream_choice, BackendProfile,
+    DictateReport, OsSecretStore, SecretStore, StreamConfig, ASR_KEY_ACCOUNT, LLM_KEY_ACCOUNT,
 };
 use smartvoice_hotkey::{HotkeyWatcher, KeyBinding};
 use smartvoice_inject::{default_injector, FocusKind, Injector};
@@ -38,6 +40,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 pub use align::{tokenize, Revision, StableAligner, TextLayers, Unit};
+pub use rolling::PartialEvent;
 pub use smartvoice_backend::{
     detect_hardware, host_info, BackendKind, BackendManager, BackendState, BackendStatus,
     FallbackDecideReport, FallbackDecision, FallbackPolicy, HardwareInfo, HostInfo, Role,
@@ -145,6 +148,7 @@ pub struct Engine {
     session_polish: bool,
     session_notice: Option<&'static str>,
     session: Option<StreamSession>,
+    rolling: Option<rolling::RollingHandle>,
     /// Settings changed while a press was live. Applied after the press ends.
     profile_dirty: bool,
     /// Last request passed to ASR. Read by tests; also useful when tracing a session.
@@ -202,6 +206,7 @@ impl Engine {
             session_polish: false,
             session_notice: None,
             session: None,
+            rolling: None,
             profile_dirty: false,
             last_asr: None,
             backends,
@@ -230,6 +235,14 @@ impl Engine {
     /// Latest microphone level while a capture is running, else `0.0`.
     pub fn audio_level(&self) -> f32 {
         self.capture.level()
+    }
+
+    /// Partial / tentative / revision events queued by the rolling feeder.
+    pub fn take_partials(&self) -> Vec<PartialEvent> {
+        self.rolling
+            .as_ref()
+            .map(|rolling| rolling.take_events())
+            .unwrap_or_default()
     }
 
     pub fn hotkey_binding(&self) -> KeyBinding {
@@ -468,6 +481,10 @@ impl Engine {
         self.flush_deferred_profile();
         // Overlap model load with the press. The call returns as soon as the thread starts.
         self.kick_asr_warmup();
+        self.capture.set_vad(
+            self.settings.vad_margin_db,
+            self.settings.stream_min_speech_ms,
+        );
         self.capture
             .start_on(self.settings.mic_device_id.as_deref())?;
         // Hotword selection stays on the dictation worker, never on the hotkey tap thread.
@@ -480,6 +497,7 @@ impl Engine {
             }
         };
         self.arm_session();
+        self.start_rolling();
         self.phase = DictationPhase::Recording;
         Ok(())
     }
@@ -488,6 +506,7 @@ impl Engine {
         &mut self,
         on_download: impl FnMut(u64, Option<u64>),
     ) -> Result<DictationOutcome, CoreError> {
+        let rolling_report = self.stop_rolling();
         if !matches!(self.phase, DictationPhase::Recording) {
             if self.capture.is_running() {
                 let _ = self.capture.stop();
@@ -496,6 +515,9 @@ impl Engine {
         }
         let stopped = self.capture.stop_detailed()?;
         if stream::discard_reason(stopped.duration_ms, stopped.saw_speech).is_some() {
+            if let Some(report) = rolling_report.as_ref() {
+                rolling::log_stream_vs_final(report, "");
+            }
             self.finish_session();
             return Ok(DictationOutcome {
                 record: HistoryRecord {
@@ -515,6 +537,9 @@ impl Engine {
         let chunk = stopped.chunk;
         self.phase = DictationPhase::Transcribing;
         let outcome = self.transcribe_chunk(chunk, on_download);
+        if let (Some(report), Ok(out)) = (rolling_report.as_ref(), outcome.as_ref()) {
+            rolling::log_stream_vs_final(report, &out.record.transcript);
+        }
         self.finish_session();
         outcome
     }
@@ -663,6 +688,71 @@ impl Engine {
         self.session = Some(session);
         self.session_live = true;
         self.backends.set_dictation_live(true);
+    }
+
+    /// Draft worker for Rolling. Scripted presses and non-ggml files stay on the final pass only.
+    fn start_rolling(&mut self) {
+        let rolling = self
+            .session
+            .as_ref()
+            .is_some_and(|session| session.mode() == StreamMode::Rolling);
+        if !rolling || self.scripted.is_some() {
+            return;
+        }
+        let search = self.model_search();
+        let Some(pick) = rolling::pick_draft_model(
+            &self.settings.stream_draft_model,
+            &self.session_model_id,
+            &search,
+        ) else {
+            return;
+        };
+        if pick.used_main && self.session_notice.is_none() {
+            self.session_notice = Some(rolling::DRAFT_MAIN_NOTICE);
+        }
+        let main_path = first_present_ggml(&self.session_model_id, &search)
+            .filter(|path| looks_like_whisper_model(path));
+        let share = main_path.as_ref() == Some(&pick.path);
+        let cfg = StreamConfig {
+            language: resolve_language_hint(self.settings.language.as_deref()),
+            hotwords: self.session_hotwords.surfaces.clone(),
+            prompt_suffix: self.session_hotwords.prompt_suffix.clone(),
+            hop_ms: self.settings.stream_hop_ms.max(1),
+            window_ms: self.settings.stream_window_ms.max(1),
+            lookback_ms: self.settings.stream_lookback_ms,
+            min_speech_ms: self.settings.stream_min_speech_ms,
+        };
+        let stream = match self
+            .backends
+            .open_rolling(&pick.path, &pick.model_name, cfg, share)
+        {
+            Ok(stream) => stream,
+            Err(err) => {
+                eprintln!("smartvoice: rolling not started ({err})");
+                return;
+            }
+        };
+        let prompt = build_initial_prompt(
+            self.settings.language.as_deref(),
+            &self.session_hotwords.prompt_suffix,
+        )
+        .unwrap_or_default();
+        let confirm = u8::try_from(self.settings.stream_revision_confirm).unwrap_or(u8::MAX);
+        self.rolling = Some(rolling::spawn_rolling(rolling::RollingLaunch {
+            view: self.capture.view(),
+            stream,
+            prompt,
+            confirm,
+            lookback_ms: u64::from(self.settings.stream_lookback_ms),
+            revision_enabled: self.settings.stream_revision_enabled,
+            session_id: Uuid::new_v4().to_string(),
+        }));
+    }
+
+    fn stop_rolling(&mut self) -> Option<rolling::RollingReport> {
+        let mut handle = self.rolling.take()?;
+        handle.join();
+        Some(handle.report())
     }
 
     fn finish_session(&mut self) {

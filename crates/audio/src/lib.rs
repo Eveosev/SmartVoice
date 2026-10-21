@@ -5,6 +5,7 @@
 
 mod pcm;
 
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -197,6 +198,26 @@ struct CapturePipe {
     pending: Vec<i16>,
     framed: usize,
     saw_speech: bool,
+    events: VecDeque<VadEvent>,
+    /// Samples already handed to [`CaptureView::poll_delta`].
+    polled: usize,
+}
+
+/// One non-blocking read of audio that arrived since the previous poll.
+#[derive(Debug, Clone)]
+pub struct CaptureDelta {
+    pub pcm: Vec<i16>,
+    pub t0_ms: u64,
+    pub events: Vec<VadEvent>,
+    pub len_ms: u64,
+    pub saw_speech: bool,
+}
+
+/// Shared view of a capture. The feeder thread uses this so it never holds the engine lock.
+#[derive(Clone)]
+pub struct CaptureView {
+    running: Arc<AtomicBool>,
+    pipe: Arc<Mutex<CapturePipe>>,
 }
 
 /// What [`AudioCapture::stop_detailed`] returns. The chunk is already 16 kHz.
@@ -214,6 +235,8 @@ pub struct AudioCapture {
     pipe: Arc<Mutex<CapturePipe>>,
     level_bits: Arc<AtomicU32>,
     stream: StreamSlot,
+    vad_margin_db: f32,
+    vad_min_speech_ms: u32,
 }
 
 impl Default for AudioCapture {
@@ -240,7 +263,47 @@ impl AudioCapture {
             ))),
             level_bits: Arc::new(AtomicU32::new(0)),
             stream: StreamSlot(None),
+            vad_margin_db: 9.0,
+            vad_min_speech_ms: 280,
         }
+    }
+
+    /// Energy gate used by the next `start_on`. Short and long pauses stay 450 / 1200.
+    pub fn set_vad(&mut self, margin_db: f32, min_speech_ms: u32) {
+        self.vad_margin_db = margin_db;
+        self.vad_min_speech_ms = min_speech_ms.max(1);
+        if self.is_running() {
+            return;
+        }
+        if let Ok(mut pipe) = self.pipe.lock() {
+            *pipe = idle_pipe_with(
+                TARGET_SAMPLE_RATE_HZ,
+                TARGET_CHANNELS,
+                self.vad_margin_db,
+                self.vad_min_speech_ms,
+            );
+        }
+    }
+
+    pub fn view(&self) -> CaptureView {
+        CaptureView {
+            running: Arc::clone(&self.running),
+            pipe: Arc::clone(&self.pipe),
+        }
+    }
+
+    /// Push 16 kHz mono samples without opening a device. Tests use this to trip the gate.
+    #[doc(hidden)]
+    pub fn inject_16k_for_test(&self, pcm: &[i16]) {
+        let Ok(mut pipe) = self.pipe.lock() else {
+            return;
+        };
+        consume_pcm(&mut pipe, &self.level_bits, pcm);
+    }
+
+    #[doc(hidden)]
+    pub fn set_running_for_test(&self, on: bool) {
+        self.running.store(on, Ordering::Relaxed);
     }
 
     /// Latest 30 Hz-friendly level in `0.0..=1.0`. Lock-free for the HUD thread.
@@ -258,7 +321,7 @@ impl AudioCapture {
             .pipe
             .lock()
             .map_err(|e| AudioError::Capture(e.to_string()))? =
-            idle_pipe(TARGET_SAMPLE_RATE_HZ, TARGET_CHANNELS);
+            self.fresh_pipe(TARGET_SAMPLE_RATE_HZ, TARGET_CHANNELS);
         self.level_bits.store(0, Ordering::Relaxed);
 
         let host = cpal::default_host();
@@ -279,7 +342,8 @@ impl AudioCapture {
         *self
             .pipe
             .lock()
-            .map_err(|e| AudioError::Capture(e.to_string()))? = idle_pipe(sample_rate, channels);
+            .map_err(|e| AudioError::Capture(e.to_string()))? =
+            self.fresh_pipe(sample_rate, channels);
 
         let pipe = Arc::clone(&self.pipe);
         let running = Arc::clone(&self.running);
@@ -374,7 +438,7 @@ impl AudioCapture {
                 pcm,
             },
         };
-        *pipe = idle_pipe(TARGET_SAMPLE_RATE_HZ, TARGET_CHANNELS);
+        *pipe = self.fresh_pipe(TARGET_SAMPLE_RATE_HZ, TARGET_CHANNELS);
         self.level_bits.store(0, Ordering::Relaxed);
         if stopped.truncated {
             eprintln!("smartvoice-audio: session PCM truncated at 300s");
@@ -389,16 +453,63 @@ impl AudioCapture {
     fn stop_stream(&mut self) {
         self.stream = StreamSlot(None);
     }
+
+    fn fresh_pipe(&self, from_hz: u32, channels: u16) -> CapturePipe {
+        idle_pipe_with(
+            from_hz,
+            channels,
+            self.vad_margin_db,
+            self.vad_min_speech_ms,
+        )
+    }
+}
+
+impl CaptureView {
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::Relaxed)
+    }
+
+    /// Copy new samples and drain VAD events. The lock is not held across decode.
+    pub fn poll_delta(&self) -> CaptureDelta {
+        let Ok(mut pipe) = self.pipe.lock() else {
+            return CaptureDelta {
+                pcm: Vec::new(),
+                t0_ms: 0,
+                events: Vec::new(),
+                len_ms: 0,
+                saw_speech: false,
+            };
+        };
+        let len = pipe.ring.all().len();
+        let start = pipe.polled.min(len);
+        let pcm = pipe.ring.all()[start..].to_vec();
+        let t0_ms = start as u64 * 1000 / TARGET_SAMPLE_RATE_HZ as u64;
+        pipe.polled = len;
+        let events = pipe.events.drain(..).collect();
+        CaptureDelta {
+            pcm,
+            t0_ms,
+            events,
+            len_ms: pipe.ring.len_ms(),
+            saw_speech: pipe.saw_speech,
+        }
+    }
 }
 
 fn idle_pipe(from_hz: u32, channels: u16) -> CapturePipe {
+    idle_pipe_with(from_hz, channels, 9.0, 280)
+}
+
+fn idle_pipe_with(from_hz: u32, channels: u16, margin_db: f32, min_speech_ms: u32) -> CapturePipe {
     CapturePipe {
         resampler: IncrementalResampler::new(from_hz, channels),
         ring: PcmRing::new(300),
-        gate: EnergyGate::default(),
+        gate: EnergyGate::new(margin_db, min_speech_ms, 450, 1_200),
         pending: Vec::new(),
         framed: 0,
         saw_speech: false,
+        events: VecDeque::new(),
+        polled: 0,
     }
 }
 
@@ -415,11 +526,15 @@ fn push_f32(
         return;
     };
     let pcm = pipe.resampler.push(samples);
+    consume_pcm(&mut pipe, level_bits, &pcm);
+}
+
+fn consume_pcm(pipe: &mut CapturePipe, level_bits: &AtomicU32, pcm: &[i16]) {
     if pcm.is_empty() {
         return;
     }
-    pipe.ring.push(&pcm);
-    pipe.pending.extend_from_slice(&pcm);
+    pipe.ring.push(pcm);
+    pipe.pending.extend_from_slice(pcm);
     while pipe.pending.len() >= FRAME_SAMPLES {
         let frame_pcm: Vec<i16> = pipe.pending.drain(..FRAME_SAMPLES).collect();
         let t0_ms = pipe.framed as u64 * 1000 / TARGET_SAMPLE_RATE_HZ as u64;
@@ -428,8 +543,11 @@ fn push_f32(
             t0_ms,
             pcm: frame_pcm,
         };
-        if let Some(VadEvent::SpeechStart { .. }) = pipe.gate.push(&frame) {
-            pipe.saw_speech = true;
+        if let Some(event) = pipe.gate.push(&frame) {
+            if matches!(event, VadEvent::SpeechStart { .. }) {
+                pipe.saw_speech = true;
+            }
+            pipe.events.push_back(event);
         }
         level_bits.store(pipe.gate.level().to_bits(), Ordering::Relaxed);
     }
@@ -510,6 +628,31 @@ mod tests {
         assert!(pipe.saw_speech);
         let level = f32::from_bits(level_bits.load(Ordering::Relaxed));
         assert!(level > 0.5, "level {level}");
+    }
+
+    #[test]
+    fn inject_and_poll_delta_reports_speech() {
+        let cap = AudioCapture::new();
+        let tone: Vec<i16> = (0..16_000)
+            .map(|i| {
+                let s = (i as f32 * 220.0 * std::f32::consts::TAU / 16_000.0).sin() * 0.3;
+                (s.clamp(-1.0, 1.0) * 32767.0) as i16
+            })
+            .collect();
+        cap.inject_16k_for_test(&tone);
+        let view = cap.view();
+        let delta = view.poll_delta();
+        assert!(delta.saw_speech);
+        assert!(delta
+            .events
+            .iter()
+            .any(|event| matches!(event, VadEvent::SpeechStart { .. })));
+        assert_eq!(delta.pcm.len(), 16_000);
+        assert_eq!(delta.t0_ms, 0);
+        assert_eq!(delta.len_ms, 1_000);
+        let again = view.poll_delta();
+        assert!(again.pcm.is_empty());
+        assert!(again.events.is_empty());
     }
 
     #[test]

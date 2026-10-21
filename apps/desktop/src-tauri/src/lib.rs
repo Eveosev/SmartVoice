@@ -156,8 +156,12 @@ fn spawn_level_pump(app: &AppHandle) {
                 break;
             }
             let level = engine.audio_level();
+            let partials = engine.take_partials();
             drop(engine);
             let _ = app.emit("audio://level", level);
+            for partial in partials {
+                let _ = app.emit("dictation-partial", partial);
+            }
         })
         .expect("level pump");
 }

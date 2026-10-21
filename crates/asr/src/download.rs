@@ -564,6 +564,18 @@ mod tests {
     }
 
     #[test]
+    fn whisper_base_catalog_lands_in_its_folder() {
+        let spec = crate::manifest::find_model("whisper-base").unwrap();
+        let dest = model_path(&spec, Path::new("/models"));
+        assert_eq!(dest, PathBuf::from("/models/whisper-base/ggml-base.bin"));
+        assert_eq!(
+            spec.url.as_deref(),
+            Some("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin")
+        );
+        assert_eq!(spec.dir.as_deref(), Some("whisper-base"));
+    }
+
+    #[test]
     fn skips_bad_sha1() {
         let root = scratch();
         let platform = root.join("p");

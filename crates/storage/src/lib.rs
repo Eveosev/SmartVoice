@@ -230,7 +230,7 @@ pub struct AppSettings {
     pub stream_min_speech_ms: u32,
     #[serde(default = "default_vad_margin_db")]
     pub vad_margin_db: f32,
-    /// Draft model for the whisper rolling fallback. Download happens in M1-5.
+    /// Draft model for whisper rolling. The catalog downloads it into `models/<dir>/`.
     #[serde(default = "default_stream_draft_model")]
     pub stream_draft_model: String,
     /// `auto` / `always` / `never`. Phase A itself is a later milestone.

@@ -83,9 +83,7 @@ impl ContextLease {
 
 struct States {
     final_state: WhisperState,
-    /// Allocated with the context so a later rolling pass does not pay `create_state`.
-    /// Rolling decode itself is M1-5.
-    #[allow(dead_code)]
+    /// Second state on the same context. Rolling draft decode uses this one.
     draft_state: WhisperState,
     draft_threads: i32,
 }
@@ -368,6 +366,26 @@ impl AsrBackend for WhisperCppBackend {
         let mut slot = self.lock();
         let states = slot.states.as_mut().ok_or(AsrError::NotConfigured)?;
         decode(&mut states.final_state, audio, req, FINAL_THREAD_CAP)
+    }
+}
+
+impl WhisperCppBackend {
+    /// Draft pass on the resident context's second state. Does not touch `final_state`.
+    pub fn transcribe_draft(
+        &self,
+        audio: &AudioChunk,
+        req: &AsrRequest,
+    ) -> Result<Transcript, AsrError> {
+        if self.lock().desired.is_none() {
+            return Err(AsrError::NotConfigured);
+        }
+        if audio.pcm.is_empty() {
+            return Ok(Transcript::default());
+        }
+        self.ensure(false)?;
+        let mut slot = self.lock();
+        let states = slot.states.as_mut().ok_or(AsrError::NotConfigured)?;
+        decode(&mut states.draft_state, audio, req, DRAFT_THREAD_CAP)
     }
 }
 

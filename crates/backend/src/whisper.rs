@@ -13,6 +13,8 @@ use smartvoice_asr::{
 use smartvoice_audio::AudioChunk;
 
 use crate::error::BackendError;
+use crate::rolling::RollingStream;
+use crate::stream::{AsrStream, StreamConfig};
 use crate::traits::{AsrBackend, AsrCaps, BackendHealth, PrepareOpts, StreamCap};
 use crate::types::{AsrRequest, AsrResult, BackendId, BackendKind, BackendState, Segment, Timings};
 
@@ -21,7 +23,7 @@ pub fn whisper_caps() -> AsrCaps {
         hotwords: true,
         prompt: true,
         languages: vec!["zh".into(), "en".into(), "auto".into()],
-        stream: StreamCap::None,
+        stream: StreamCap::Rolling,
     }
 }
 
@@ -64,7 +66,7 @@ pub struct WhisperInProc {
     id: BackendId,
     model_id: String,
     path: Arc<Mutex<Option<PathBuf>>>,
-    runtime: WhisperCppBackend,
+    runtime: Arc<WhisperCppBackend>,
 }
 
 impl WhisperInProc {
@@ -73,7 +75,7 @@ impl WhisperInProc {
             id: BackendId::new(BackendKind::WhisperInproc, model_id),
             model_id: model_id.to_string(),
             path: Arc::new(Mutex::new(None)),
-            runtime: WhisperCppBackend::unconfigured(),
+            runtime: Arc::new(WhisperCppBackend::unconfigured()),
         }
     }
 
@@ -149,7 +151,7 @@ impl AsrBackend for WhisperInProc {
         };
         let started = Instant::now();
         self.runtime.activate(&path, false)?;
-        let transcript = LegacyAsr::transcribe(&self.runtime, &audio, &legacy)?;
+        let transcript = LegacyAsr::transcribe(self.runtime.as_ref(), &audio, &legacy)?;
         let asr_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         Ok(AsrResult {
             text: transcript.text,
@@ -188,6 +190,47 @@ impl AsrBackend for WhisperInProc {
         } else {
             self.runtime.release_session();
         }
+    }
+
+    fn open_stream(&self, cfg: StreamConfig) -> Result<Box<dyn AsrStream>, BackendError> {
+        let Some(path) = self.path_snapshot() else {
+            return Err(BackendError::unsupported("边说边出字"));
+        };
+        self.open_stream_at(&path, &self.model_id, cfg, true)
+    }
+
+    fn open_stream_at(
+        &self,
+        path: &Path,
+        model_name: &str,
+        cfg: StreamConfig,
+        share_resident: bool,
+    ) -> Result<Box<dyn AsrStream>, BackendError> {
+        if !looks_like_whisper_model(path) {
+            return Err(
+                AsrError::Inference(format!("不是可用的 ggml 模型: {}", path.display())).into(),
+            );
+        }
+        let share = share_resident
+            && self
+                .path_snapshot()
+                .as_ref()
+                .map(|current| current == path)
+                .unwrap_or(true);
+        if share {
+            if self.path_snapshot().is_none() {
+                *self.path.lock().unwrap_or_else(|err| err.into_inner()) = Some(path.to_path_buf());
+            }
+            self.runtime.set_desired(path);
+            return Ok(Box::new(RollingStream::whisper(
+                Arc::clone(&self.runtime),
+                model_name,
+                cfg,
+            )));
+        }
+        let backend = Arc::new(WhisperCppBackend::unconfigured());
+        backend.set_desired(path);
+        Ok(Box::new(RollingStream::whisper(backend, model_name, cfg)))
     }
 }
 
@@ -279,7 +322,7 @@ mod tests {
         let backend = WhisperInProc::new("whisper-base");
         let caps = backend.capabilities();
         assert!(caps.hotwords && caps.prompt);
-        assert_eq!(caps.stream, StreamCap::None);
+        assert_eq!(caps.stream, StreamCap::Rolling);
         assert!(caps.languages.iter().any(|lang| lang == "zh"));
         assert!(backend.resolves_models());
         assert_eq!(backend.id().as_str(), "whisper_inproc:whisper-base");
@@ -299,5 +342,28 @@ mod tests {
             warmup: false,
         }))
         .unwrap();
+    }
+
+    #[test]
+    fn open_stream_needs_a_ggml_header() {
+        let root = std::env::temp_dir().join(format!("sv-open-stream-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let path = root.join("ggml-base.bin");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&path, b"dummy-ggml").unwrap();
+        let backend = WhisperInProc::new("whisper-base");
+        *backend.path_cell().lock().unwrap() = Some(path.clone());
+        let err = match backend.open_stream(StreamConfig::default()) {
+            Err(err) => err,
+            Ok(_) => panic!("dummy ggml must not open a stream"),
+        };
+        assert!(err.to_string().contains("ggml"), "{err}");
+        assert_eq!(backend.runtime.context_loads(), 0);
+
+        std::fs::write(&path, b"lmgg-header-only").unwrap();
+        let stream = backend.open_stream(StreamConfig::default()).unwrap();
+        drop(stream);
+        assert_eq!(backend.runtime.context_loads(), 0);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

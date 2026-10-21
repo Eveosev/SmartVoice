@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use smartvoice_asr::{AsrBackend, AsrRequest, WhisperCppBackend};
-use smartvoice_audio::load_wav;
+use smartvoice_audio::{load_wav, AudioChunk};
 
 fn model_path() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("SMARTVOICE_WHISPER_MODEL") {
@@ -148,4 +148,43 @@ fn model_change_reloads_only_after_the_session_ends() {
     assert_eq!(asr.context_loads(), 2);
     assert_eq!(asr.loaded_path().as_deref(), Some(copy.as_path()));
     let _ = std::fs::remove_file(&copy);
+}
+
+#[test]
+fn draft_step_reports_latency_on_a_1200ms_window() {
+    let Some(model) = require_model("draft_step_reports_latency_on_a_1200ms_window") else {
+        return;
+    };
+    let asr = WhisperCppBackend::open(&model).expect("open model");
+    asr.activate(&model, false).expect("load");
+    let samples = 16_000 * 12 / 10;
+    let pcm: Vec<i16> = (0..samples)
+        .map(|i| {
+            let s = (i as f32 * 220.0 * std::f32::consts::TAU / 16_000.0).sin();
+            (s * 8_000.0) as i16
+        })
+        .collect();
+    let chunk = AudioChunk {
+        sample_rate_hz: 16_000,
+        channels: 1,
+        pcm,
+    };
+    let started = Instant::now();
+    let draft = asr
+        .transcribe_draft(&chunk, &english_request())
+        .expect("draft");
+    let step_ms = started.elapsed().as_millis();
+    let started = Instant::now();
+    let _again = asr
+        .transcribe_draft(&chunk, &english_request())
+        .expect("second draft");
+    let second_ms = started.elapsed().as_millis();
+    let rtf = step_ms as f64 / 1_200.0;
+    eprintln!("DRAFT_STEP_MS={step_ms}");
+    eprintln!("DRAFT_SECOND_MS={second_ms}");
+    eprintln!("DRAFT_RTF={rtf:.3}");
+    eprintln!("DRAFT_TEXT={}", draft.text);
+    assert_eq!(asr.context_loads(), 1);
+    assert!(asr.resident_states() >= 2);
+    assert!(step_ms < 30_000, "draft step too slow: {step_ms}ms");
 }

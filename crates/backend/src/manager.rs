@@ -1,6 +1,6 @@
 //! Routes dictate calls to the active ASR and polish adapters and publishes status.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -19,6 +19,7 @@ use crate::openai_http::{cached_health, ClientConfig, OpenAiCompatClient, ProbeC
 use crate::pending::PendingQueue;
 use crate::runtime::block_on;
 use crate::state::{Machine, MachineInput, ServiceOrigin};
+use crate::stream::{AsrStream, StreamConfig};
 use crate::traits::{AsrBackend, PrepareOpts, PrepareReason};
 use crate::types::{
     AsrRequest, AsrResult, BackendKind, BackendState, BackendStatus, FallbackDecideReport,
@@ -710,6 +711,18 @@ impl BackendManager {
             guard.llm_machine.reset_unconfigured();
             guard.llm_error = None;
         }
+    }
+
+    /// Open a rolling draft stream. The manager lock is not held across decode.
+    pub fn open_rolling(
+        &self,
+        path: &Path,
+        model_name: &str,
+        cfg: StreamConfig,
+        share_resident: bool,
+    ) -> Result<Box<dyn AsrStream>, BackendError> {
+        let asr = self.lock().asr.clone();
+        asr.open_stream_at(path, model_name, cfg, share_resident)
     }
 
     /// Hold or release the resident whisper context with the dictation press.

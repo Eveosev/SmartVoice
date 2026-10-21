@@ -18,6 +18,7 @@ mod manager;
 mod ollama;
 mod openai_http;
 mod pending;
+mod rolling;
 mod runtime;
 mod secrets;
 mod select;
@@ -38,6 +39,7 @@ pub use manager::{
     StatusListener,
 };
 pub use openai_http::{ClientConfig, OpenAiCompatClient};
+pub use rolling::{plan_window, RollingStream, WindowInput, WindowPlan};
 pub use runtime::block_on;
 pub use secrets::{
     endpoint_account, secret_hint, MemorySecretStore, OsSecretStore, SecretStore, ASR_KEY_ACCOUNT,
@@ -50,11 +52,11 @@ pub use state::{
 };
 pub use stream::{
     negotiate_stream, prefer_stream, selected_stream_cap, session_stream_choice, AsrStream,
-    HotwordDelta, Hypothesis, StreamConfig, StreamMode, BATCH_FALLBACK_NOTICE,
+    HotwordDelta, Hypothesis, StreamConfig, StreamMode, StreamStats, BATCH_FALLBACK_NOTICE,
 };
 pub use traits::{AsrBackend, AsrCaps, LlmBackend, PrepareOpts, PrepareReason, StreamCap};
 pub use types::*;
-pub use whisper::{ggml_present, legacy_asr_request, WhisperInProc};
+pub use whisper::{first_present_ggml, ggml_present, legacy_asr_request, WhisperInProc};
 
 /// Tauri event emitted when [`BackendStatus`] changes. Progress ticks are at most 4 Hz.
 pub const STATUS_EVENT: &str = "backend://status";
