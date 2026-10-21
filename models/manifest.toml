@@ -117,6 +117,7 @@ notes = "Default small text model for polish/translate/ask (M2)."
 
 [[models]]
 id = "minicpm-o-4.5"
+dir = "MiniCPM-o-4.5"
 family = "omni"
 role = "asr+polish"
 tier = "optional-omni"
