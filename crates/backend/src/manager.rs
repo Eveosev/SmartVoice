@@ -809,6 +809,20 @@ impl BackendManager {
             .ok();
     }
 
+    /// Load the rolling draft model off the engine lock. The first partial
+    /// must not be the call that runs `whisper_init`.
+    pub fn kick_draft_warmup(&self, path: &Path) {
+        if !looks_like_whisper_model(path) {
+            return;
+        }
+        let asr = self.lock().asr.clone();
+        let path = path.to_path_buf();
+        std::thread::Builder::new()
+            .name("smartvoice-draft-warmup".into())
+            .spawn(move || asr.preload_draft(&path))
+            .ok();
+    }
+
     fn ensure_asr_model(&self, model_id: &str) {
         let defer = {
             let guard = self.lock();

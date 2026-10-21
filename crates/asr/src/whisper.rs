@@ -168,10 +168,52 @@ impl ContextLease {
 }
 
 struct States {
-    final_state: WhisperState,
+    final_state: Option<WhisperState>,
     /// Second state on the same context. Rolling draft decode uses this one.
-    draft_state: WhisperState,
+    draft_state: Option<WhisperState>,
     draft_threads: i32,
+}
+
+/// One Metal device is shared by every whisper context in the process.
+/// `whisper_full` and `whisper_free` both touch it. Overlapping those is the
+/// hang: the final's graph never returns, so the abort flag is never polled.
+fn gpu_permit() -> std::sync::MutexGuard<'static, ()> {
+    gpu_lock().lock().unwrap_or_else(|err| err.into_inner())
+}
+
+fn gpu_lock() -> &'static Mutex<()> {
+    static GPU: Mutex<()> = Mutex::new(());
+    &GPU
+}
+
+/// Wait for [`gpu_permit`], but return `识别超时` when the caller's deadline
+/// (or cancel flag) trips first. Metal does not poll the abort callback inside
+/// a command buffer; this wait is the part that can still return.
+fn gpu_permit_for(gate: &CancelGate) -> Result<std::sync::MutexGuard<'static, ()>, AsrError> {
+    let started = Instant::now();
+    loop {
+        match gpu_lock().try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(TryLockError::Poisoned(err)) => return Ok(err.into_inner()),
+            Err(TryLockError::WouldBlock) => {
+                if gate.should_abort() || started.elapsed() >= Duration::from_secs(20) {
+                    return Err(AsrError::Inference("识别超时".into()));
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+}
+
+impl Drop for States {
+    fn drop(&mut self) {
+        // Take the states while the permit is held. A Drop that locks after
+        // the guard goes out of scope frees the Metal context while another
+        // context may still be inside `whisper_full`.
+        let _gpu = gpu_permit();
+        drop(self.final_state.take());
+        drop(self.draft_state.take());
+    }
 }
 
 struct Slot {
@@ -412,6 +454,7 @@ impl WhisperCppBackend {
 }
 
 fn load_states(path: &Path) -> Result<States, AsrError> {
+    let _gpu = gpu_permit();
     let path_str = path
         .to_str()
         .ok_or_else(|| AsrError::Inference("model path is not utf-8".into()))?;
@@ -424,14 +467,15 @@ fn load_states(path: &Path) -> Result<States, AsrError> {
         .create_state()
         .map_err(|err| AsrError::Inference(err.to_string()))?;
     Ok(States {
-        final_state,
-        draft_state,
+        final_state: Some(final_state),
+        draft_state: Some(draft_state),
         draft_threads: thread_count(DRAFT_THREAD_CAP),
     })
 }
 
 fn warm_final(slot: &mut Slot, gate: *const CancelGate) -> Result<(), AsrError> {
     let states = slot.states.as_mut().ok_or(AsrError::NotConfigured)?;
+    let state = states.final_state.as_mut().ok_or(AsrError::NotConfigured)?;
     let silence = AudioChunk {
         sample_rate_hz: 16_000,
         channels: 1,
@@ -442,14 +486,7 @@ fn warm_final(slot: &mut Slot, gate: *const CancelGate) -> Result<(), AsrError> 
         hotwords: Vec::new(),
         initial_prompt: None,
     };
-    decode(
-        &mut states.final_state,
-        &silence,
-        &req,
-        FINAL_THREAD_CAP,
-        gate,
-        false,
-    )?;
+    decode(state, &silence, &req, FINAL_THREAD_CAP, gate, false)?;
     slot.warmed = true;
     Ok(())
 }
@@ -499,9 +536,15 @@ fn decode(
     let mut float = vec![0.0f32; audio.pcm.len()];
     whisper_rs::convert_integer_to_float_audio(&audio.pcm, &mut float)
         .map_err(|err| AsrError::Inference(err.to_string()))?;
-    let full_result = state.full(params, &float);
     let gate_ref = unsafe { &*gate };
-    let timed_out = gate_ref.take_deadline_fired();
+    let _gpu = gpu_permit_for(gate_ref)?;
+    let full_result = state.full(params, &float);
+    drop(_gpu);
+    // The callback is not polled inside a Metal command buffer. When the
+    // graph does return, the clock is the deadline even if the flag was never set.
+    let deadline = gate_ref.deadline_unix_ms.load(Ordering::SeqCst);
+    let past_deadline = deadline != 0 && unix_ms() >= deadline;
+    let timed_out = gate_ref.take_deadline_fired() || past_deadline;
     let aborted = gate_ref.abort_requested();
     if timed_out || aborted {
         return Err(AsrError::Inference("识别超时".into()));
@@ -549,14 +592,8 @@ impl AsrBackend for WhisperCppBackend {
         let gate = std::ptr::from_ref(&self.gate);
         let mut slot = self.lock_timed()?;
         let states = slot.states.as_mut().ok_or(AsrError::NotConfigured)?;
-        decode(
-            &mut states.final_state,
-            audio,
-            req,
-            FINAL_THREAD_CAP,
-            gate,
-            false,
-        )
+        let state = states.final_state.as_mut().ok_or(AsrError::NotConfigured)?;
+        decode(state, audio, req, FINAL_THREAD_CAP, gate, false)
     }
 }
 
@@ -574,14 +611,8 @@ impl WhisperCppBackend {
         let gate = std::ptr::from_ref(&self.gate);
         let mut slot = self.lock_timed()?;
         let states = slot.states.as_mut().ok_or(AsrError::NotConfigured)?;
-        decode(
-            &mut states.draft_state,
-            audio,
-            req,
-            DRAFT_THREAD_CAP,
-            gate,
-            true,
-        )
+        let state = states.draft_state.as_mut().ok_or(AsrError::NotConfigured)?;
+        decode(state, audio, req, DRAFT_THREAD_CAP, gate, true)
     }
 }
 
@@ -727,5 +758,48 @@ mod tests {
         assert_eq!(asr.resident_states(), 0);
         assert!(!asr.warmed());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn gpu_permit_is_exclusive_across_contexts() {
+        let entered = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&entered);
+        let _hold = gpu_permit();
+        let worker = std::thread::spawn(move || {
+            let _permit = gpu_permit();
+            flag.store(true, Ordering::SeqCst);
+        });
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(
+            !entered.load(Ordering::SeqCst),
+            "a second context took the gpu permit while the first still held it"
+        );
+        drop(_hold);
+        worker.join().expect("gpu waiter");
+        assert!(entered.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn waiting_for_the_gpu_permit_honors_the_deadline() {
+        let backend = WhisperCppBackend::unconfigured();
+        // Arm after this thread owns the permit. Arming first would let a
+        // neighbour test's 80 ms hold burn the budget before we start waiting.
+        let _hold = gpu_permit();
+        backend.arm_deadline(Duration::from_millis(50));
+        let started = Instant::now();
+        let err = gpu_permit_for(&backend.gate).expect_err("deadline");
+        let elapsed = started.elapsed();
+        assert!(
+            err.to_string().contains("识别超时"),
+            "deadline should surface as 识别超时, got {err}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(400),
+            "gpu wait ignored the deadline, elapsed={elapsed:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(40),
+            "returned before the deadline, elapsed={elapsed:?}"
+        );
     }
 }

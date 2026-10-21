@@ -13,8 +13,8 @@ mod rolling;
 mod stream;
 
 pub use catalog::{
-    build_catalog, CatalogModel, CatalogQuery, DownloadSnap, EndpointProbe, EndpointView,
-    VerifyTarget,
+    build_catalog, catalog_query_offline, CatalogModel, CatalogQuery, DownloadSnap, EndpointProbe,
+    EndpointView, VerifyTarget,
 };
 
 use serde::{Deserialize, Serialize};
@@ -163,19 +163,27 @@ pub struct WhisperRun {
 
 impl WhisperJob {
     pub fn execute(&self, mut on_download: impl FnMut(u64, Option<u64>)) -> WhisperRun {
-        WhisperRun {
-            report: self
-                .backends
-                .dictate(
-                    &self.chunk,
-                    &self.request,
-                    &self.model_id,
-                    &self.search,
-                    &mut on_download,
-                    &self.history_id,
-                )
-                .map_err(CoreError::from),
-        }
+        let started = std::time::Instant::now();
+        let report = self
+            .backends
+            .dictate(
+                &self.chunk,
+                &self.request,
+                &self.model_id,
+                &self.search,
+                &mut on_download,
+                &self.history_id,
+            )
+            .map_err(CoreError::from);
+        // Always, including when the pass errors. A hang has no line until it returns.
+        let decode_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let threads = self.backends.asr_final_threads();
+        eprintln!(
+            "smartvoice: final decode_ms={decode_ms} audio_ms={} threads={threads} samples={}",
+            self.audio_ms(),
+            self.samples()
+        );
+        WhisperRun { report }
     }
 
     fn audio_ms(&self) -> u64 {
@@ -813,13 +821,21 @@ impl Engine {
                 job.audio_ms(),
                 transcript,
             )?;
+            let decision = if out.notice.as_deref() == Some(NO_SPEECH_NOTICE) {
+                "hallucination"
+            } else {
+                "final"
+            };
             log_release(
                 job.release_at,
-                "final",
+                decision,
                 job.press_ms,
                 job.voiced_ms,
                 job.noise_floor_db,
             );
+            if decision == "hallucination" {
+                return Ok(out);
+            }
             if let Some(report) = job.rolling_report.as_ref() {
                 rolling::log_stream_vs_final(report, &out.record.transcript);
             }
@@ -827,16 +843,8 @@ impl Engine {
             return Ok(out);
         }
         self.backends.arm_final_budget(FINAL_PASS_TIMEOUT);
-        let decode_at = std::time::Instant::now();
         let run = job.execute(on_download);
         self.backends.clear_final_budget();
-        let decode_ms = elapsed_ms(decode_at);
-        Self::log_final_decode(
-            decode_ms,
-            job.audio_ms(),
-            self.backends.asr_final_threads(),
-            job.samples(),
-        );
         self.finish_job(job, run)
     }
 
@@ -868,6 +876,19 @@ impl Engine {
                 transcript,
                 recovered,
             }) => {
+                if stream::is_hallucination_phrase(transcript.text.trim()) {
+                    if let Some(report) = rolling_report.as_ref() {
+                        rolling::log_stream_vs_final(report, "");
+                    }
+                    log_release(
+                        release_at,
+                        "hallucination",
+                        press_ms,
+                        voiced_ms,
+                        noise_floor_db,
+                    );
+                    return Ok(self.no_speech_outcome(audio_ms));
+                }
                 self.apply_recovered(&recovered);
                 self.commit_transcript(job.history_id, job.model_id, audio_ms, transcript)?
             }
@@ -879,6 +900,16 @@ impl Engine {
                 notice,
                 dropped_history_ids,
             }) => {
+                if stream::is_hallucination_phrase(transcript.trim()) {
+                    log_release(
+                        release_at,
+                        "hallucination",
+                        press_ms,
+                        voiced_ms,
+                        noise_floor_db,
+                    );
+                    return Ok(self.no_speech_outcome(audio_ms));
+                }
                 self.mark_dropped(&dropped_history_ids);
                 let rec = HistoryRecord {
                     id: job.history_id,
@@ -949,6 +980,9 @@ impl Engine {
     ) -> Result<DictationOutcome, CoreError> {
         let (ctx, _) = self.hotwords_for_turn()?;
         let raw = transcript.text.trim().to_string();
+        if stream::is_hallucination_phrase(&raw) {
+            return Ok(self.no_speech_outcome(duration_ms));
+        }
         let outcome = self.kb.retrieve(
             &smartvoice_kb::Transcript {
                 text: raw.clone(),
@@ -1067,6 +1101,9 @@ impl Engine {
                     transcript,
                     recovered,
                 } => {
+                    if stream::is_hallucination_phrase(transcript.text.trim()) {
+                        return Ok(self.no_speech_outcome(chunk.duration_ms()));
+                    }
                     self.apply_recovered(&recovered);
                     transcript
                 }
@@ -1078,6 +1115,9 @@ impl Engine {
                     notice,
                     dropped_history_ids,
                 } => {
+                    if stream::is_hallucination_phrase(transcript.trim()) {
+                        return Ok(self.no_speech_outcome(chunk.duration_ms()));
+                    }
                     self.mark_dropped(&dropped_history_ids);
                     let rec = HistoryRecord {
                         id: history_id,
@@ -1099,6 +1139,9 @@ impl Engine {
             }
         };
         let raw = transcript.text.trim().to_string();
+        if stream::is_hallucination_phrase(&raw) {
+            return Ok(self.no_speech_outcome(chunk.duration_ms()));
+        }
         let outcome = self.kb.retrieve(
             &smartvoice_kb::Transcript {
                 text: raw.clone(),
@@ -1163,15 +1206,6 @@ impl Engine {
         }
         eprintln!(
         "smartvoice: final start wait_ms={wait_ms} audio_ms={audio_ms} drafts_dropped={drafts_dropped}"
-    );
-    }
-
-    fn log_final_decode(decode_ms: u64, audio_ms: u64, threads: i32, samples: usize) {
-        if !rolling::stream_log_enabled() {
-            return;
-        }
-        eprintln!(
-        "smartvoice: final decode_ms={decode_ms} audio_ms={audio_ms} threads={threads} samples={samples}"
     );
     }
 
@@ -1277,7 +1311,20 @@ impl Engine {
         if self.backends.asr_kind() != BackendKind::WhisperInproc {
             return;
         }
-        self.backends.kick_asr_warmup(&self.model_search());
+        let search = self.model_search();
+        self.backends.kick_asr_warmup(&search);
+        if !self.settings.streaming_asr {
+            return;
+        }
+        // Spawn only. `whisper_init` for the draft runs on smartvoice-draft-warmup,
+        // not under the engine mutex and not on the first partial.
+        if let Some(pick) = rolling::pick_draft_model(
+            &self.settings.stream_draft_model,
+            &self.settings.model_id,
+            &search,
+        ) {
+            self.backends.kick_draft_warmup(&pick.path);
+        }
     }
 
     fn flush_deferred_profile(&mut self) {
@@ -1592,6 +1639,15 @@ impl Engine {
 
 /// Filesystem model status from a settings snapshot. Does not take the engine
 /// mutex or the whisper slot.
+/// Host info from the settings snapshot. Does not take the engine mutex.
+pub fn host_info_for(settings: &AppSettings, platform_dir: &Path) -> smartvoice_backend::HostInfo {
+    let mut search = ModelSearch::from_env(settings.models_dir.as_deref());
+    if search.env_dir.is_none() {
+        search.platform_dir = platform_dir.to_path_buf();
+    }
+    smartvoice_backend::host_info(&search.download_dir())
+}
+
 pub fn model_status_for(
     settings: &AppSettings,
     platform_dir: &Path,
@@ -2509,5 +2565,59 @@ mod tests {
         assert_eq!(room.notice.as_deref(), Some(NO_SPEECH_NOTICE));
         assert!(room.record.transcript.is_empty());
         assert!(room_ms < 300, "room release took {room_ms}ms");
+    }
+
+    #[test]
+    fn click_then_room_hum_is_no_speech() {
+        let mut pcm = vec![0i16; 80 * 16];
+        pcm.extend(tone(40, 0.9, 180.0));
+        pcm.extend(room_hum(1_400));
+        let mut engine = scripted(unique_paths(), "SHOULD_NOT_PASTE");
+        arm_take(&mut engine, &pcm, |_pcm, _s, _e, _p, _cancel| {
+            "(字幕:J Chong)".into()
+        });
+        let snap = engine.capture.speech_snapshot();
+        eprintln!(
+            "smartvoice: trace t={} case=click-hum step=snapshot press_ms={} saw_speech={} voiced_ms={} noise_floor={}",
+            unix_ms(),
+            snap.duration_ms,
+            snap.saw_speech,
+            snap.voiced_ms,
+            snap.noise_floor_db
+        );
+        assert!(
+            !snap.saw_speech,
+            "click then hum looked like speech, voiced_ms={} floor={}",
+            snap.voiced_ms, snap.noise_floor_db
+        );
+        assert!(snap.voiced_ms < 280, "voiced_ms={}", snap.voiced_ms);
+        assert!(
+            snap.noise_floor_db > -80 && snap.noise_floor_db < -15,
+            "floor should be the hum, not -100: {}",
+            snap.noise_floor_db
+        );
+        let started = Instant::now();
+        let out = engine.finish_dictation(|_, _| {}).unwrap();
+        let ms = started.elapsed().as_millis();
+        assert_eq!(out.notice.as_deref(), Some(NO_SPEECH_NOTICE));
+        assert!(out.record.transcript.is_empty());
+        assert!(!out.injected);
+        assert!(engine.list_history(10).unwrap().is_empty());
+        assert!(ms < 300, "click-hum release took {ms}ms");
+    }
+
+    #[test]
+    fn final_parenthesized_credit_is_not_pasted() {
+        let mut engine = scripted(unique_paths(), "(字幕:J Chong)");
+        arm_take(
+            &mut engine,
+            &speech_clip(1_600),
+            |_pcm, _s, _e, _p, _cancel| "你好".into(),
+        );
+        let out = engine.finish_dictation(|_, _| {}).unwrap();
+        assert_eq!(out.notice.as_deref(), Some(NO_SPEECH_NOTICE));
+        assert!(out.record.transcript.is_empty());
+        assert!(!out.injected);
+        assert!(engine.list_history(10).unwrap().is_empty());
     }
 }

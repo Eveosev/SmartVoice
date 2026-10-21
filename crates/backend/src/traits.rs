@@ -83,8 +83,13 @@ pub trait AsrBackend: Send + Sync {
     fn final_threads(&self) -> i32 {
         0
     }
-    /// The draft loads its own whisper context. `share_resident` is ignored:
-    /// the final pass must not wait on the draft's context.
+    /// Load the draft model on a background thread. The context stays resident.
+    fn preload_draft(&self, path: &std::path::Path) {
+        let _ = path;
+    }
+    /// The draft loads its own whisper context and keeps it for the process
+    /// lifetime. `share_resident` is ignored: the final pass must not wait on
+    /// the draft's context, and release must not free it.
     fn open_stream_at(
         &self,
         path: &std::path::Path,

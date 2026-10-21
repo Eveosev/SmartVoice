@@ -227,7 +227,7 @@ pub struct SpeechSnapshot {
     pub saw_speech: bool,
     /// Frames that passed the tonal / zero-crossing check, accumulated.
     pub voiced_ms: u32,
-    /// Ambient floor in dBFS, rounded. -55 before the first 200 ms settle.
+    /// Session floor in dBFS, rounded. -55 for digital silence, never -100.
     pub noise_floor_db: i32,
 }
 
@@ -319,7 +319,7 @@ impl AudioCapture {
 
     /// Voiced-speech decision for release. Does not stop the device.
     pub fn speech_snapshot(&self) -> SpeechSnapshot {
-        let Ok(pipe) = self.pipe.lock() else {
+        let Ok(mut pipe) = self.pipe.lock() else {
             return SpeechSnapshot {
                 duration_ms: 0,
                 saw_speech: false,
@@ -327,6 +327,8 @@ impl AudioCapture {
                 noise_floor_db: -55,
             };
         };
+        pipe.gate.reevaluate();
+        pipe.saw_speech = pipe.gate.saw_speech();
         SpeechSnapshot {
             duration_ms: pipe.ring.len_ms(),
             saw_speech: pipe.gate.saw_speech(),
@@ -462,6 +464,8 @@ impl AudioCapture {
             .pipe
             .lock()
             .map_err(|e| AudioError::Capture(e.to_string()))?;
+        pipe.gate.reevaluate();
+        pipe.saw_speech = pipe.gate.saw_speech();
         let pcm = pipe.ring.all().to_vec();
         let stopped = CaptureStop {
             duration_ms: pipe.ring.len_ms(),

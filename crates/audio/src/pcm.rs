@@ -207,17 +207,26 @@ fn sample_to_i16(sample: f32) -> i16 {
     (sample.clamp(-1.0, 1.0) * 32767.0) as i16
 }
 
-/// How long the opening of a take is treated as the room, not as speech.
-const AMBIENT_WINDOW_MS: u32 = 200;
-/// p90−p10 below this means the opening did not change level (hum, AGC noise,
-/// digital silence, or a vowel that never rises). That level becomes the floor.
-const STATIONARY_SPREAD_DB: f32 = 6.0;
+/// Opening of a take. Key-click and mic power-on live here and are not the room.
+const SKIP_MS: u32 = 100;
+/// Window used for the session noise percentile.
+const FLOOR_WINDOW_MS: u32 = 400;
+/// Need this many post-skip frames before a percentile is meaningful.
+const FLOOR_MIN_FRAMES: usize = 8;
+/// Digital silence. A floor of -100 makes every room tone look like speech.
+const DIGITAL_DB: f32 = -90.0;
+/// Used when the take is digital silence, or when a quiet prefix is the room.
+const DEFAULT_FLOOR_DB: f32 = -55.0;
+/// Contiguous digital silence after the skip. That quiet stretch is the room,
+/// so a tone that starts afterwards is speech and must not raise the floor.
+const QUIET_PREFIX_MS: u32 = 80;
 
 #[derive(Debug, Clone, Copy)]
-struct CalibSample {
+struct FrameMark {
     db: f32,
     speech_like: bool,
     frame_ms: u32,
+    skipped: bool,
 }
 
 /// RMS gate plus a voiced-speech check.
@@ -227,23 +236,22 @@ struct CalibSample {
 /// flatness) and its zero-crossing rate sits in the voiced range. `saw_speech`
 /// becomes true once those frames accumulate to `min_speech_ms` (default 280).
 ///
-/// The first 200 ms measures the room. A stationary opening (mains hum, AGC
-/// noise, silence) locks the floor to that level, so the same sound cannot
-/// clear the +9 dB margin. A level change inside the window keeps the quiet
-/// end as the floor and counts the louder speech-like frames. A vowel that
-/// starts at full level on the first sample is stationary and is not speech;
-/// speech that rises after the opening still counts.
+/// The floor is the low percentile of frame RMS over the take, skipping the
+/// first 100 ms. Digital silence (-100 dBFS) is not a floor; the fallback is
+/// -55. A stationary hum therefore sits on its own level and does not count.
+/// A tone that starts after real silence still clears -55. [`EnergyGate::reevaluate`]
+/// recounts `voiced_ms` against the settled floor so frames scored against the
+/// temporary -55 default are dropped when they were the room all along.
 #[derive(Debug, Clone)]
 pub struct EnergyGate {
     margin_db: f32,
     min_speech_ms: u32,
     short_pause_ms: u32,
     long_pause_ms: u32,
-    noise_db: VecDeque<f32>,
-    calib: Vec<CalibSample>,
-    calib_ms: u32,
-    /// Locked from the first 200 ms. `None` until that window closes.
+    frames: Vec<FrameMark>,
+    /// Settled session floor. `None` until the first post-skip frames exist.
     ambient_floor: Option<f32>,
+    floor_traced: bool,
     speech_run_ms: u32,
     /// Speech-like frames over the whole take. A pause does not reset this.
     voiced_ms: u32,
@@ -274,10 +282,9 @@ impl EnergyGate {
             min_speech_ms,
             short_pause_ms,
             long_pause_ms,
-            noise_db: VecDeque::new(),
-            calib: Vec::new(),
-            calib_ms: 0,
+            frames: Vec::new(),
             ambient_floor: None,
+            floor_traced: false,
             speech_run_ms: 0,
             voiced_ms: 0,
             silence_run_ms: 0,
@@ -299,9 +306,37 @@ impl EnergyGate {
         self.voiced_ms
     }
 
-    /// Floor in dBFS. -55 until the first 200 ms have been measured.
+    /// Floor in dBFS. -55 until the session percentile has settled, and never -100.
     pub fn noise_floor_db(&self) -> f32 {
         self.noise_floor()
+    }
+
+    /// Recount voiced frames against the session floor. Call this at release:
+    /// the live path may have scored the opening against the -55 default.
+    pub fn reevaluate(&mut self) {
+        let floor = settled_floor(&self.frames);
+        self.ambient_floor = Some(floor);
+        let mut voiced = 0u32;
+        let mut run = 0u32;
+        for frame in &self.frames {
+            if frame.skipped {
+                continue;
+            }
+            if frame.db > floor + self.margin_db && frame.speech_like {
+                voiced = voiced.saturating_add(frame.frame_ms);
+                run = run.saturating_add(frame.frame_ms);
+            } else {
+                run = 0;
+            }
+        }
+        self.voiced_ms = voiced;
+        self.speech_run_ms = run;
+        self.ever_speech = voiced >= self.min_speech_ms;
+        self.in_speech = run >= self.min_speech_ms;
+        trace_gate(&format!(
+            "floor_db={floor:.1} voiced_ms={} reevaluate=1",
+            self.voiced_ms
+        ));
     }
 }
 
@@ -313,22 +348,26 @@ impl VoiceDetector for EnergyGate {
         }
         let db = rms_db(&frame.pcm);
         self.level = level_from_db(db);
+        let skipped = self.cursor_ms < u64::from(SKIP_MS);
         self.cursor_ms = self.cursor_ms.saturating_add(frame_ms as u64);
-        if self.ambient_floor.is_none() {
-            self.calib.push(CalibSample {
-                db,
-                speech_like: is_speech_like(&frame.pcm),
-                frame_ms,
-            });
-            self.calib_ms = self.calib_ms.saturating_add(frame_ms);
-            if self.calib_ms < AMBIENT_WINDOW_MS {
-                return None;
-            }
-            return self.settle_ambient();
+        self.frames.push(FrameMark {
+            db,
+            speech_like: if skipped {
+                false
+            } else {
+                is_speech_like(&frame.pcm)
+            },
+            frame_ms,
+            skipped,
+        });
+        if skipped {
+            return None;
         }
+        self.refresh_floor();
         let floor = self.noise_floor();
         let energy = db > floor + self.margin_db;
-        let voiced = energy && is_speech_like(&frame.pcm);
+        let speech_like = self.frames.last().is_some_and(|mark| mark.speech_like);
+        let voiced = energy && speech_like;
         if voiced {
             self.voiced_ms = self.voiced_ms.saturating_add(frame_ms);
             if self.voiced_ms >= self.min_speech_ms && !self.ever_speech {
@@ -349,11 +388,6 @@ impl VoiceDetector for EnergyGate {
                 None
             }
         } else {
-            // A cough is loud but not speech. Keep it out of the noise floor
-            // so the next vowel is still measured against the quiet room.
-            if !energy {
-                self.remember_noise(db);
-            }
             self.speech_run_ms = 0;
             if self.in_speech || self.ended_short {
                 self.silence_run_ms = self.silence_run_ms.saturating_add(frame_ms);
@@ -485,82 +519,85 @@ fn spectral_flatness(pcm: &[i16]) -> f32 {
 }
 
 impl EnergyGate {
-    fn settle_ambient(&mut self) -> Option<VadEvent> {
-        let mut values: Vec<f32> = self.calib.iter().map(|sample| sample.db).collect();
-        if values.is_empty() {
-            self.ambient_floor = Some(-55.0);
-            return None;
+    fn refresh_floor(&mut self) {
+        let n = self.frames.len();
+        if n > 120 && n % 8 != 0 {
+            return;
         }
-        values.sort_by(|a, b| a.total_cmp(b));
-        let last = values.len() - 1;
-        let p10 = values[((values.len() as f32) * 0.10).floor() as usize];
-        let p90_idx = (((values.len() as f32) * 0.90).ceil() as usize)
-            .saturating_sub(1)
-            .min(last);
-        let p90 = values[p90_idx];
-        let spread = p90 - p10;
-        let stationary = spread < STATIONARY_SPREAD_DB;
-        let floor = if stationary { p90 } else { p10 };
+        let floor = settled_floor(&self.frames);
+        let changed = self
+            .ambient_floor
+            .is_none_or(|prev| (prev - floor).abs() > 0.4);
         self.ambient_floor = Some(floor);
-        if !stationary {
-            let mut run = 0u32;
-            for sample in &self.calib {
-                let energy = sample.db > floor + self.margin_db;
-                if energy && sample.speech_like {
-                    self.voiced_ms = self.voiced_ms.saturating_add(sample.frame_ms);
-                    run = run.saturating_add(sample.frame_ms);
-                } else {
-                    run = 0;
-                }
-            }
-            self.speech_run_ms = run;
-            if self.voiced_ms >= self.min_speech_ms {
-                self.ever_speech = true;
-            }
-            if run >= self.min_speech_ms {
-                self.in_speech = true;
-                self.ever_speech = true;
-            }
+        if changed && !self.floor_traced && self.post_skip_frames() >= FLOOR_MIN_FRAMES {
+            self.floor_traced = true;
+            trace_gate(&format!("floor_db={floor:.1} voiced_ms={}", self.voiced_ms));
         }
-        self.calib.clear();
-        trace_gate(&format!(
-            "floor_db={floor:.1} spread_db={spread:.1} stationary={} voiced_ms={}",
-            stationary as u8, self.voiced_ms
-        ));
-        if self.ever_speech {
-            trace_gate(&format!("saw_speech voiced_ms={}", self.voiced_ms));
-        }
-        if self.in_speech {
-            Some(VadEvent::SpeechStart {
-                t_ms: self.cursor_ms,
-            })
-        } else {
-            None
-        }
+    }
+
+    fn post_skip_frames(&self) -> usize {
+        self.frames.iter().filter(|frame| !frame.skipped).count()
     }
 
     fn noise_floor(&self) -> f32 {
-        if let Some(floor) = self.ambient_floor {
-            return floor;
-        }
-        if self.noise_db.len() < 10 {
-            return -55.0;
-        }
-        let mut values: Vec<f32> = self.noise_db.iter().copied().collect();
-        values.sort_by(|a, b| a.total_cmp(b));
-        let idx = ((values.len() as f32) * 0.10).floor() as usize;
-        values[idx.min(values.len() - 1)]
+        self.ambient_floor.unwrap_or(DEFAULT_FLOOR_DB)
     }
+}
 
-    fn remember_noise(&mut self, db: f32) {
-        if !db.is_finite() {
-            return;
-        }
-        self.noise_db.push_back(db);
-        while self.noise_db.len() > 50 {
-            self.noise_db.pop_front();
-        }
+/// p20 of 400 ms windows over the post-skip frames. Windows that are only
+/// digital silence are ignored. A long digital prefix means the room is at
+/// least as quiet as [`DEFAULT_FLOOR_DB`], so later audio cannot raise it.
+fn settled_floor(frames: &[FrameMark]) -> f32 {
+    let post: Vec<&FrameMark> = frames.iter().filter(|frame| !frame.skipped).collect();
+    if post.len() < FLOOR_MIN_FRAMES {
+        return DEFAULT_FLOOR_DB;
     }
+    let mut prefix_ms = 0u32;
+    for frame in &post {
+        if frame.db > DIGITAL_DB {
+            break;
+        }
+        prefix_ms = prefix_ms.saturating_add(frame.frame_ms);
+    }
+    let mut best: Option<f32> = None;
+    let mut start = 0usize;
+    while start < post.len() {
+        let mut ms = 0u32;
+        let mut audible = Vec::new();
+        let mut i = start;
+        while i < post.len() && ms < FLOOR_WINDOW_MS {
+            if post[i].db > DIGITAL_DB {
+                audible.push(post[i].db);
+            }
+            ms = ms.saturating_add(post[i].frame_ms);
+            i += 1;
+        }
+        if audible.len() >= 4 {
+            let p = percentile(&audible, 0.20);
+            if p > DIGITAL_DB {
+                best = Some(best.map_or(p, |prev| prev.min(p)));
+            }
+        }
+        if i == post.len() {
+            break;
+        }
+        start += 5;
+    }
+    let Some(floor) = best else {
+        return DEFAULT_FLOOR_DB;
+    };
+    if prefix_ms >= QUIET_PREFIX_MS {
+        floor.min(DEFAULT_FLOOR_DB)
+    } else {
+        floor
+    }
+}
+
+fn percentile(values: &[f32], p: f32) -> f32 {
+    let mut sorted = values.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let idx = ((sorted.len() as f32) * p).floor() as usize;
+    sorted[idx.min(sorted.len() - 1)]
 }
 
 fn trace_gate(msg: &str) {
@@ -783,6 +820,12 @@ mod tests {
         }
         assert!(!silent.saw_speech());
         assert_eq!(silent.voiced_ms(), 0);
+        silent.reevaluate();
+        assert!(
+            (silent.noise_floor_db() - DEFAULT_FLOOR_DB).abs() < 0.5,
+            "digital silence must fall back to -55, floor={}",
+            silent.noise_floor_db()
+        );
 
         let mut hum = EnergyGate::default();
         for frame in frames(&room_hum(16_000), 0) {
@@ -803,10 +846,41 @@ mod tests {
         for frame in frames(&sine(16_000, 0.35, 180.0), 0) {
             let _ = gate.push(&frame);
         }
+        gate.reevaluate();
         assert!(
             !gate.saw_speech(),
-            "a flat tone from t=0 is the ambient floor, voiced_ms={}",
-            gate.voiced_ms()
+            "a flat tone from t=0 is the ambient floor, voiced_ms={} floor={}",
+            gate.voiced_ms(),
+            gate.noise_floor_db()
+        );
+        assert!(
+            gate.noise_floor_db() > -40.0,
+            "the tone itself is the floor, got {}",
+            gate.noise_floor_db()
+        );
+    }
+
+    #[test]
+    fn click_then_hum_does_not_lock_the_floor_at_digital_silence() {
+        let mut pcm = vec![0i16; 1_280];
+        pcm.extend(sine(640, 0.9, 180.0));
+        pcm.extend(room_hum(1_400 * 16));
+        let mut gate = EnergyGate::default();
+        for frame in frames(&pcm, 0) {
+            let _ = gate.push(&frame);
+        }
+        gate.reevaluate();
+        assert!(
+            !gate.saw_speech(),
+            "click then hum counted as speech, voiced_ms={} floor={}",
+            gate.voiced_ms(),
+            gate.noise_floor_db()
+        );
+        assert!(gate.voiced_ms() < 280, "voiced_ms={}", gate.voiced_ms());
+        let floor = gate.noise_floor_db();
+        assert!(
+            floor > -70.0 && floor < -15.0,
+            "floor should be the hum, not -100: {floor}"
         );
     }
 

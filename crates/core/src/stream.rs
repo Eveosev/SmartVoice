@@ -57,10 +57,18 @@ const HALLUCINATION_PHRASES: &[&str] = &[
     "silence",
 ];
 
-/// `true` when the draft text is only a known non-speech hallucination.
+/// `true` when the text is only a known non-speech hallucination.
 /// Empty text is not a hallucination here: the draft may not have produced a step yet.
+/// A line that is wholly bracketed, or a subtitle / credit line, is not speech either.
 pub fn is_hallucination_phrase(text: &str) -> bool {
-    let peeled = peel_hallucination(text);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if wholly_wrapped(trimmed) || music_only(trimmed) || is_credit_line(trimmed) {
+        return true;
+    }
+    let peeled = peel_hallucination(trimmed);
     if peeled.is_empty() {
         return false;
     }
@@ -72,6 +80,111 @@ pub fn is_hallucination_phrase(text: &str) -> bool {
         .filter(|part| !part.is_empty())
         .collect();
     parts.len() > 1 && parts.iter().copied().all(phrase_is_hallucination)
+}
+
+fn is_credit_line(text: &str) -> bool {
+    let peeled = peel_hallucination(text);
+    if peeled.is_empty() {
+        return false;
+    }
+    peeled == "字幕"
+        || peeled.starts_with("字幕:")
+        || peeled.starts_with("字幕：")
+        || peeled.starts_with("字幕由")
+        || peeled.starts_with("字幕 ")
+        || peeled.contains("amara")
+        || peeled.contains("subtitles by")
+        || peeled.contains("subtitle by")
+}
+
+fn wholly_wrapped(text: &str) -> bool {
+    let t = text.trim().trim_matches(is_outer_punct);
+    let mut chars = t.chars();
+    let Some(open) = chars.next() else {
+        return false;
+    };
+    let Some(close) = closer_of(open) else {
+        return false;
+    };
+    if !t.ends_with(close) {
+        return false;
+    }
+    let last = t.chars().count();
+    let mut depth = 0i32;
+    let mut closed_at_end = false;
+    for (i, c) in t.chars().enumerate() {
+        if c == open {
+            depth += 1;
+        } else if c == close {
+            depth -= 1;
+            if depth < 0 {
+                return false;
+            }
+            if depth == 0 {
+                closed_at_end = i + 1 == last;
+                if !closed_at_end {
+                    return false;
+                }
+            }
+        }
+    }
+    closed_at_end && depth == 0
+}
+
+fn closer_of(open: char) -> Option<char> {
+    Some(match open {
+        '(' => ')',
+        '[' => ']',
+        '（' => '）',
+        '【' => '】',
+        '<' => '>',
+        '《' => '》',
+        _ => return None,
+    })
+}
+
+fn music_only(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let mut notes = 0u32;
+    for c in t.chars() {
+        if matches!(c, '♪' | '♫' | '🎵' | '🎶') {
+            notes += 1;
+            continue;
+        }
+        if c.is_whitespace()
+            || is_outer_punct(c)
+            || closer_of(c).is_some()
+            || matches!(c, ')' | ']' | '）' | '】' | '>' | '》')
+        {
+            continue;
+        }
+        return false;
+    }
+    notes > 0
+}
+
+fn is_outer_punct(c: char) -> bool {
+    matches!(
+        c,
+        ' ' | '。'
+            | '，'
+            | ','
+            | '.'
+            | '!'
+            | '！'
+            | '?'
+            | '？'
+            | '、'
+            | '…'
+            | '"'
+            | '“'
+            | '”'
+            | '\''
+            | '~'
+    )
 }
 
 fn phrase_is_hallucination(text: &str) -> bool {
@@ -201,9 +314,17 @@ mod tests {
         assert!(is_hallucination_phrase("（咳嗽）"));
         assert!(is_hallucination_phrase("[Music]"));
         assert!(is_hallucination_phrase("谢谢观看，咳嗽"));
+        assert!(is_hallucination_phrase("(字幕:J Chong)"));
+        assert!(is_hallucination_phrase("（字幕：J Chong）"));
+        assert!(is_hallucination_phrase("字幕由 J Chong"));
+        assert!(is_hallucination_phrase("subtitles by Someone"));
+        assert!(is_hallucination_phrase("Amara.org"));
+        assert!(is_hallucination_phrase("♪"));
+        assert!(is_hallucination_phrase("♪ ♪"));
         assert!(!is_hallucination_phrase(""));
         assert!(!is_hallucination_phrase("明天开会"));
         assert!(!is_hallucination_phrase("谢谢观看，明天开会"));
+        assert!(!is_hallucination_phrase("这个字幕有问题"));
     }
 
     #[test]

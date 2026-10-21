@@ -2,11 +2,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, RwLock};
 
 use smartvoice_core::{
-    detect_hardware, known_key_names, model_status_for, BackendKind, BackendStatus, CatalogModel,
-    DictationOutcome, DictationPhase, DownloadSnap, Drafted, EndpointView, Engine,
-    FallbackDecideReport, FallbackDecision, HardwareInfo, HostInfo, HotkeyAction, HotkeyEvent,
-    ReleaseStep, Role, Settings, TestReport, APP_NAME, BATCH_FALLBACK_NOTICE, FINAL_PASS_TIMEOUT,
-    RECOGNITION_TIMEOUT_NOTICE, STATUS_EVENT,
+    build_catalog, catalog_query_offline, detect_hardware, host_info_for, known_key_names,
+    model_status_for, BackendKind, BackendStatus, CatalogModel, DictationOutcome, DictationPhase,
+    DownloadSnap, Drafted, EndpointView, Engine, FallbackDecideReport, FallbackDecision,
+    HardwareInfo, HostInfo, HotkeyAction, HotkeyEvent, ReleaseStep, Role, Settings, TestReport,
+    APP_NAME, BATCH_FALLBACK_NOTICE, FINAL_PASS_TIMEOUT, RECOGNITION_TIMEOUT_NOTICE, STATUS_EVENT,
 };
 use smartvoice_core::{stream_log_enabled, stream_trace};
 use smartvoice_hotkey::{
@@ -35,17 +35,36 @@ struct AppState {
     level_epoch: AtomicU64,
 }
 
+/// UI commands give up instead of sitting behind warmup or capture start.
+const ENGINE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(8);
+
 fn lock_for<'a>(
     engine: &'a Mutex<Engine>,
     name: &str,
 ) -> Result<std::sync::MutexGuard<'a, Engine>, String> {
     let waited = std::time::Instant::now();
-    let guard = engine.lock().map_err(|err| err.to_string())?;
-    let wait_ms = waited.elapsed().as_millis();
-    if wait_ms >= 30 {
-        eprintln!("smartvoice: ui {name} engine lock wait_ms={wait_ms}");
+    loop {
+        match engine.try_lock() {
+            Ok(guard) => {
+                let wait_ms = waited.elapsed().as_millis();
+                if wait_ms >= 30 {
+                    eprintln!("smartvoice: ui {name} engine lock wait_ms={wait_ms}");
+                }
+                return Ok(guard);
+            }
+            Err(std::sync::TryLockError::Poisoned(err)) => return Ok(err.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if waited.elapsed() >= ENGINE_LOCK_WAIT {
+                    eprintln!(
+                        "smartvoice: ui {name} engine lock wait_ms={}",
+                        waited.elapsed().as_millis()
+                    );
+                    return Err("界面正忙，请再试一次".into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
     }
-    Ok(guard)
 }
 
 async fn with_engine<T, F>(
@@ -854,13 +873,18 @@ async fn backend_switch(
 #[tauri::command(rename_all = "snake_case")]
 async fn host_info(state: State<'_, AppState>) -> Result<HostInfo, String> {
     let engine = Arc::clone(&state.engine);
+    let settings = Arc::clone(&state.settings);
+    let models_dir = state.models_dir.clone();
     let started = std::time::Instant::now();
     let info = tauri::async_runtime::spawn_blocking(move || {
-        let dir = lock_for(&engine, "host_info")?.model_search_dir();
-        Ok::<_, String>(smartvoice_core::host_info(&dir))
+        if let Ok(engine) = engine.try_lock() {
+            return engine.host_info();
+        }
+        let settings = settings.read().unwrap_or_else(|err| err.into_inner());
+        host_info_for(&settings, &models_dir)
     })
     .await
-    .map_err(|err| err.to_string())??;
+    .map_err(|err| err.to_string())?;
     log_cmd("host_info", started);
     Ok(info)
 }
@@ -868,13 +892,18 @@ async fn host_info(state: State<'_, AppState>) -> Result<HostInfo, String> {
 #[tauri::command(rename_all = "snake_case")]
 async fn model_catalog(state: State<'_, AppState>) -> Result<Vec<CatalogModel>, String> {
     let engine = Arc::clone(&state.engine);
+    let settings = Arc::clone(&state.settings);
+    let models_dir = state.models_dir.clone();
     let started = std::time::Instant::now();
     let rows = tauri::async_runtime::spawn_blocking(move || {
-        let query = lock_for(&engine, "model_catalog")?.catalog_query();
-        Ok::<_, String>(smartvoice_core::build_catalog(query))
+        if let Ok(engine) = engine.try_lock() {
+            return engine.model_catalog();
+        }
+        let settings = settings.read().unwrap_or_else(|err| err.into_inner());
+        build_catalog(catalog_query_offline(&settings, &models_dir))
     })
     .await
-    .map_err(|err| err.to_string())??;
+    .map_err(|err| err.to_string())?;
     log_cmd("model_catalog", started);
     Ok(rows)
 }

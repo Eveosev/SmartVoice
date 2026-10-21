@@ -67,6 +67,9 @@ pub struct WhisperInProc {
     model_id: String,
     path: Arc<Mutex<Option<PathBuf>>>,
     runtime: Arc<WhisperCppBackend>,
+    /// Draft context kept until this backend is dropped. Release must not be
+    /// the thing that calls `ggml_metal_free`.
+    draft: Mutex<Option<(PathBuf, Arc<WhisperCppBackend>)>>,
 }
 
 impl WhisperInProc {
@@ -76,7 +79,53 @@ impl WhisperInProc {
             model_id: model_id.to_string(),
             path: Arc::new(Mutex::new(None)),
             runtime: Arc::new(WhisperCppBackend::unconfigured()),
+            draft: Mutex::new(None),
         }
+    }
+
+    /// The draft model for `path`, created once and reused for every press.
+    fn resident_draft(&self, path: &Path) -> Arc<WhisperCppBackend> {
+        let mut slot = self.draft.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some((loaded, backend)) = slot.as_ref() {
+            if loaded == path {
+                return Arc::clone(backend);
+            }
+        }
+        let backend = Arc::new(WhisperCppBackend::unconfigured());
+        backend.set_desired(path);
+        let previous = slot.replace((path.to_path_buf(), Arc::clone(&backend)));
+        drop(slot);
+        if let Some((_, old)) = previous {
+            // Freeing waits on the GPU permit. Do that off the caller so a
+            // model switch cannot sit on the engine lock during `whisper_free`.
+            std::thread::Builder::new()
+                .name("smartvoice-draft-release".into())
+                .spawn(move || drop(old))
+                .ok();
+        }
+        backend
+    }
+
+    #[cfg(test)]
+    fn draft_refs(&self, path: &Path) -> usize {
+        self.draft
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .as_ref()
+            .filter(|(loaded, _)| loaded == path)
+            .map(|(_, backend)| Arc::strong_count(backend))
+            .unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    fn draft_ptr(&self, path: &Path) -> usize {
+        self.draft
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .as_ref()
+            .filter(|(loaded, _)| loaded == path)
+            .map(|(_, backend)| Arc::as_ptr(backend) as usize)
+            .unwrap_or(0)
     }
 
     pub fn path_cell(&self) -> Arc<Mutex<Option<PathBuf>>> {
@@ -213,6 +262,16 @@ impl AsrBackend for WhisperInProc {
         self.runtime.final_threads()
     }
 
+    fn preload_draft(&self, path: &Path) {
+        if !looks_like_whisper_model(path) {
+            return;
+        }
+        let backend = self.resident_draft(path);
+        if let Err(err) = backend.activate(path, true) {
+            eprintln!("smartvoice: draft warmup skipped ({err})");
+        }
+    }
+
     fn open_stream(&self, cfg: StreamConfig) -> Result<Box<dyn AsrStream>, BackendError> {
         let Some(path) = self.path_snapshot() else {
             return Err(BackendError::unsupported("边说边出字"));
@@ -232,15 +291,12 @@ impl AsrBackend for WhisperInProc {
                 AsrError::Inference(format!("不是可用的 ggml 模型: {}", path.display())).into(),
             );
         }
-        // The draft always loads its own WhisperContext. The resident context
-        // is the final pass. whisper.cpp is not thread-safe when two states
-        // on one context run together, and Metal does not poll abort inside a
-        // GPU graph, so sharing the runtime made a stuck draft (or the press
-        // warmup) fail the final with 识别超时. `share_resident` stays on the
-        // trait so older callers compile; it no longer clones the resident.
+        // Separate context from the final pass: two states on one context are
+        // not safe to run together, and Metal does not poll abort inside a
+        // GPU graph. The Arc is cached on `self` so dropping the stream at
+        // release does not `ggml_metal_free` while the final is computing.
         let _ = share_resident;
-        let backend = Arc::new(WhisperCppBackend::unconfigured());
-        backend.set_desired(path);
+        let backend = self.resident_draft(path);
         Ok(Box::new(RollingStream::whisper(backend, model_name, cfg)))
     }
 }
@@ -373,7 +429,25 @@ mod tests {
 
         std::fs::write(&path, b"lmgg-header-only").unwrap();
         let stream = backend.open_stream(StreamConfig::default()).unwrap();
+        assert!(
+            backend.draft_refs(&path) >= 2,
+            "the stream must hold the resident draft, refs={}",
+            backend.draft_refs(&path)
+        );
+        let ptr = backend.draft_ptr(&path);
         drop(stream);
+        assert_eq!(
+            backend.draft_refs(&path),
+            1,
+            "dropping the stream must not free the draft context"
+        );
+        let again = backend.open_stream(StreamConfig::default()).unwrap();
+        assert_eq!(
+            backend.draft_ptr(&path),
+            ptr,
+            "the next press must reuse the resident draft context"
+        );
+        drop(again);
         assert_eq!(backend.runtime.context_loads(), 0);
         let _ = std::fs::remove_dir_all(&root);
     }

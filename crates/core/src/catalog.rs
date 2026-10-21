@@ -17,7 +17,7 @@ use smartvoice_backend::{
     endpoint_account, secret_hint, BackendKind, BackendState, Role, ASR_KEY_ACCOUNT,
     LLM_KEY_ACCOUNT,
 };
-use smartvoice_storage::StoredEndpoint;
+use smartvoice_storage::{AppSettings, StoredEndpoint};
 
 use crate::{CoreError, Engine};
 
@@ -123,6 +123,31 @@ pub struct EndpointProbe {
     pub secret: Option<String>,
     pub remote_model: String,
     pub allow_cloud: bool,
+}
+
+/// Catalog built from the settings snapshot. Hot flags stay false: this is
+/// the warmup fallback, when the engine mutex is busy.
+pub fn catalog_query_offline(
+    settings: &AppSettings,
+    platform_dir: &std::path::Path,
+) -> CatalogQuery {
+    let mut search = ModelSearch::from_env(settings.models_dir.as_deref());
+    if search.env_dir.is_none() {
+        search.platform_dir = platform_dir.to_path_buf();
+    }
+    CatalogQuery {
+        search,
+        snaps: BTreeMap::new(),
+        asr_model: settings.model_id.clone(),
+        llm_model: settings.llm_model.clone(),
+        fallback_model: settings.fallback_model.clone(),
+        asr_enabled: settings.asr_enabled,
+        llm_enabled: settings.llm_enabled,
+        asr_local: settings.asr_backend == "whisper_inproc",
+        asr_hot: false,
+        llm_hot: false,
+        verified: BTreeSet::new(),
+    }
 }
 
 impl Engine {

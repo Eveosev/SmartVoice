@@ -280,6 +280,40 @@ fn cancel_unblocks_an_in_flight_draft() {
     asr.clear_cancel();
 }
 
+#[test]
+fn freeing_one_context_does_not_stall_the_other() {
+    let _turn = exclusive();
+    let Some(model) = require_model("freeing_one_context_does_not_stall_the_other") else {
+        return;
+    };
+    let keep = WhisperCppBackend::open(&model).expect("open keep");
+    let drop_me = WhisperCppBackend::open(&model).expect("open drop");
+    keep.activate(&model, false).expect("load keep");
+    drop_me.activate(&model, false).expect("load drop");
+    let silence = AudioChunk {
+        sample_rate_hz: 16_000,
+        channels: 1,
+        pcm: vec![0; 8_000],
+    };
+    let (go_tx, go_rx) = std::sync::mpsc::channel();
+    let freer = std::thread::spawn(move || {
+        go_rx.recv().expect("go");
+        drop_me.unload_context();
+    });
+    let started = Instant::now();
+    let decode = std::thread::spawn(move || keep.transcribe(&silence, &english_request()));
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    go_tx.send(()).expect("send");
+    let result = decode.join().expect("decode thread");
+    freer.join().expect("free thread");
+    let elapsed = started.elapsed();
+    assert!(result.is_ok(), "final did not return: {result:?}");
+    assert!(
+        elapsed < std::time::Duration::from_secs(20),
+        "overlapped free stalled the decode: {elapsed:?}"
+    );
+}
+
 fn sine_ms(ms: usize) -> AudioChunk {
     let samples = 16 * ms;
     let pcm: Vec<i16> = (0..samples)
