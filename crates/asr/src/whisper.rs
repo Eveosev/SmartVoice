@@ -1,5 +1,8 @@
+use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, TryLockError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use whisper_rs::{
     FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState,
@@ -28,6 +31,89 @@ pub const WARMUP_SAMPLES: usize = 8_000;
 
 const FINAL_THREAD_CAP: usize = 8;
 const DRAFT_THREAD_CAP: usize = 4;
+/// How long a caller waits for the other state to leave `whisper_full`.
+/// The draft and the final pass share this mutex. Waiting forever is the
+/// release hang: the overlay stays on “正在识别…” until the lock appears.
+const SLOT_WAIT: Duration = Duration::from_secs(8);
+
+/// Abort flag and deadline polled from whisper's ggml callback.
+///
+/// The callback may run on a ggml worker thread. Only atomics are touched.
+struct CancelGate {
+    abort: AtomicBool,
+    /// Unix millis. `0` means no deadline.
+    deadline_unix_ms: AtomicU64,
+    deadline_fired: AtomicBool,
+}
+
+impl CancelGate {
+    fn new() -> Self {
+        Self {
+            abort: AtomicBool::new(false),
+            deadline_unix_ms: AtomicU64::new(0),
+            deadline_fired: AtomicBool::new(false),
+        }
+    }
+
+    fn request_cancel(&self) {
+        self.abort.store(true, Ordering::SeqCst);
+    }
+
+    fn clear_cancel(&self) {
+        self.abort.store(false, Ordering::SeqCst);
+        self.deadline_unix_ms.store(0, Ordering::SeqCst);
+        self.deadline_fired.store(false, Ordering::SeqCst);
+    }
+
+    fn arm_deadline(&self, budget: Duration) {
+        let budget_ms = u64::try_from(budget.as_millis()).unwrap_or(u64::MAX).max(1);
+        self.deadline_unix_ms
+            .store(unix_ms().saturating_add(budget_ms), Ordering::SeqCst);
+        self.deadline_fired.store(false, Ordering::SeqCst);
+    }
+
+    fn abort_requested(&self) -> bool {
+        self.abort.load(Ordering::SeqCst)
+    }
+
+    fn should_abort(&self) -> bool {
+        if self.abort.load(Ordering::SeqCst) {
+            return true;
+        }
+        let deadline = self.deadline_unix_ms.load(Ordering::SeqCst);
+        if deadline == 0 {
+            return false;
+        }
+        if unix_ms() >= deadline {
+            self.deadline_fired.store(true, Ordering::SeqCst);
+            return true;
+        }
+        false
+    }
+
+    fn take_deadline_fired(&self) -> bool {
+        self.deadline_fired.swap(false, Ordering::SeqCst)
+    }
+}
+
+fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+/// # Safety
+/// `data` is null or points at a live [`CancelGate`]. whisper.cpp calls this
+/// from the thread inside `whisper_full`, which does not outlive the backend
+/// borrow that installed the pointer.
+unsafe extern "C" fn abort_from_gate(data: *mut c_void) -> bool {
+    if data.is_null() {
+        return false;
+    }
+    let gate = unsafe { &*(data.cast::<CancelGate>()) };
+    gate.should_abort()
+}
 
 pub fn capped_threads(parallelism: usize, cap: usize) -> i32 {
     let n = parallelism.max(1);
@@ -111,8 +197,12 @@ impl Slot {
 }
 
 /// whisper.cpp backend. The ggml context is created once per path and reused.
+///
+/// `final_state` and `draft_state` share `inner`. A decode holds that mutex for
+/// the whole `whisper_full`, so the other pass must not wait on it forever.
 pub struct WhisperCppBackend {
     inner: Mutex<Slot>,
+    gate: CancelGate,
 }
 
 impl Default for WhisperCppBackend {
@@ -125,7 +215,27 @@ impl WhisperCppBackend {
     pub fn unconfigured() -> Self {
         Self {
             inner: Mutex::new(Slot::empty()),
+            gate: CancelGate::new(),
         }
+    }
+
+    /// Ask the in-flight `whisper_full` to return. Does not take the slot lock.
+    pub fn request_cancel(&self) {
+        self.gate.request_cancel();
+    }
+
+    /// Drop a previous release's abort so the next final pass can run.
+    pub fn clear_cancel(&self) {
+        self.gate.clear_cancel();
+    }
+
+    /// `whisper_full` returns `识别超时` once this budget elapses.
+    pub fn arm_deadline(&self, budget: Duration) {
+        self.gate.arm_deadline(budget);
+    }
+
+    pub fn final_threads(&self) -> i32 {
+        thread_count(FINAL_THREAD_CAP)
     }
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self, AsrError> {
@@ -216,7 +326,8 @@ impl WhisperCppBackend {
     }
 
     fn ensure(&self, warmup: bool) -> Result<(), AsrError> {
-        let mut slot = self.lock();
+        let gate = std::ptr::from_ref(&self.gate);
+        let mut slot = self.lock_timed()?;
         let Some(desired) = slot.desired.clone() else {
             return Err(AsrError::NotConfigured);
         };
@@ -224,7 +335,7 @@ impl WhisperCppBackend {
             LeaseOp::Reuse => {
                 slot.last_reused = true;
                 if warmup && !slot.warmed {
-                    warm_final(&mut slot)?;
+                    warm_final(&mut slot, gate)?;
                 }
                 Ok(())
             }
@@ -245,7 +356,7 @@ impl WhisperCppBackend {
                 slot.warmed = false;
                 slot.last_reused = false;
                 if warmup {
-                    warm_final(&mut slot)?;
+                    warm_final(&mut slot, gate)?;
                 }
                 Ok(())
             }
@@ -254,6 +365,24 @@ impl WhisperCppBackend {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Slot> {
         self.inner.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    /// Same mutex as [`Self::lock`], but it gives up instead of waiting out a
+    /// draft that is stuck inside `whisper_full`.
+    fn lock_timed(&self) -> Result<std::sync::MutexGuard<'_, Slot>, AsrError> {
+        let started = Instant::now();
+        loop {
+            match self.inner.try_lock() {
+                Ok(guard) => return Ok(guard),
+                Err(TryLockError::Poisoned(err)) => return Ok(err.into_inner()),
+                Err(TryLockError::WouldBlock) => {
+                    if self.gate.abort_requested() || started.elapsed() >= SLOT_WAIT {
+                        return Err(AsrError::Inference("识别超时".into()));
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
     }
 }
 
@@ -276,7 +405,7 @@ fn load_states(path: &Path) -> Result<States, AsrError> {
     })
 }
 
-fn warm_final(slot: &mut Slot) -> Result<(), AsrError> {
+fn warm_final(slot: &mut Slot, gate: *const CancelGate) -> Result<(), AsrError> {
     let states = slot.states.as_mut().ok_or(AsrError::NotConfigured)?;
     let silence = AudioChunk {
         sample_rate_hz: 16_000,
@@ -288,7 +417,14 @@ fn warm_final(slot: &mut Slot) -> Result<(), AsrError> {
         hotwords: Vec::new(),
         initial_prompt: None,
     };
-    decode(&mut states.final_state, &silence, &req, FINAL_THREAD_CAP)?;
+    decode(
+        &mut states.final_state,
+        &silence,
+        &req,
+        FINAL_THREAD_CAP,
+        gate,
+        false,
+    )?;
     slot.warmed = true;
     Ok(())
 }
@@ -298,6 +434,8 @@ fn decode(
     audio: &AudioChunk,
     req: &AsrRequest,
     thread_cap: usize,
+    gate: *const CancelGate,
+    draft: bool,
 ) -> Result<Transcript, AsrError> {
     let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
     params.set_print_special(false);
@@ -305,7 +443,18 @@ fn decode(
     params.set_print_realtime(false);
     params.set_print_timestamps(false);
     params.set_translate(false);
-    params.set_n_threads(thread_count(thread_cap));
+    let threads = thread_count(thread_cap);
+    params.set_n_threads(threads);
+    // The default ladder reruns the utterance at 0.0, 0.2, 0.4, … when the
+    // logprob check fails. That is a second (and third) full decode, not beam
+    // search, and it is what makes one release look stuck.
+    params.set_temperature(0.0);
+    params.set_temperature_inc(0.0);
+    if draft {
+        params.set_no_context(true);
+        params.set_single_segment(true);
+        params.set_no_timestamps(true);
+    }
     let lang = match req.language_hint.as_deref() {
         Some(lang) if !lang.is_empty() && lang != "auto" => lang.to_string(),
         _ => "auto".to_string(),
@@ -315,12 +464,24 @@ fn decode(
     if !prompt.is_empty() {
         params.set_initial_prompt(&prompt);
     }
+    // The pointer stays valid for this `full`: `gate` lives on the backend
+    // the caller is borrowing. `set_abort_callback_safe` stores a different
+    // pointer than its trampoline reads, so it is not used.
+    unsafe {
+        params.set_abort_callback(Some(abort_from_gate));
+        params.set_abort_callback_user_data(gate.cast_mut().cast());
+    }
     let mut float = vec![0.0f32; audio.pcm.len()];
     whisper_rs::convert_integer_to_float_audio(&audio.pcm, &mut float)
         .map_err(|err| AsrError::Inference(err.to_string()))?;
-    state
-        .full(params, &float)
-        .map_err(|err| AsrError::Inference(err.to_string()))?;
+    let full_result = state.full(params, &float);
+    let gate_ref = unsafe { &*gate };
+    let timed_out = gate_ref.take_deadline_fired();
+    let aborted = gate_ref.abort_requested();
+    if timed_out || aborted {
+        return Err(AsrError::Inference("识别超时".into()));
+    }
+    full_result.map_err(|err| AsrError::Inference(err.to_string()))?;
 
     let mut segments = Vec::new();
     let mut text = String::new();
@@ -356,16 +517,21 @@ impl AsrBackend for WhisperCppBackend {
     }
 
     fn transcribe(&self, audio: &AudioChunk, req: &AsrRequest) -> Result<Transcript, AsrError> {
-        if self.lock().desired.is_none() {
-            return Err(AsrError::NotConfigured);
-        }
+        self.ensure(false)?;
         if audio.pcm.is_empty() {
             return Ok(Transcript::default());
         }
-        self.ensure(false)?;
-        let mut slot = self.lock();
+        let gate = std::ptr::from_ref(&self.gate);
+        let mut slot = self.lock_timed()?;
         let states = slot.states.as_mut().ok_or(AsrError::NotConfigured)?;
-        decode(&mut states.final_state, audio, req, FINAL_THREAD_CAP)
+        decode(
+            &mut states.final_state,
+            audio,
+            req,
+            FINAL_THREAD_CAP,
+            gate,
+            false,
+        )
     }
 }
 
@@ -376,16 +542,21 @@ impl WhisperCppBackend {
         audio: &AudioChunk,
         req: &AsrRequest,
     ) -> Result<Transcript, AsrError> {
-        if self.lock().desired.is_none() {
-            return Err(AsrError::NotConfigured);
-        }
+        self.ensure(false)?;
         if audio.pcm.is_empty() {
             return Ok(Transcript::default());
         }
-        self.ensure(false)?;
-        let mut slot = self.lock();
+        let gate = std::ptr::from_ref(&self.gate);
+        let mut slot = self.lock_timed()?;
         let states = slot.states.as_mut().ok_or(AsrError::NotConfigured)?;
-        decode(&mut states.draft_state, audio, req, DRAFT_THREAD_CAP)
+        decode(
+            &mut states.draft_state,
+            audio,
+            req,
+            DRAFT_THREAD_CAP,
+            gate,
+            true,
+        )
     }
 }
 
@@ -425,6 +596,23 @@ mod tests {
         };
         let path = Path::new("/models/whisper-base/ggml-base.bin");
         assert!(matches!(lease.request(path), LeaseOp::Load(_)));
+    }
+
+    #[test]
+    fn cancel_gate_trips_on_request_and_on_a_passed_deadline() {
+        let gate = CancelGate::new();
+        assert!(!gate.should_abort());
+        gate.arm_deadline(Duration::from_millis(1));
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(gate.should_abort());
+        assert!(gate.take_deadline_fired());
+        gate.clear_cancel();
+        assert!(!gate.should_abort());
+        gate.request_cancel();
+        assert!(gate.should_abort());
+        assert!(!gate.take_deadline_fired());
+        gate.clear_cancel();
+        assert!(!gate.abort_requested());
     }
 
     #[test]

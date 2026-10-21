@@ -54,6 +54,10 @@ pub use stream::{discard_reason, DiscardReason, StreamPhase, StreamSession};
 
 pub const APP_NAME: &str = "SmartVoice";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Hard cap for the final whisper pass after release. Past this, the session
+/// ends with [`RECOGNITION_TIMEOUT_NOTICE`] and the overlay returns to idle.
+pub const FINAL_PASS_TIMEOUT: Duration = Duration::from_secs(20);
+pub const RECOGNITION_TIMEOUT_NOTICE: &str = "识别超时，请再试一次";
 
 #[derive(Debug, Error)]
 pub enum CoreError {
@@ -506,7 +510,26 @@ impl Engine {
         &mut self,
         on_download: impl FnMut(u64, Option<u64>),
     ) -> Result<DictationOutcome, CoreError> {
+        let release_at = std::time::Instant::now();
+        // The callback must stop touching the pipe before we join the feeder.
+        self.capture.release_input();
         let rolling_report = self.stop_rolling();
+        let wait_ms = u64::try_from(release_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let drafts_dropped = rolling_report
+            .as_ref()
+            .map(|report| report.stats.dropped)
+            .unwrap_or(0);
+        if rolling_report
+            .as_ref()
+            .is_some_and(|report| report.draft_abandoned)
+        {
+            let audio_ms = self.stop_capture_ms();
+            Self::log_final_start(wait_ms, audio_ms, drafts_dropped);
+            if let Some(report) = rolling_report.as_ref() {
+                rolling::log_stream_vs_final(report, "");
+            }
+            return Ok(self.recognition_timeout(audio_ms));
+        }
         if !matches!(self.phase, DictationPhase::Recording) {
             if self.capture.is_running() {
                 let _ = self.capture.stop();
@@ -514,6 +537,7 @@ impl Engine {
             return Err(CoreError::NotRecording);
         }
         let stopped = self.capture.stop_detailed()?;
+        Self::log_final_start(wait_ms, stopped.duration_ms, drafts_dropped);
         if stream::discard_reason(stopped.duration_ms, stopped.saw_speech).is_some() {
             if let Some(report) = rolling_report.as_ref() {
                 rolling::log_stream_vs_final(report, "");
@@ -534,14 +558,61 @@ impl Engine {
                 notice: Some("没有听到声音".into()),
             });
         }
+        let duration_ms = stopped.duration_ms;
+        let samples = stopped.chunk.pcm.len();
         let chunk = stopped.chunk;
         self.phase = DictationPhase::Transcribing;
+        self.backends.arm_final_budget(FINAL_PASS_TIMEOUT);
+        let decode_at = std::time::Instant::now();
         let outcome = self.transcribe_chunk(chunk, on_download);
+        self.backends.clear_final_budget();
+        let decode_ms = u64::try_from(decode_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        Self::log_final_decode(
+            decode_ms,
+            duration_ms,
+            self.backends.asr_final_threads(),
+            samples,
+        );
+        if outcome.as_ref().is_err_and(Self::is_recognition_timeout) {
+            if let Some(report) = rolling_report.as_ref() {
+                rolling::log_stream_vs_final(report, "");
+            }
+            return Ok(self.recognition_timeout(duration_ms));
+        }
         if let (Some(report), Ok(out)) = (rolling_report.as_ref(), outcome.as_ref()) {
             rolling::log_stream_vs_final(report, &out.record.transcript);
         }
         self.finish_session();
         outcome
+    }
+
+    pub fn request_asr_cancel(&self) {
+        self.backends.cancel_asr();
+    }
+
+    fn stop_capture_ms(&mut self) -> u64 {
+        self.capture
+            .stop_detailed()
+            .map(|stopped| stopped.duration_ms)
+            .unwrap_or(0)
+    }
+
+    fn recognition_timeout(&mut self, duration_ms: u64) -> DictationOutcome {
+        self.finish_session();
+        DictationOutcome {
+            record: HistoryRecord {
+                id: Uuid::new_v4().to_string(),
+                mode: "voice_transcript".into(),
+                transcript: String::new(),
+                refined_text: String::new(),
+                duration_ms,
+                audio_path: None,
+                model: None,
+                created_at: now_secs(),
+            },
+            injected: false,
+            notice: Some(RECOGNITION_TIMEOUT_NOTICE.to_string()),
+        }
     }
 
     pub fn transcribe_chunk(
@@ -667,6 +738,28 @@ impl Engine {
             injected,
             notice: None,
         }))
+    }
+
+    fn is_recognition_timeout(err: &CoreError) -> bool {
+        err.to_string().contains("识别超时")
+    }
+
+    fn log_final_start(wait_ms: u64, audio_ms: u64, drafts_dropped: u64) {
+        if !rolling::stream_log_enabled() {
+            return;
+        }
+        eprintln!(
+        "smartvoice: final start wait_ms={wait_ms} audio_ms={audio_ms} drafts_dropped={drafts_dropped}"
+    );
+    }
+
+    fn log_final_decode(decode_ms: u64, audio_ms: u64, threads: i32, samples: usize) {
+        if !rolling::stream_log_enabled() {
+            return;
+        }
+        eprintln!(
+        "smartvoice: final decode_ms={decode_ms} audio_ms={audio_ms} threads={threads} samples={samples}"
+    );
     }
 
     /// Native sidecar health is M1-6. Until then a session never claims Native.

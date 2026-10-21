@@ -186,6 +186,10 @@ pub trait AsrStream: Send {
     fn stats(&self) -> StreamStats {
         StreamStats::default()
     }
+    /// True when release gave up waiting for an in-flight draft step.
+    fn abandoned(&self) -> bool {
+        false
+    }
     fn shutdown(&mut self) {}
 }
 

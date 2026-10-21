@@ -9,6 +9,13 @@ use std::time::Instant;
 use smartvoice_asr::{AsrBackend, AsrRequest, WhisperCppBackend};
 use smartvoice_audio::{load_wav, AudioChunk};
 
+/// whisper.cpp uses a process-wide CPU pool. These tests take turns so a
+/// neighbour's 8 s decode cannot trip the slot timeout.
+fn exclusive() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|err| err.into_inner())
+}
+
 fn model_path() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("SMARTVOICE_WHISPER_MODEL") {
         let path = PathBuf::from(p);
@@ -54,6 +61,7 @@ fn english_request() -> AsrRequest {
 
 #[test]
 fn transcribe_hello_smartvoice_wav() {
+    let _turn = exclusive();
     let Some(model) = require_model("transcribe_hello_smartvoice_wav") else {
         return;
     };
@@ -104,6 +112,7 @@ fn transcribe_hello_smartvoice_wav() {
 
 #[test]
 fn warmup_then_transcribe_loads_the_context_once() {
+    let _turn = exclusive();
     let Some(model) = require_model("warmup_then_transcribe_loads_the_context_once") else {
         return;
     };
@@ -124,6 +133,7 @@ fn warmup_then_transcribe_loads_the_context_once() {
 
 #[test]
 fn model_change_reloads_only_after_the_session_ends() {
+    let _turn = exclusive();
     let Some(model) = require_model("model_change_reloads_only_after_the_session_ends") else {
         return;
     };
@@ -152,6 +162,7 @@ fn model_change_reloads_only_after_the_session_ends() {
 
 #[test]
 fn draft_step_reports_latency_on_a_1200ms_window() {
+    let _turn = exclusive();
     let Some(model) = require_model("draft_step_reports_latency_on_a_1200ms_window") else {
         return;
     };
@@ -187,4 +198,99 @@ fn draft_step_reports_latency_on_a_1200ms_window() {
     assert_eq!(asr.context_loads(), 1);
     assert!(asr.resident_states() >= 2);
     assert!(step_ms < 30_000, "draft step too slow: {step_ms}ms");
+}
+
+#[test]
+fn baseline_final_waits_while_a_draft_holds_the_slot() {
+    let _turn = exclusive();
+    let Some(model) = require_model("baseline_final_waits_while_a_draft_holds_the_slot") else {
+        return;
+    };
+    let asr = std::sync::Arc::new(WhisperCppBackend::open(&model).expect("open"));
+    asr.activate(&model, false).expect("load");
+    let draft_pcm = sine_ms(1_200);
+    let final_pcm = sine_ms(2_000);
+    let asr_draft = std::sync::Arc::clone(&asr);
+    let entered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let entered_flag = std::sync::Arc::clone(&entered);
+    let worker = std::thread::spawn(move || {
+        entered_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        asr_draft
+            .transcribe_draft(&draft_pcm, &english_request())
+            .expect("draft")
+    });
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    while !entered.load(std::sync::atomic::Ordering::SeqCst) {
+        if Instant::now() > deadline {
+            panic!("draft thread did not start");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    let started = Instant::now();
+    let transcript = asr
+        .transcribe(&final_pcm, &english_request())
+        .expect("final");
+    let waited_ms = started.elapsed().as_millis();
+    let _ = worker.join().expect("draft thread");
+    let alone = Instant::now();
+    asr.transcribe(&final_pcm, &english_request())
+        .expect("final alone");
+    let alone_ms = alone.elapsed().as_millis();
+    eprintln!("BASELINE_FINAL_WHILE_DRAFT_MS={waited_ms}");
+    eprintln!("BASELINE_FINAL_ALONE_MS={alone_ms}");
+    eprintln!("BASELINE_FINAL_TEXT={}", transcript.text);
+    assert!(waited_ms < 60_000, "final never returned: {waited_ms}ms");
+}
+
+#[test]
+fn cancel_unblocks_an_in_flight_draft() {
+    let _turn = exclusive();
+    let Some(model) = require_model("cancel_unblocks_an_in_flight_draft") else {
+        return;
+    };
+    let asr = std::sync::Arc::new(WhisperCppBackend::open(&model).expect("open"));
+    asr.activate(&model, false).expect("load");
+    let draft_pcm = sine_ms(8_000);
+    let asr_draft = std::sync::Arc::clone(&asr);
+    let entered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let entered_flag = std::sync::Arc::clone(&entered);
+    let worker = std::thread::spawn(move || {
+        entered_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        asr_draft.transcribe_draft(&draft_pcm, &english_request())
+    });
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    while !entered.load(std::sync::atomic::Ordering::SeqCst) {
+        if Instant::now() > deadline {
+            panic!("draft thread did not start");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(40));
+    let started = Instant::now();
+    asr.request_cancel();
+    let result = worker.join().expect("draft thread");
+    let abort_ms = started.elapsed().as_millis();
+    eprintln!("ABORT_DRAFT_MS={abort_ms}");
+    eprintln!("ABORT_DRAFT_RESULT={result:?}");
+    assert!(
+        abort_ms < 3_000,
+        "cancel did not unblock the in-flight draft: {abort_ms}ms"
+    );
+    asr.clear_cancel();
+}
+
+fn sine_ms(ms: usize) -> AudioChunk {
+    let samples = 16 * ms;
+    let pcm: Vec<i16> = (0..samples)
+        .map(|i| {
+            let s = (i as f32 * 220.0 * std::f32::consts::TAU / 16_000.0).sin();
+            (s * 8_000.0) as i16
+        })
+        .collect();
+    AudioChunk {
+        sample_rate_hz: 16_000,
+        channels: 1,
+        pcm,
+    }
 }

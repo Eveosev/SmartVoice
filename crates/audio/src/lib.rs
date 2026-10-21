@@ -416,12 +416,18 @@ impl AudioCapture {
         Ok(())
     }
 
+    /// Stop the capture callback from taking the pipe lock. Does not drop the
+    /// cpal stream; that drop can wait on CoreAudio until the callback returns.
+    pub fn release_input(&self) {
+        self.running.store(false, Ordering::SeqCst);
+    }
+
     pub fn stop(&mut self) -> Result<AudioChunk, AudioError> {
         Ok(self.stop_detailed()?.chunk)
     }
 
     pub fn stop_detailed(&mut self) -> Result<CaptureStop, AudioError> {
-        self.running.store(false, Ordering::Relaxed);
+        self.release_input();
         self.stop_stream();
         let mut pipe = self
             .pipe
@@ -451,7 +457,16 @@ impl AudioCapture {
     }
 
     fn stop_stream(&mut self) {
-        self.stream = StreamSlot(None);
+        let slot = std::mem::replace(&mut self.stream, StreamSlot(None));
+        if slot.0.is_none() {
+            return;
+        }
+        // Dropping a cpal stream waits until the input callback returns. On
+        // macOS that wait can sit forever if the callback is blocked, and the
+        // dictation thread is the one the overlay is waiting on. Detach the drop.
+        let _ = std::thread::Builder::new()
+            .name("smartvoice-audio-stop".into())
+            .spawn(move || drop(slot));
     }
 
     fn fresh_pipe(&self, from_hz: u32, channels: u16) -> CapturePipe {

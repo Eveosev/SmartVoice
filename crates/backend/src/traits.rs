@@ -75,6 +75,14 @@ pub trait AsrBackend: Send + Sync {
         let _ = cfg;
         Err(BackendError::unsupported("边说边出字"))
     }
+    fn cancel_inference(&self) {}
+    fn arm_final_budget(&self, budget: std::time::Duration) {
+        let _ = budget;
+    }
+    fn clear_final_budget(&self) {}
+    fn final_threads(&self) -> i32 {
+        0
+    }
     /// `share_resident` reuses this process's whisper context when the path matches.
     /// A different draft file loads its own context and does not retarget the resident one.
     fn open_stream_at(

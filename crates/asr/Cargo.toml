@@ -18,3 +18,9 @@ sha1.workspace = true
 sha2.workspace = true
 toml.workspace = true
 dirs.workspace = true
+
+# Metal is off unless this feature is on. whisper-rs-sys turns GGML_METAL off
+# by default, even on Apple where ggml would otherwise enable it. Linux builds
+# do not see this target block. CoreML needs a separate encoder file, so it stays off.
+[target.'cfg(target_os = "macos")'.dependencies]
+whisper-rs = { workspace = true, features = ["metal"] }

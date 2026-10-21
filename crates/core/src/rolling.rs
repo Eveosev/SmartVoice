@@ -37,6 +37,8 @@ pub struct PartialEvent {
 pub struct RollingReport {
     pub stream_text: String,
     pub stats: StreamStats,
+    /// The draft thread was still inside whisper when release stopped waiting.
+    pub draft_abandoned: bool,
 }
 
 pub struct RollingHandle {
@@ -44,6 +46,7 @@ pub struct RollingHandle {
     events: Arc<Mutex<Vec<PartialEvent>>>,
     stream_text: Arc<Mutex<String>>,
     stats: Arc<Mutex<StreamStats>>,
+    abandoned: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -61,6 +64,7 @@ impl RollingHandle {
                 .unwrap_or_else(|err| err.into_inner())
                 .clone(),
             stats: *self.stats.lock().unwrap_or_else(|err| err.into_inner()),
+            draft_abandoned: self.abandoned.load(Ordering::SeqCst),
         }
     }
 
@@ -93,14 +97,23 @@ pub fn spawn_rolling(launch: RollingLaunch) -> RollingHandle {
     let events = Arc::new(Mutex::new(Vec::new()));
     let stream_text = Arc::new(Mutex::new(String::new()));
     let stats = Arc::new(Mutex::new(StreamStats::default()));
+    let abandoned = Arc::new(AtomicBool::new(false));
     let stop_flag = Arc::clone(&stop);
     let events_slot = Arc::clone(&events);
     let text_slot = Arc::clone(&stream_text);
     let stats_slot = Arc::clone(&stats);
+    let abandoned_slot = Arc::clone(&abandoned);
     let join = std::thread::Builder::new()
         .name("smartvoice-rolling".into())
         .spawn(move || {
-            run_feeder(launch, &stop_flag, &events_slot, &text_slot, &stats_slot);
+            run_feeder(
+                launch,
+                &stop_flag,
+                &events_slot,
+                &text_slot,
+                &stats_slot,
+                &abandoned_slot,
+            );
         })
         .ok();
     if join.is_none() {
@@ -111,6 +124,7 @@ pub fn spawn_rolling(launch: RollingLaunch) -> RollingHandle {
         events,
         stream_text,
         stats,
+        abandoned,
         join,
     }
 }
@@ -121,6 +135,7 @@ fn run_feeder(
     events: &Mutex<Vec<PartialEvent>>,
     stream_text: &Mutex<String>,
     stats_slot: &Mutex<StreamStats>,
+    abandoned: &AtomicBool,
 ) {
     let mut aligner = StableAligner::new(launch.confirm.max(1), launch.lookback_ms);
     aligner.set_revision_enabled(launch.revision_enabled);
@@ -187,6 +202,7 @@ fn run_feeder(
     }
 
     launch.stream.shutdown();
+    abandoned.store(launch.stream.abandoned(), Ordering::SeqCst);
     let stats = launch.stream.stats();
     *stream_text.lock().unwrap_or_else(|err| err.into_inner()) = aligner.stream_text();
     *stats_slot.lock().unwrap_or_else(|err| err.into_inner()) = stats;
@@ -408,7 +424,7 @@ mod tests {
         let mut stream = RollingStream::with_decoder(
             StreamConfig::default(),
             "script",
-            move |_pcm, _s, _e, _p| lines.pop_front().unwrap_or_default(),
+            move |_pcm, _s, _e, _p, _cancel| lines.pop_front().unwrap_or_default(),
         );
         stream.set_speech(true);
         let mut aligner = StableAligner::new(2, 8_000);
@@ -488,6 +504,69 @@ mod tests {
         assert_eq!(got[0].partial, "今天通付");
         assert_eq!(got[0].model, "script");
         drop(handle);
+    }
+
+    #[test]
+    fn release_joins_the_feeder_while_a_draft_step_is_in_flight() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{mpsc, Arc};
+        let capture = AudioCapture::new();
+        capture.set_running_for_test(true);
+        let started = Arc::new(AtomicBool::new(false));
+        let started_flag = Arc::clone(&started);
+        let stream = RollingStream::with_decoder(
+            StreamConfig::default(),
+            "script",
+            move |_pcm, _s, _e, _p, cancel| {
+                if started_flag
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+                {
+                    let deadline = Instant::now() + Duration::from_secs(8);
+                    while !cancel.load(Ordering::SeqCst) {
+                        if Instant::now() > deadline {
+                            return String::new();
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                String::new()
+            },
+        );
+        let handle = spawn_rolling(RollingLaunch {
+            view: capture.view(),
+            stream: Box::new(stream),
+            prompt: String::new(),
+            confirm: 2,
+            lookback_ms: 8_000,
+            revision_enabled: true,
+            session_id: "release".into(),
+        });
+        let tone: Vec<i16> = (0..16_000 * 16 / 10)
+            .map(|i| {
+                let s = (i as f32 * 220.0 * std::f32::consts::TAU / 16_000.0).sin() * 0.3;
+                (s * 32767.0) as i16
+            })
+            .collect();
+        capture.inject_16k_for_test(&tone);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !started.load(Ordering::SeqCst) {
+            if Instant::now() > deadline {
+                panic!("feeder did not start a draft step");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        capture.inject_16k_for_test(&tone);
+        std::thread::sleep(Duration::from_millis(40));
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            drop(handle);
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(2)).unwrap_or_else(|_| {
+            panic!("release hung while a draft step was in flight and the queue was full");
+        });
+        capture.set_running_for_test(false);
     }
 
     fn search_at(root: &Path) -> ModelSearch {

@@ -39,7 +39,7 @@ pub use manager::{
     StatusListener,
 };
 pub use openai_http::{ClientConfig, OpenAiCompatClient};
-pub use rolling::{plan_window, RollingStream, WindowInput, WindowPlan};
+pub use rolling::{backoff_hop, plan_window, RollingStream, WindowInput, WindowPlan};
 pub use runtime::block_on;
 pub use secrets::{
     endpoint_account, secret_hint, MemorySecretStore, OsSecretStore, SecretStore, ASR_KEY_ACCOUNT,

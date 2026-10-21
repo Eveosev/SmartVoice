@@ -725,6 +725,27 @@ impl BackendManager {
         asr.open_stream_at(path, model_name, cfg, share_resident)
     }
 
+    /// Ask an in-flight whisper decode to return. Does not take the manager lock
+    /// across the wait, and does not take the whisper slot lock.
+    pub fn cancel_asr(&self) {
+        let asr = self.lock().asr.clone();
+        asr.cancel_inference();
+    }
+
+    pub fn arm_final_budget(&self, budget: std::time::Duration) {
+        let asr = self.lock().asr.clone();
+        asr.arm_final_budget(budget);
+    }
+
+    pub fn clear_final_budget(&self) {
+        let asr = self.lock().asr.clone();
+        asr.clear_final_budget();
+    }
+
+    pub fn asr_final_threads(&self) -> i32 {
+        self.lock().asr.final_threads()
+    }
+
     /// Hold or release the resident whisper context with the dictation press.
     pub fn set_dictation_live(&self, live: bool) {
         let asr = {

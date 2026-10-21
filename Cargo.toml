@@ -57,3 +57,13 @@ arboard = "3"
 enigo = "0.3"
 evdev = "0.13"
 rdev = "0.5"
+
+# whisper.cpp is already RelWithDebInfo in debug (`whisper-rs-sys` forces that
+# because -O0 is unusable). These opt-levels keep the Rust bindings out of -O0
+# when `tauri dev` builds the workspace. Not `package."*"`, so the rest of the
+# debug profile stays unoptimized.
+[profile.dev.package.whisper-rs]
+opt-level = 3
+
+[profile.dev.package.whisper-rs-sys]
+opt-level = 3

@@ -192,6 +192,23 @@ impl AsrBackend for WhisperInProc {
         }
     }
 
+    fn cancel_inference(&self) {
+        self.runtime.request_cancel();
+    }
+
+    fn arm_final_budget(&self, budget: std::time::Duration) {
+        self.runtime.clear_cancel();
+        self.runtime.arm_deadline(budget);
+    }
+
+    fn clear_final_budget(&self) {
+        self.runtime.clear_cancel();
+    }
+
+    fn final_threads(&self) -> i32 {
+        self.runtime.final_threads()
+    }
+
     fn open_stream(&self, cfg: StreamConfig) -> Result<Box<dyn AsrStream>, BackendError> {
         let Some(path) = self.path_snapshot() else {
             return Err(BackendError::unsupported("边说边出字"));

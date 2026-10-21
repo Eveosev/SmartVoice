@@ -1,11 +1,11 @@
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 
 use smartvoice_core::{
     detect_hardware, known_key_names, BackendKind, BackendStatus, CatalogModel, DictationOutcome,
     DictationPhase, DownloadSnap, EndpointView, Engine, FallbackDecideReport, FallbackDecision,
     HardwareInfo, HostInfo, HotkeyAction, HotkeyEvent, Role, Settings, TestReport, APP_NAME,
-    BATCH_FALLBACK_NOTICE, STATUS_EVENT,
+    BATCH_FALLBACK_NOTICE, FINAL_PASS_TIMEOUT, RECOGNITION_TIMEOUT_NOTICE, STATUS_EVENT,
 };
 use smartvoice_hotkey::{
     dictation_hotkey_effect, DictationActivity, DictationHotkeyEffect, HotkeyWatcher, KeyBinding,
@@ -167,33 +167,84 @@ fn spawn_level_pump(app: &AppHandle) {
 }
 
 fn finish_locked(app: &AppHandle) -> Result<DictationOutcome, String> {
+    let hotkey_ok = HotkeyWatcher::probe().is_ok();
     emit_state(
         app,
-        Some(ui(
-            DictationPhase::Transcribing,
-            None,
-            None,
-            HotkeyWatcher::probe().is_ok(),
-        )),
+        Some(ui(DictationPhase::Transcribing, None, None, hotkey_ok)),
     );
-    let state = app.state::<AppState>();
-    let mut engine = state.engine.lock().map_err(|e| e.to_string())?;
-    let app_clone = app.clone();
-    let out = engine
-        .finish_dictation(move |received, total| {
-            let _ = app_clone.emit(
-                "dictation-state",
-                ui(
-                    DictationPhase::Downloading { received, total },
+    let finished = Arc::new(AtomicBool::new(false));
+    let finished_flag = Arc::clone(&finished);
+    let watch_app = app.clone();
+    std::thread::Builder::new()
+        .name("smartvoice-final-budget".into())
+        .spawn(move || {
+            std::thread::sleep(FINAL_PASS_TIMEOUT + std::time::Duration::from_secs(5));
+            if finished_flag.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            if let Ok(engine) = watch_app.state::<AppState>().engine.try_lock() {
+                engine.request_asr_cancel();
+            }
+            emit_state(
+                &watch_app,
+                Some(ui(
+                    DictationPhase::Idle,
                     None,
-                    None,
-                    true,
-                ),
+                    Some(RECOGNITION_TIMEOUT_NOTICE.to_string()),
+                    HotkeyWatcher::probe().is_ok(),
+                )),
             );
         })
-        .map_err(|e| e.to_string())?;
-    let history_id = out.record.id.clone();
+        .expect("final budget");
+    let state = app.state::<AppState>();
+    let mut engine = match state.engine.lock() {
+        Ok(engine) => engine,
+        Err(err) => {
+            finished.store(true, Ordering::SeqCst);
+            let message = err.to_string();
+            emit_state(
+                app,
+                Some(ui(
+                    DictationPhase::Idle,
+                    None,
+                    Some(message.clone()),
+                    hotkey_ok,
+                )),
+            );
+            return Err(message);
+        }
+    };
+    let app_clone = app.clone();
+    let result = engine.finish_dictation(move |received, total| {
+        let _ = app_clone.emit(
+            "dictation-state",
+            ui(
+                DictationPhase::Downloading { received, total },
+                None,
+                None,
+                true,
+            ),
+        );
+    });
     drop(engine);
+    finished.store(true, Ordering::SeqCst);
+    let out = match result {
+        Ok(out) => out,
+        Err(err) => {
+            let message = err.to_string();
+            emit_state(
+                app,
+                Some(ui(
+                    DictationPhase::Idle,
+                    None,
+                    Some(message.clone()),
+                    hotkey_ok,
+                )),
+            );
+            return Err(message);
+        }
+    };
+    let history_id = out.record.id.clone();
     let applied_cards = app
         .state::<AppState>()
         .engine
@@ -217,7 +268,7 @@ fn finish_locked(app: &AppHandle) -> Result<DictationOutcome, String> {
                 Some(out.record.refined_text.clone())
             },
             error: notice,
-            hotkey_ok: HotkeyWatcher::probe().is_ok(),
+            hotkey_ok,
             applied_cards,
         }),
     );
