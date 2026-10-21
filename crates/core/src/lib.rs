@@ -22,7 +22,8 @@ use smartvoice_asr::{
 };
 use smartvoice_audio::{list_input_devices, AudioCapture, AudioChunk, AudioDeviceInfo};
 use smartvoice_backend::{
-    BackendProfile, DictateReport, OsSecretStore, SecretStore, ASR_KEY_ACCOUNT, LLM_KEY_ACCOUNT,
+    ggml_present, selected_stream_cap, session_stream_choice, BackendProfile, DictateReport,
+    OsSecretStore, SecretStore, ASR_KEY_ACCOUNT, LLM_KEY_ACCOUNT,
 };
 use smartvoice_hotkey::{HotkeyWatcher, KeyBinding};
 use smartvoice_inject::{default_injector, FocusKind, Injector};
@@ -38,7 +39,7 @@ use uuid::Uuid;
 pub use smartvoice_backend::{
     detect_hardware, host_info, BackendKind, BackendManager, BackendState, BackendStatus,
     FallbackDecideReport, FallbackDecision, FallbackPolicy, HardwareInfo, HostInfo, Role,
-    StatusListener, TestReport, STATUS_EVENT,
+    StatusListener, StreamMode, TestReport, BATCH_FALLBACK_NOTICE, STATUS_EVENT,
 };
 pub use smartvoice_hotkey::{
     known_key_names, HotkeyAction, HotkeyError, HotkeyEvent, KeyEventKind,
@@ -136,6 +137,14 @@ pub struct Engine {
     session_ctx: ContextSnapshot,
     session_hotwords: HotwordSet,
     session_live: bool,
+    /// Model id frozen at press time. Finish must not follow a mid-session edit.
+    session_model_id: String,
+    /// End-of-turn polish decision frozen with the backend.
+    session_polish: bool,
+    session_notice: Option<&'static str>,
+    session: Option<StreamSession>,
+    /// Settings changed while a press was live. Applied after the press ends.
+    profile_dirty: bool,
     /// Last request passed to ASR. Read by tests; also useful when tracing a session.
     #[allow(dead_code)]
     last_asr: Option<AsrRequest>,
@@ -187,6 +196,11 @@ impl Engine {
             session_ctx: ContextSnapshot::default(),
             session_hotwords: HotwordSet::default(),
             session_live: false,
+            session_model_id: String::new(),
+            session_polish: false,
+            session_notice: None,
+            session: None,
+            profile_dirty: false,
             last_asr: None,
             backends,
             secrets,
@@ -231,12 +245,23 @@ impl Engine {
         settings.asr_api_key = None;
         settings.llm_api_key = None;
         let previous = self.settings.clone();
+        let was_dirty = self.profile_dirty;
         self.settings = settings;
+        if self.session_live {
+            self.profile_dirty = true;
+            if let Err(err) = self.settings.save(&self.paths.settings_path) {
+                self.settings = previous;
+                self.profile_dirty = was_dirty;
+                return Err(err.into());
+            }
+            return Ok(());
+        }
         let search = self.model_search();
         if let Err(err) = self.backends.apply_profile(&self.profile(), &search) {
             self.settings = previous;
             return Err(err.into());
         }
+        self.profile_dirty = false;
         self.settings.save(&self.paths.settings_path)?;
         Ok(())
     }
@@ -437,6 +462,7 @@ impl Engine {
         if !matches!(self.phase, DictationPhase::Idle) {
             return Err(CoreError::AlreadyRecording);
         }
+        self.flush_deferred_profile();
         self.capture
             .start_on(self.settings.mic_device_id.as_deref())?;
         // Hotword selection stays on the dictation worker, never on the hotkey tap thread.
@@ -448,7 +474,7 @@ impl Engine {
                 return Err(err.into());
             }
         };
-        self.session_live = true;
+        self.arm_session();
         self.phase = DictationPhase::Recording;
         Ok(())
     }
@@ -465,8 +491,7 @@ impl Engine {
         }
         let stopped = self.capture.stop_detailed()?;
         if stream::discard_reason(stopped.duration_ms, stopped.saw_speech).is_some() {
-            self.session_live = false;
-            self.phase = DictationPhase::Idle;
+            self.finish_session();
             return Ok(DictationOutcome {
                 record: HistoryRecord {
                     id: Uuid::new_v4().to_string(),
@@ -485,8 +510,7 @@ impl Engine {
         let chunk = stopped.chunk;
         self.phase = DictationPhase::Transcribing;
         let outcome = self.transcribe_chunk(chunk, on_download);
-        self.session_live = false;
-        self.phase = DictationPhase::Idle;
+        self.finish_session();
         outcome
     }
 
@@ -512,6 +536,7 @@ impl Engine {
         }
         self.last_asr = Some(request.clone());
         let history_id = Uuid::new_v4().to_string();
+        let model_id = self.model_id_for_turn();
         let transcript = if let Some(scripted) = &self.scripted {
             scripted.transcribe(&chunk, &request)?
         } else {
@@ -519,7 +544,7 @@ impl Engine {
             match self.backends.dictate(
                 &chunk,
                 &request,
-                &self.settings.model_id,
+                &model_id,
                 &self.model_search(),
                 &mut on_download,
                 &history_id,
@@ -551,11 +576,11 @@ impl Engine {
                         created_at: now_secs(),
                     };
                     self.kb.db().insert_history(&rec)?;
-                    return Ok(DictationOutcome {
+                    return Ok(self.attach_stream_notice(DictationOutcome {
                         record: rec,
                         injected: false,
                         notice: Some(notice),
-                    });
+                    }));
                 }
             }
         };
@@ -573,7 +598,7 @@ impl Engine {
         } else {
             apply_rewrite(&raw, &outcome.rewrite)
         };
-        if self.settings.llm_enabled && !text.is_empty() {
+        if self.polish_this_turn() && !text.is_empty() {
             text = self.polish_or_keep(&text, &outcome);
         }
         let password = matches!(self.injector.probe_focus(), Ok(FocusKind::Password));
@@ -598,7 +623,7 @@ impl Engine {
             refined_text: text,
             duration_ms: chunk.duration_ms(),
             audio_path: None,
-            model: Some(self.settings.model_id.clone()),
+            model: Some(model_id),
             created_at: now_secs(),
         };
         self.kb.db().insert_history(&rec)?;
@@ -607,11 +632,83 @@ impl Engine {
             row.history_id = rec.id.clone();
         }
         self.kb.insert_retrieval_log(&log)?;
-        Ok(DictationOutcome {
+        Ok(self.attach_stream_notice(DictationOutcome {
             record: rec,
             injected,
             notice: None,
-        })
+        }))
+    }
+
+    /// Native sidecar health is M1-6. Until then a session never claims Native.
+    fn native_sidecar_ready() -> bool {
+        false
+    }
+
+    fn arm_session(&mut self) {
+        let kind = self.backends.asr_kind();
+        let whisper_ready = kind == BackendKind::WhisperInproc
+            && ggml_present(&self.settings.model_id, &self.model_search());
+        let cap = selected_stream_cap(kind, Self::native_sidecar_ready(), whisper_ready);
+        let (mode, notice) = session_stream_choice(self.settings.streaming_asr, cap);
+        self.session_model_id = self.settings.model_id.clone();
+        self.session_polish = self.wants_end_polish();
+        self.session_notice = notice;
+        let mut session = StreamSession::new(mode);
+        let _ = session.start();
+        self.session = Some(session);
+        self.session_live = true;
+    }
+
+    fn finish_session(&mut self) {
+        self.session_live = false;
+        self.session = None;
+        self.session_notice = None;
+        self.phase = DictationPhase::Idle;
+        self.flush_deferred_profile();
+    }
+
+    fn flush_deferred_profile(&mut self) {
+        if !self.profile_dirty {
+            return;
+        }
+        let search = self.model_search();
+        match self.backends.apply_profile(&self.profile(), &search) {
+            Ok(()) => self.profile_dirty = false,
+            Err(err) => {
+                eprintln!("smartvoice: deferred profile apply failed ({err})");
+                self.profile_dirty = false;
+            }
+        }
+    }
+
+    fn model_id_for_turn(&self) -> String {
+        if self.session_live {
+            self.session_model_id.clone()
+        } else {
+            self.settings.model_id.clone()
+        }
+    }
+
+    fn wants_end_polish(&self) -> bool {
+        self.settings.llm_enabled && self.settings.polish_mode != "off"
+    }
+
+    fn polish_this_turn(&self) -> bool {
+        if self.session_live {
+            self.session_polish
+        } else {
+            self.wants_end_polish()
+        }
+    }
+
+    /// Batch fallback notice fills an empty slot. An unreachable-backend warning stays.
+    fn attach_stream_notice(&self, mut outcome: DictationOutcome) -> DictationOutcome {
+        if self.session_live && outcome.notice.is_none() {
+            if let Some(text) = self.session_notice {
+                outcome.notice = Some(text.to_string());
+            }
+        }
+        outcome
     }
 
     fn apply_recovered(&mut self, items: &[smartvoice_backend::RecoveredAudio]) {
@@ -703,11 +800,13 @@ impl Engine {
     }
 
     fn polish_or_keep(&self, rewritten: &str, outcome: &RetrievalOutcome) -> String {
-        self.backends.sync_llm(
-            self.settings.llm_enabled,
-            &self.settings.llm_base_url,
-            &self.settings.llm_model,
-        );
+        if !self.session_live {
+            self.backends.sync_llm(
+                self.settings.llm_enabled,
+                &self.settings.llm_base_url,
+                &self.settings.llm_model,
+            );
+        }
         let req = PolishRequest {
             transcript: rewritten.to_string(),
             entity_cards: outcome.inject_cards.clone(),
@@ -787,12 +886,18 @@ impl Engine {
     }
 
     pub fn backend_prepare(&self, role: Role) -> Result<(), CoreError> {
+        if self.session_live {
+            return Ok(());
+        }
         self.backends
             .prepare(role, &self.model_search())
             .map_err(Into::into)
     }
 
     pub fn backend_unload(&self, role: Role) -> Result<(), CoreError> {
+        if self.session_live {
+            return Ok(());
+        }
         self.backends.unload(role).map_err(Into::into)
     }
 
@@ -811,6 +916,34 @@ impl Engine {
         model: String,
         endpoint: Option<String>,
     ) -> Result<BackendStatus, CoreError> {
+        if self.session_live {
+            match role {
+                Role::Asr => {
+                    self.settings.model_id = model;
+                    self.settings.asr_backend = kind.as_str().to_string();
+                    if let Some(endpoint) = endpoint {
+                        if kind.is_user_url() {
+                            self.settings.asr_endpoint = endpoint;
+                        }
+                    }
+                }
+                Role::Llm => {
+                    self.settings.llm_model = model;
+                    self.settings.llm_backend = kind.as_str().to_string();
+                    if let Some(endpoint) = endpoint {
+                        self.settings.llm_base_url = endpoint;
+                    }
+                }
+            }
+            self.profile_dirty = true;
+            self.settings.save(&self.paths.settings_path)?;
+            return self
+                .backends
+                .statuses(Some(role))
+                .into_iter()
+                .next()
+                .ok_or_else(|| CoreError::Message("后端状态缺失".into()));
+        }
         let status = self.backends.switch(
             role,
             kind,
@@ -1206,5 +1339,158 @@ mod tests {
         let status = engine.backend_statuses(Some(Role::Asr));
         assert_eq!(status[0].state, BackendState::AwaitingFallbackConfirm);
         assert!(engine.settings_view().asr_api_key.is_none());
+    }
+
+    fn write_ggml(paths: &Paths) {
+        let ggml = paths.models_dir.join("whisper-base").join("ggml-base.bin");
+        std::fs::create_dir_all(ggml.parent().unwrap()).unwrap();
+        std::fs::write(&ggml, b"dummy-ggml").unwrap();
+    }
+
+    fn scripted(paths: Paths, text: &str) -> Engine {
+        Engine::open_with_paths(paths, Some(ScriptedBackend { text: text.into() })).unwrap()
+    }
+
+    fn chunk() -> AudioChunk {
+        AudioChunk {
+            sample_rate_hz: 16_000,
+            channels: 1,
+            pcm: vec![0; 1600],
+        }
+    }
+
+    #[test]
+    fn streaming_off_matches_the_batch_path() {
+        let mut off = scripted(unique_paths(), "你好");
+        off.settings.streaming_asr = false;
+        off.arm_session();
+        assert_eq!(off.session.as_ref().unwrap().mode(), StreamMode::Batch);
+        assert!(off.session_notice.is_none());
+        let turned_off = off.transcribe_chunk(chunk(), |_, _| {}).unwrap();
+        off.finish_session();
+
+        let mut plain = scripted(unique_paths(), "你好");
+        plain.settings.streaming_asr = false;
+        let batch = plain.transcribe_chunk(chunk(), |_, _| {}).unwrap();
+
+        assert_eq!(turned_off.record.transcript, batch.record.transcript);
+        assert_eq!(turned_off.record.refined_text, batch.record.refined_text);
+        assert_eq!(turned_off.notice, batch.notice);
+        assert!(turned_off.notice.is_none());
+        assert_eq!(turned_off.injected, batch.injected);
+    }
+
+    #[test]
+    fn streaming_batch_fallback_notifies_and_still_returns_text() {
+        let mut engine = scripted(unique_paths(), "松开后的句子");
+        engine.settings.streaming_asr = true;
+        engine.arm_session();
+        assert_eq!(engine.session.as_ref().unwrap().mode(), StreamMode::Batch);
+        let out = engine.transcribe_chunk(chunk(), |_, _| {}).unwrap();
+        assert_eq!(out.record.transcript, "松开后的句子");
+        assert_eq!(out.notice.as_deref(), Some(BATCH_FALLBACK_NOTICE));
+        engine.finish_session();
+    }
+
+    #[test]
+    fn local_whisper_file_negotiates_rolling_without_a_notice() {
+        let paths = unique_paths();
+        write_ggml(&paths);
+        let mut engine = scripted(paths, "边说边出");
+        engine.settings.streaming_asr = true;
+        engine.settings.models_dir = Some(engine.paths.models_dir.display().to_string());
+        engine.arm_session();
+        assert_eq!(engine.session.as_ref().unwrap().mode(), StreamMode::Rolling);
+        let out = engine.transcribe_chunk(chunk(), |_, _| {}).unwrap();
+        assert_eq!(out.record.transcript, "边说边出");
+        assert!(out.notice.is_none());
+        engine.finish_session();
+    }
+
+    #[test]
+    fn unreachable_url_warning_wins_over_the_stream_notice() {
+        let paths = unique_paths();
+        write_ggml(&paths);
+        let secrets = Arc::new(smartvoice_backend::MemorySecretStore::default());
+        secrets
+            .set(smartvoice_backend::ASR_KEY_ACCOUNT, "lan-token")
+            .unwrap();
+        let mut engine = Engine::open_with_secrets(paths, None, secrets).unwrap();
+        let mut settings = engine.settings_view();
+        settings.streaming_asr = true;
+        settings.asr_backend = "lan_server".into();
+        settings.asr_endpoint = "http://127.0.0.1:1/v1".into();
+        settings.asr_remote_model = "whisper-1".into();
+        settings.fallback_policy = "ask".into();
+        settings.fallback_model = "whisper-base".into();
+        settings.models_dir = Some(engine.paths.models_dir.display().to_string());
+        engine.save_settings(settings).unwrap();
+        engine.arm_session();
+        assert_eq!(engine.backends.asr_kind(), BackendKind::LanServer);
+        assert_eq!(engine.session.as_ref().unwrap().mode(), StreamMode::Batch);
+        let out = engine.transcribe_chunk(chunk(), |_, _| {}).unwrap();
+        assert!(!out.injected);
+        let notice = out.notice.expect("notice");
+        assert!(
+            notice.contains("127.0.0.1:1"),
+            "unreachable warning should name the endpoint: {notice}"
+        );
+        assert!(
+            !notice.contains("边说边出字"),
+            "url warning should stay in front of the stream notice: {notice}"
+        );
+        assert_eq!(engine.backends.asr_kind(), BackendKind::LanServer);
+        let status = engine.backend_statuses(Some(Role::Asr));
+        assert_eq!(status[0].state, BackendState::AwaitingFallbackConfirm);
+        engine.finish_session();
+        assert_eq!(engine.backends.asr_kind(), BackendKind::LanServer);
+    }
+
+    #[test]
+    fn mid_session_model_change_waits_until_the_press_ends() {
+        let paths = unique_paths();
+        write_ggml(&paths);
+        let mut engine = scripted(paths, "冻结这段");
+        engine.settings.models_dir = Some(engine.paths.models_dir.display().to_string());
+        engine.settings.streaming_asr = true;
+        engine.arm_session();
+        assert_eq!(engine.backends.asr_model(), "whisper-base");
+        let mut next = engine.settings.clone();
+        next.model_id = "whisper-small".into();
+        next.polish_mode = "off".into();
+        next.llm_enabled = true;
+        engine.save_settings(next).unwrap();
+        assert_eq!(engine.settings.model_id, "whisper-small");
+        assert_eq!(engine.backends.asr_model(), "whisper-base");
+        assert_eq!(engine.backends.asr_kind(), BackendKind::WhisperInproc);
+        engine
+            .backend_switch(
+                Role::Asr,
+                BackendKind::WhisperInproc,
+                "whisper-tiny".into(),
+                None,
+            )
+            .unwrap();
+        assert_eq!(engine.settings.model_id, "whisper-tiny");
+        assert_eq!(engine.backends.asr_model(), "whisper-base");
+        let out = engine.transcribe_chunk(chunk(), |_, _| {}).unwrap();
+        assert_eq!(out.record.model.as_deref(), Some("whisper-base"));
+        assert_eq!(out.record.transcript, "冻结这段");
+        assert!(out.notice.is_none());
+        engine.finish_session();
+        assert_eq!(engine.backends.asr_model(), "whisper-tiny");
+        assert!(!engine.session_live);
+    }
+
+    #[test]
+    fn polish_off_is_frozen_even_if_llm_is_enabled() {
+        let mut engine = scripted(unique_paths(), "不用润色");
+        engine.settings.llm_enabled = true;
+        engine.settings.polish_mode = "off".into();
+        engine.arm_session();
+        assert!(!engine.session_polish);
+        engine.settings.polish_mode = "end_only".into();
+        assert!(!engine.polish_this_turn());
+        engine.finish_session();
     }
 }

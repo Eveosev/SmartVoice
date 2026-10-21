@@ -332,6 +332,10 @@ impl BackendManager {
         self.lock().asr_model.clone()
     }
 
+    pub fn asr_kind(&self) -> BackendKind {
+        self.lock().asr_kind
+    }
+
     pub fn network_probes(&self) -> u32 {
         self.lock().network_probes
     }

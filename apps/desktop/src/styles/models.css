@@ -116,6 +116,25 @@
   font-weight: 500;
 }
 
+.models-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 12px;
+  font-size: var(--text-sm);
+  color: var(--fg-2);
+}
+
+.models-field .select {
+  width: 100%;
+}
+
+.models-field small {
+  color: var(--muted);
+  font-size: var(--text-xs);
+  line-height: 17px;
+}
+
 .models-top {
   display: flex;
   justify-content: space-between;

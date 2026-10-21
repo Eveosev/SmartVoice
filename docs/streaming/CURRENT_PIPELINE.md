@@ -230,7 +230,7 @@ Ask / translate 有 prompt 文件，听写主路径不用。
 
 前端仍有 `encrypt_local_data` / `asr_confidence_weighting`（PR #4 遗留 UI），**主分支 `AppSettings` 无对应字段**（与本摸底弱相关）。
 
-**没有** `streaming_asr_enabled` / `partial_overlay` 一类开关（流式改造需新增）。
+M1-2 起设置里有边说边出字开关，旧 `settings.json` 缺这些键时按默认值读入：`streaming_asr`、`show_partial_in_overlay`、`stream_revision_enabled` 默认开；`stream_lookback_ms=8000`、`stream_revision_confirm=2`、`stream_hop_ms=400`、`stream_window_ms=1200`、`stream_min_speech_ms=280`、`vad_margin_db=9`、`stream_draft_model=whisper-base`、`kb_stream_phase_a=auto`、`kb_stream_rewrite_high_only=false`、`polish_mode=end_only`。每一项都能单独关掉。会话开始时按已选后端协商：本机 sidecar 就绪走 Native，否则已选的本地 whisper 且模型文件在则 Rolling，否则批量。批量且用户打开了边说边出字时提示「当前后端不支持边说边出字，松开后识别」。说话过程中改模型或后端，下一轮才生效。用户自填的 `api_url` 连不上仍警告，且不会静默改成本地 whisper。
 
 ---
 

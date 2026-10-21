@@ -16,8 +16,11 @@ import { EmptyState } from "../../../ui/EmptyState";
 import { FileButton } from "../../../ui/FileButton";
 import { Input } from "../../../ui/Input";
 import { Select } from "../../../ui/Select";
+import { Segmented } from "../../../ui/Segmented";
+import { SettingsGroup, SettingsRow } from "../../../ui/Settings";
 import { useToast } from "../../../ui/Toast";
 import { useMedia } from "../../../ui/useMedia";
+import { useApp } from "../state";
 
 const emptyCard = (): EntityCard => ({
   id: "",
@@ -38,6 +41,7 @@ function splitList(raw: string): string[] {
 }
 
 export function Dictionary() {
+  const app = useApp();
   const toast = useToast();
   const narrow = useMedia("(max-width: 859px)");
   const [cards, setCards] = useState<EntityCard[]>([]);
@@ -371,6 +375,31 @@ export function Dictionary() {
         ) : null}
         {narrow && !drawer ? null : editor}
       </div>
+      {app.settings ? (
+        <SettingsGroup label="高级">
+          <SettingsRow
+            title="说话中候选"
+            hint="收集词典候选，不改最终文本。自动会在低端机上跳过。可以关成「关闭」。"
+          >
+            <Segmented
+              ariaLabel="说话中候选"
+              value={app.settings.kb_stream_phase_a}
+              options={[
+                { value: "auto", label: "自动" },
+                { value: "always", label: "始终" },
+                { value: "never", label: "关闭" },
+              ]}
+              onChange={(kb_stream_phase_a) => {
+                const prev = app.settings;
+                if (!prev) return;
+                const next = { ...prev, kb_stream_phase_a };
+                app.patchSettings({ kb_stream_phase_a });
+                void api.saveSettings(next);
+              }}
+            />
+          </SettingsRow>
+        </SettingsGroup>
+      ) : null}
     </>
   );
 }

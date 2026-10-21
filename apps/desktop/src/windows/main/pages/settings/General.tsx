@@ -53,6 +53,24 @@ export function General() {
         <SettingsRow title="自动粘贴" hint="转写完成后写入当前光标。密码框会自动跳过。">
           <Chip tone="accent">已开启</Chip>
         </SettingsRow>
+        <SettingsRow
+          title="边说边出字"
+          badge={<Chip tone="amber">实验</Chip>}
+          hint="关闭后和现在一样，松开再识别。不支持的后端会提示，不会在说话中途换引擎。"
+        >
+          <Switch
+            label="边说边出字"
+            checked={settings.streaming_asr}
+            onChange={(streaming_asr) => app.patchSettings({ streaming_asr })}
+          />
+        </SettingsRow>
+        <SettingsRow title="浮窗显示中间结果" hint="说话过程中在浮窗里显示未定稿的字。可以单独关掉。">
+          <Switch
+            label="浮窗显示中间结果"
+            checked={settings.show_partial_in_overlay}
+            onChange={(show_partial_in_overlay) => app.patchSettings({ show_partial_in_overlay })}
+          />
+        </SettingsRow>
       </SettingsGroup>
       <SettingsGroup label="录音浮窗">
         <SettingsRow title="显示录音浮窗" hint="听写时在屏幕上显示深色胶囊，不抢占当前应用的焦点">

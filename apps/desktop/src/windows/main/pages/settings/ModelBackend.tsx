@@ -501,6 +501,43 @@ export function ModelBackend() {
             }}
           />
         </div>
+        {service === "asr" ? (
+          <label className="models-field">
+            草稿模型
+            <select
+              className="select"
+              aria-label="草稿模型"
+              value={settings.stream_draft_model}
+              onChange={(event) => void commit({ stream_draft_model: event.target.value })}
+            >
+              <option value="whisper-tiny">whisper-tiny</option>
+              <option value="whisper-base">whisper-base</option>
+              <option value="whisper-small">whisper-small</option>
+              <option value="whisper-large-v3-turbo">whisper-large-v3-turbo</option>
+            </select>
+            <small>只给 whisper 备选路径。第一次打开边说边出字时再下载。</small>
+          </label>
+        ) : null}
+        {service === "llm" ? (
+          <label className="models-field">
+            润色时机
+            <select
+              className="select"
+              aria-label="润色时机"
+              value={settings.polish_mode}
+              onChange={(event) =>
+                void commit({
+                  polish_mode: event.target.value as Settings["polish_mode"],
+                })
+              }
+            >
+              <option value="end_only">松手后一次</option>
+              <option value="debounce">停顿预览</option>
+              <option value="off">不润色</option>
+            </select>
+            <small>总开关仍是上面的「启用润色」。停顿预览先记住，这一轮还不跑。</small>
+          </label>
+        ) : null}
       </aside>
       <section className="models-main">
         <div className="models-top">
