@@ -13,6 +13,7 @@ use smartvoice_llm::{LlmError, PolishRequest, PolishResponse};
 use crate::error::{
     connect_info, describe, info_for_asr, BackendError, BackendErrorInfo, ErrorCode,
 };
+use crate::omni::{OmniSnapshot, OmniStart, OmniSupervisor};
 use crate::fallback::{decide, note_unreachable, validate_asr_choice};
 use crate::health::ProgressThrottle;
 use crate::ollama::OllamaLlm;
@@ -229,6 +230,7 @@ pub struct BackendManager {
     inner: Mutex<Inner>,
     /// Last device handed to the final context. Read while a decode is stuck.
     final_gpu: AtomicBool,
+    omni: OmniSupervisor,
 }
 
 /// Pins the adapter and path before dispatch, so a late download cannot enter
@@ -390,6 +392,7 @@ impl BackendManager {
                 config_epoch: 0,
             }),
             final_gpu: AtomicBool::new(true),
+            omni: OmniSupervisor::new(),
         }
     }
 
@@ -442,6 +445,7 @@ impl BackendManager {
                 config_epoch: 0,
             }),
             final_gpu: AtomicBool::new(true),
+            omni: OmniSupervisor::new(),
         }
     }
 
@@ -455,6 +459,42 @@ impl BackendManager {
 
     pub fn asr_kind(&self) -> BackendKind {
         self.lock().asr_kind
+    }
+
+    /// Whisper id used for the batch pass. Local omni does not replace it.
+    pub fn batch_model_id(&self, requested: &str) -> String {
+        let guard = self.lock();
+        if guard.asr_kind == BackendKind::MlxSidecar {
+            let fallback = guard.fallback_model.trim();
+            if !fallback.is_empty() {
+                return fallback.to_string();
+            }
+        }
+        requested.to_string()
+    }
+
+    pub fn omni_snapshot(&self) -> OmniSnapshot {
+        self.omni.snapshot()
+    }
+
+    pub fn omni_native_ready(&self) -> bool {
+        self.omni.native_ready()
+    }
+
+    pub fn start_omni(&self, req: OmniStart) -> Result<(), BackendError> {
+        self.omni.start(req).map_err(|message| BackendError::Failed {
+            code: ErrorCode::SidecarSpawn,
+            message_zh: message.clone(),
+            detail: message,
+        })
+    }
+
+    pub fn stop_omni(&self) {
+        self.omni.stop();
+    }
+
+    pub fn fail_omni(&self, model_id: &str, message: &str) {
+        self.omni.fail(model_id, message);
     }
 
     pub fn network_probes(&self) -> u32 {
@@ -612,15 +652,10 @@ impl BackendManager {
                 )));
             }
             (Role::Asr, BackendKind::MlxSidecar) => {
-                let code = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-                    ErrorCode::SwitchFailed
-                } else {
-                    ErrorCode::UnsupportedPlatform
-                };
                 return Err(BackendError::failed(describe(
-                    code,
+                    ErrorCode::SwitchFailed,
                     "",
-                    "MLX sidecar is packaged in a later milestone",
+                    "请在模型与后端页启动本机 sglang-omni",
                 )));
             }
             _ => {
@@ -691,12 +726,13 @@ impl BackendManager {
         search: &ModelSearch,
         on_download: &mut dyn FnMut(u64, Option<u64>),
     ) -> Result<smartvoice_asr::Transcript, BackendError> {
-        self.ensure_asr_model(model_id);
+        let model_id = self.batch_model_id(model_id);
+        self.ensure_asr_model(&model_id);
         if self.lock().asr_machine.state == BackendState::IdleUnloaded {
             self.apply(Role::Asr, MachineInput::HotkeyOrPrewarm, None, false);
         }
         if self.lock().asr.resolves_models() {
-            self.fetch_model(model_id, search, on_download)?;
+            self.fetch_model(&model_id, search, on_download)?;
         }
         let design = AsrRequest::from_capture(audio, legacy);
         let asr = self.lock().asr.clone();
@@ -968,7 +1004,7 @@ impl BackendManager {
                 guard.asr_kind,
             )
         };
-        if kind != BackendKind::WhisperInproc {
+        if kind != BackendKind::WhisperInproc && kind != BackendKind::MlxSidecar {
             return;
         }
         let Some(cell) = path_cell else {
@@ -1306,7 +1342,9 @@ impl BackendManager {
             }
         }
         self.publish(Role::Llm, false);
-        if profile.asr_kind == BackendKind::WhisperInproc {
+        if profile.asr_kind == BackendKind::WhisperInproc
+            || profile.asr_kind == BackendKind::MlxSidecar
+        {
             self.refresh_asr(search);
         } else {
             self.refresh_local_flag(search);
@@ -2452,6 +2490,37 @@ mod tests {
             mgr.statuses(Some(Role::Asr))[0].state,
             BackendState::Downloading
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mlx_batch_pass_stays_on_the_whisper_fallback() {
+        let manager = BackendManager::from_settings("whisper-base", false, "", "");
+        let root = scratch();
+        let profile = BackendProfile {
+            asr_kind: BackendKind::MlxSidecar,
+            asr_model: "qwen3-asr-0.6b".into(),
+            asr_endpoint: String::new(),
+            asr_remote_model: String::new(),
+            asr_api_key: None,
+            allow_cloud_audio_upload: false,
+            fallback_policy: FallbackPolicy::Ask,
+            fallback_model: "whisper-base".into(),
+            pending_max_items: 4,
+            pending_dir: root.join("pending"),
+            llm_enabled: false,
+            llm_kind: BackendKind::Ollama,
+            llm_endpoint: "http://127.0.0.1:11434/v1".into(),
+            llm_model: "qwen2.5:3b".into(),
+            llm_api_key: None,
+            llm_timeout: Duration::from_secs(3),
+            llm_temperature: 0.2,
+            fallback_backend: None,
+        };
+        manager.apply_profile(&profile, &empty_search(&root)).unwrap();
+        assert_eq!(manager.asr_kind(), BackendKind::MlxSidecar);
+        assert_eq!(manager.batch_model_id("qwen3-asr-0.6b"), "whisper-base");
+        assert!(!manager.omni_native_ready());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -9,6 +9,7 @@ import {
   type PartialDownload,
   type EndpointView,
   type HostInfo,
+  type OmniStatus,
   type ServiceId,
   type Settings,
   type SourceId,
@@ -115,10 +116,13 @@ function shortPath(path: string): string {
   return `~/…/${parts.slice(-2).join("/")}`;
 }
 
-function localUrl(service: ServiceId, settings: Settings): string {
+function localUrl(service: ServiceId, settings: Settings, omni: OmniStatus | null): string {
   if (service === "llm" && settings.llm_base_url.startsWith("http://127.0.0.1")) return settings.llm_base_url;
   if (service === "llm") return "http://127.0.0.1:8081/v1";
   if (service === "tts") return "http://127.0.0.1:8082/v1";
+  if (settings.local_omni_enabled && settings.asr_backend === "mlx_sidecar") {
+    return omni?.endpoint || "等待分配端口";
+  }
   return "http://127.0.0.1:8080/v1";
 }
 
@@ -231,6 +235,7 @@ export function ModelBackend() {
   );
   const [partials, setPartials] = useState<PartialDownload[]>([]);
   const [ready, setReady] = useState(pageCache.catalog !== null);
+  const [omni, setOmni] = useState<OmniStatus | null>(null);
   const askedFallback = useRef(queryFlag("dialog"));
   const patchSettings = app.patchSettings;
 
@@ -254,12 +259,13 @@ export function ModelBackend() {
       setStatuses(rows);
     });
     const partialsP = api.partialDownloads().then(setPartials);
+    const omniP = api.omniStatus().then(setOmni);
     const settingsP = includeSettings
       ? api.settings().then((next) => {
           patchSettings(next);
         })
       : Promise.resolve();
-    return Promise.all([catalogP, endsP, hostP, statusP, partialsP, settingsP]);
+    return Promise.all([catalogP, endsP, hostP, statusP, partialsP, omniP, settingsP]);
   };
 
   useEffect(() => {
@@ -296,6 +302,27 @@ export function ModelBackend() {
     if (!settings || lockedSource) return;
     setSource(sourceOf(settings, service));
   }, [settings, service, lockedSource]);
+
+  const omniActive =
+    service === "asr" &&
+    source === "local" &&
+    Boolean(settings?.local_omni_enabled) &&
+    settings?.asr_backend === "mlx_sidecar";
+
+  useEffect(() => {
+    if (!omniActive || omni?.phase !== "starting") return;
+    const timer = window.setInterval(() => {
+      void api.omniStatus().then((snap) => {
+        setOmni(snap);
+        if (snap.phase === "starting") return;
+        void api.modelCatalog().then((rows) => {
+          pageCache.catalog = rows;
+          setCatalog(rows);
+        });
+      });
+    }, 800);
+    return () => window.clearInterval(timer);
+  }, [omniActive, omni?.phase]);
 
   const catalogPending = catalog === null;
   const endpointsPending = endpoints === null;
@@ -360,7 +387,14 @@ export function ModelBackend() {
       void commit({ llm_backend, llm_enabled: next === "local" ? settings.llm_enabled : true });
       return;
     }
-    const asr_backend = next === "lan" ? "lan_server" : next === "cloud" ? "cloud_openai" : "whisper_inproc";
+    const asr_backend =
+      next === "lan"
+        ? "lan_server"
+        : next === "cloud"
+          ? "cloud_openai"
+          : settings.local_omni_enabled || settings.asr_backend === "mlx_sidecar"
+            ? "mlx_sidecar"
+            : "whisper_inproc";
     void commit({ asr_backend });
   };
 
@@ -378,10 +412,17 @@ export function ModelBackend() {
   const warmup = service === "asr" ? settings.asr_warmup : service === "llm" ? settings.llm_warmup : false;
   const running = models.find((row) => row.running);
   const fallback = models.find((row) => row.is_fallback) ?? downloaded[0] ?? null;
-  const remoteUrl = source === "local" || service === "tts" ? localUrl(service, settings) : primary?.base_url || "—";
-  const engine = running?.engine || (service === "asr" && source === "local" ? "whisper.cpp" : "");
-  const statusTitle = statusCopy(service, source, unreachable, Boolean(running));
-  const sentence = sentenceCopy(service, source, unreachable, running, primary, roleStatus);
+  const remoteUrl = source === "local" || service === "tts" ? localUrl(service, settings, omni) : primary?.base_url || "—";
+  const engine =
+    omniActive && omni?.phase === "ready"
+      ? "sglang-omni"
+      : running?.engine || (service === "asr" && source === "local" ? "whisper.cpp" : "");
+  const statusTitle = omniActive
+    ? omniPhaseCopy(omni?.phase)
+    : statusCopy(service, source, unreachable, Boolean(running));
+  const sentence = omniActive
+    ? omniSentence(omni)
+    : sentenceCopy(service, source, unreachable, running, primary, roleStatus);
 
   const saveEndpoint = async () => {
     if (!editor) return;
@@ -449,7 +490,7 @@ export function ModelBackend() {
             <IconCopy />
           </button>
         </div>
-        <p className="models-note">{endpointNote(service, source)}</p>
+        <p className="models-note">{endpointNote(service, source, omniActive, omni?.endpoint || "")}</p>
         {source === "local" || service === "tts" ? (
           <>
             <div className="models-kicker">本机</div>
@@ -509,6 +550,29 @@ export function ModelBackend() {
             }}
           />
         </div>
+        {service === "asr" && source === "local" ? (
+          <div className="models-kv">
+            本机 sglang-omni
+            <Switch
+              label="本机 sglang-omni"
+              checked={settings.local_omni_enabled && settings.asr_backend === "mlx_sidecar"}
+              onChange={(value) => {
+                const partial: Partial<Settings> = value
+                  ? {
+                      local_omni_enabled: true,
+                      local_omni_model: settings.local_omni_model || "qwen3-asr-0.6b",
+                      asr_backend: "mlx_sidecar",
+                      asr_enabled: true,
+                    }
+                  : {
+                      local_omni_enabled: false,
+                      asr_backend: settings.asr_backend === "mlx_sidecar" ? "whisper_inproc" : settings.asr_backend,
+                    };
+                void commit(partial).then(() => reload());
+              }}
+            />
+          </div>
+        ) : null}
         {service === "asr" ? (
           <label className="models-field">
             草稿模型
@@ -1181,6 +1245,29 @@ function EndpointCard({
   );
 }
 
+function omniPhaseCopy(phase?: OmniStatus["phase"]) {
+  switch (phase) {
+    case "starting":
+      return { label: "正在启动", tone: "warn" };
+    case "ready":
+      return { label: "就绪", tone: "" };
+    case "failed":
+      return { label: "启动失败", tone: "bad" };
+    default:
+      return { label: "已停止", tone: "off" };
+  }
+}
+
+function omniSentence(omni: OmniStatus | null): string {
+  if (!omni || omni.phase === "stopped") return "本机 sglang-omni 已停止。听写继续用 whisper。";
+  if (omni.phase === "starting") return omni.message_zh || "正在启动本机 sglang-omni。";
+  if (omni.phase === "failed") {
+    return omni.message_zh || "本机 sglang-omni 启动失败。听写继续用 whisper。";
+  }
+  const url = omni.endpoint ? `接口 ${omni.endpoint}。` : "";
+  return `本机 sglang-omni 已就绪。${url}整段转写仍走 whisper。`;
+}
+
 function statusCopy(service: ServiceId, source: SourceId, unreachable: boolean, running: boolean) {
   if (service === "tts") return { label: "未接入", tone: "warn" };
   if (source !== "local" && unreachable) {
@@ -1205,7 +1292,7 @@ function sentenceCopy(
     return status?.error?.message_zh || "远端连不上。听写会先暂停，需要你确认后才会切到本机兜底。";
   }
   if (source === "local") {
-    if (!running) return "选择一个已下载的模型并启动。本机识别走 whisper.cpp，MLX 运行时还在后续里程碑。";
+    if (!running) return "选择一个已下载的模型并启动。未打开本机 sglang-omni 时，听写走 whisper.cpp。";
     return `${running.display_name} 正在本机运行，SmartVoice 和其他应用都可以通过本地接口调用。`;
   }
   const where = primary?.name || "远端服务";
@@ -1213,13 +1300,18 @@ function sentenceCopy(
   return `${service === "llm" ? "润色" : "语音识别"}当前由${where}提供${latency}。`;
 }
 
-function endpointNote(service: ServiceId, source: SourceId): string {
+function endpointNote(service: ServiceId, source: SourceId, omniActive = false, endpoint = ""): string {
   if (service === "tts") return "预留 /v1/audio/speech。当前没有进程在监听。";
   if (source === "local" && service === "llm") {
-    return "只监听本机（127.0.0.1）。本机润色目前走 Ollama；sglang-omni 的端口会在运行时随应用分发后打开。";
+    return "只监听本机（127.0.0.1）。本机润色目前走 Ollama。";
+  }
+  if (source === "local" && omniActive) {
+    return endpoint
+      ? "只监听 127.0.0.1。端口由 sglang-omni 启动时分配，模型目录不会被移动或改名。"
+      : "正在等待 sglang-omni 报告端口。模型文件留在原目录。";
   }
   if (source === "local") {
-    return "只监听本机（127.0.0.1）。whisper.cpp 仍在进程内运行；sglang-omni 的端口会在运行时随应用分发后打开。";
+    return "只监听本机（127.0.0.1）。whisper.cpp 仍在进程内。打开「本机 sglang-omni」后，这里显示它的实际地址。";
   }
   if (source === "lan") return "局域网服务用 LAN Token 鉴权，Token 存在系统钥匙串里。";
   return "API Key 存在系统钥匙串里，不会写进配置文件。上传音频仍受「允许上传」开关控制。";

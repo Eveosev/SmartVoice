@@ -605,6 +605,11 @@ pub fn resolve_endpoint(raw: &str) -> Result<EndpointUrls, BackendErrorInfo> {
 
 fn interpret_health(body: &str, config: &ClientConfig) -> Option<HealthProbe> {
     let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    if let Some(status) = value.get("status").and_then(|item| item.as_str()) {
+        if value.get("state").is_none() {
+            return interpret_sglang_health(&value, status, config);
+        }
+    }
     let state = value.get("state").and_then(|item| item.as_str())?;
     let mapped = match state {
         "ready" => BackendState::Ready,
@@ -649,6 +654,58 @@ fn interpret_health(body: &str, config: &ClientConfig) -> Option<HealthProbe> {
         rtt_ms: 0,
         error,
     })
+}
+
+/// Native sglang-omni `/health`: `{"status":"healthy","running":true,...}`.
+fn interpret_sglang_health(
+    value: &serde_json::Value,
+    status: &str,
+    config: &ClientConfig,
+) -> Option<HealthProbe> {
+    match status {
+        "healthy" => {
+            let running = value
+                .get("running")
+                .and_then(|item| item.as_bool())
+                .unwrap_or(true);
+            if !running {
+                return Some(HealthProbe {
+                    ok: false,
+                    via: "health",
+                    state: BackendState::Loading,
+                    models: Vec::new(),
+                    model_present: false,
+                    rtt_ms: 0,
+                    error: None,
+                });
+            }
+            Some(HealthProbe {
+                ok: true,
+                via: "health",
+                state: BackendState::Ready,
+                models: Vec::new(),
+                model_present: true,
+                rtt_ms: 0,
+                error: None,
+            })
+        }
+        "error" | "failed" => {
+            let reason = value
+                .get("error")
+                .and_then(|item| item.as_str())
+                .unwrap_or(status);
+            Some(HealthProbe {
+                ok: false,
+                via: "health",
+                state: BackendState::Unavailable,
+                models: Vec::new(),
+                model_present: false,
+                rtt_ms: 0,
+                error: Some(connect_info(&config.name, &config.endpoint, reason)),
+            })
+        }
+        _ => None,
+    }
 }
 
 fn parse_model_ids(body: &str) -> Result<Vec<String>, String> {
@@ -1088,5 +1145,26 @@ mod tests {
         assert_eq!(probe.state, BackendState::Loading);
         assert_eq!(probe.via, "health");
         assert_eq!(server.models_hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn sglang_omni_healthy_status_is_ready_without_a_state_field() {
+        let config = ClientConfig {
+            endpoint: "http://127.0.0.1:9/v1".into(),
+            model: "Qwen3-ASR-0.6B-hf".into(),
+            name: "本机 MLX".into(),
+            ..ClientConfig::default()
+        };
+        let probe = interpret_health(
+            r#"{"status":"healthy","running":true,"request_states":{"decode":0}}"#,
+            &config,
+        )
+        .unwrap();
+        assert!(probe.ok);
+        assert_eq!(probe.via, "health");
+        assert_eq!(probe.state, BackendState::Ready);
+        let down = interpret_health(r#"{"status":"healthy","running":false}"#, &config).unwrap();
+        assert!(!down.ok);
+        assert_eq!(down.state, BackendState::Loading);
     }
 }

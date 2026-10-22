@@ -16,6 +16,7 @@ mod hardware;
 mod health;
 mod manager;
 mod ollama;
+mod omni;
 mod openai_http;
 mod pending;
 mod rolling;
@@ -38,6 +39,7 @@ pub use manager::{
     BackendConfig, BackendManager, BackendProfile, DictateReport, FallbackEffects, LocalCaptureJob,
     SettingsPatch, StatusListener,
 };
+pub use omni::{located_omni_model, OmniPhase, OmniSnapshot, OmniStart, OmniSupervisor};
 pub use openai_http::{ClientConfig, OpenAiCompatClient};
 pub use rolling::{backoff_hop, plan_window, RollingStream, WindowInput, WindowPlan};
 pub use runtime::block_on;
@@ -51,8 +53,9 @@ pub use state::{
     CRASH_LOOP_LIMIT, CRASH_WINDOW_MS,
 };
 pub use stream::{
-    negotiate_stream, prefer_stream, selected_stream_cap, session_stream_choice, AsrStream,
-    HotwordDelta, Hypothesis, StreamConfig, StreamMode, StreamStats, BATCH_FALLBACK_NOTICE,
+    negotiate_local_omni, negotiate_stream, prefer_stream, selected_stream_cap,
+    session_stream_choice, AsrStream, HotwordDelta, Hypothesis, StreamConfig, StreamMode,
+    StreamStats, BATCH_FALLBACK_NOTICE, OMNI_WHISPER_FALLBACK_NOTICE,
 };
 pub use traits::{AsrBackend, AsrCaps, LlmBackend, PrepareOpts, PrepareReason, StreamCap};
 pub use types::*;

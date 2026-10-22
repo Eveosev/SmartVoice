@@ -88,6 +88,10 @@ fn default_polish_mode() -> String {
     "end_only".into()
 }
 
+fn default_local_omni_model() -> String {
+    "qwen3-asr-0.6b".into()
+}
+
 /// A remote OpenAI-compatible endpoint. The secret stays in the keychain.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StoredEndpoint {
@@ -245,6 +249,12 @@ pub struct AppSettings {
     /// Per-model whisper device. `auto` / `cpu` / `gpu`. Missing keys follow the catalog.
     #[serde(default)]
     pub model_devices: BTreeMap<String, String>,
+    /// Local sglang-omni process. Off until the user turns it on or starts a model.
+    #[serde(default)]
+    pub local_omni_enabled: bool,
+    /// Catalog id of the local sglang-omni ASR model. The folder name stays on disk.
+    #[serde(default = "default_local_omni_model")]
+    pub local_omni_model: String,
 }
 
 impl Default for AppSettings {
@@ -296,6 +306,8 @@ impl Default for AppSettings {
             kb_stream_rewrite_high_only: false,
             polish_mode: default_polish_mode(),
             model_devices: BTreeMap::new(),
+            local_omni_enabled: false,
+            local_omni_model: default_local_omni_model(),
         }
     }
 }
@@ -640,6 +652,8 @@ mod tests {
         assert!(!loaded.kb_stream_rewrite_high_only);
         assert_eq!(loaded.polish_mode, "end_only");
         assert!(loaded.model_devices.is_empty());
+        assert!(!loaded.local_omni_enabled);
+        assert_eq!(loaded.local_omni_model, "qwen3-asr-0.6b");
         let _ = std::fs::remove_file(&path);
     }
 
@@ -661,6 +675,7 @@ mod tests {
             kb_stream_phase_a: "never".into(),
             kb_stream_rewrite_high_only: true,
             polish_mode: "off".into(),
+            local_omni_enabled: false,
             ..AppSettings::default()
         };
         settings.save(&path).unwrap();
@@ -678,6 +693,7 @@ mod tests {
         assert_eq!(loaded.kb_stream_phase_a, "never");
         assert!(loaded.kb_stream_rewrite_high_only);
         assert_eq!(loaded.polish_mode, "off");
+        assert!(!loaded.local_omni_enabled);
         let _ = std::fs::remove_file(&path);
     }
 

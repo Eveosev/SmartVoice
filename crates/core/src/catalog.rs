@@ -14,8 +14,8 @@ use smartvoice_asr::{
     PartialDownload, SGLANG_OMNI_DIRECT_NOTE,
 };
 use smartvoice_backend::{
-    endpoint_account, secret_hint, BackendKind, BackendState, Role, ASR_KEY_ACCOUNT,
-    LLM_KEY_ACCOUNT,
+    endpoint_account, located_omni_model, secret_hint, BackendKind, BackendState, OmniPhase,
+    OmniStart, Role, ASR_KEY_ACCOUNT, LLM_KEY_ACCOUNT,
 };
 use smartvoice_storage::{AppSettings, StoredEndpoint};
 
@@ -112,6 +112,10 @@ pub struct CatalogQuery {
     pub asr_hot: bool,
     pub llm_hot: bool,
     pub verified: BTreeSet<String>,
+    pub omni_model: String,
+    pub omni_enabled: bool,
+    /// `stopped` / `starting` / `ready` / `failed`.
+    pub omni_phase: String,
 }
 
 #[derive(Clone)]
@@ -147,6 +151,9 @@ pub fn catalog_query_offline(
         asr_hot: false,
         llm_hot: false,
         verified: BTreeSet::new(),
+        omni_model: settings.local_omni_model.clone(),
+        omni_enabled: settings.local_omni_enabled,
+        omni_phase: "stopped".into(),
     }
 }
 
@@ -182,7 +189,33 @@ impl Engine {
                 .lock()
                 .map(|guard| guard.clone())
                 .unwrap_or_default(),
+            omni_model: self.settings.local_omni_model.clone(),
+            omni_enabled: self.settings.local_omni_enabled,
+            omni_phase: self.backends.omni_snapshot().phase.as_str().into(),
         }
+    }
+
+    pub fn omni_status(&self) -> smartvoice_backend::OmniSnapshot {
+        self.backends.omni_snapshot()
+    }
+
+    pub(crate) fn launch_omni(&self, id: &str) -> Result<(), CoreError> {
+        let (model_dir, model_name) = match located_omni_model(id, &self.model_search()) {
+            Ok(found) => found,
+            Err(message) => {
+                self.backends.fail_omni(id, &message);
+                return Err(CoreError::Message(message));
+            }
+        };
+        self.backends
+            .start_omni(OmniStart {
+                model_id: id.to_string(),
+                model_dir,
+                model_name,
+                binary: None,
+                warmup: self.settings.asr_warmup,
+            })
+            .map_err(|err| CoreError::Message(err.to_string()))
     }
 
     pub fn list_endpoints(&self, service: Option<&str>) -> Vec<EndpointView> {
@@ -394,6 +427,23 @@ impl Engine {
         let service = require_service(&spec)?;
         reject_planned(&spec, service)?;
         match service {
+            "asr" if is_omni_asr(&spec) => {
+                let mut next = self.settings.clone();
+                let already = next.local_omni_enabled;
+                next.local_omni_enabled = true;
+                next.local_omni_model = id.to_string();
+                next.asr_backend = "mlx_sidecar".into();
+                next.asr_enabled = true;
+                self.save_settings(next)?;
+                let phase = self.backends.omni_snapshot().phase;
+                if already || phase == OmniPhase::Stopped {
+                    self.launch_omni(id)?;
+                } else if phase == OmniPhase::Failed {
+                    return Err(CoreError::Message(
+                        self.backends.omni_snapshot().message_zh,
+                    ));
+                }
+            }
             "asr" => {
                 require_whisper(&spec)?;
                 self.require_present(id)?;
@@ -423,6 +473,18 @@ impl Engine {
         let service = require_service(&spec)?;
         reject_planned(&spec, service)?;
         match service {
+            "asr" if is_omni_asr(&spec) => {
+                if self.settings.local_omni_model != id || !self.omni_is_active() {
+                    return Err(CoreError::Message("这个模型没有在运行".into()));
+                }
+                self.backends.stop_omni();
+                let mut next = self.settings.clone();
+                next.local_omni_enabled = false;
+                if next.asr_backend == "mlx_sidecar" {
+                    next.asr_backend = "whisper_inproc".into();
+                }
+                self.save_settings(next)?;
+            }
             "asr" if self.settings.model_id == id => self.backend_unload(Role::Asr)?,
             "llm" if self.settings.llm_model == id => self.backend_unload(Role::Llm)?,
             _ => return Err(CoreError::Message("这个模型没有在运行".into())),
@@ -435,6 +497,24 @@ impl Engine {
         let service = require_service(&spec)?;
         reject_planned(&spec, service)?;
         match service {
+            "asr" if is_omni_asr(&spec) => {
+                self.backends.stop_omni();
+                let mut next = self.settings.clone();
+                let already = next.local_omni_enabled && next.asr_backend == "mlx_sidecar";
+                next.local_omni_enabled = true;
+                next.local_omni_model = id.to_string();
+                next.asr_backend = "mlx_sidecar".into();
+                next.asr_enabled = true;
+                self.save_settings(next)?;
+                let phase = self.backends.omni_snapshot().phase;
+                if already || phase == OmniPhase::Stopped {
+                    self.launch_omni(id)?;
+                } else if phase == OmniPhase::Failed {
+                    return Err(CoreError::Message(
+                        self.backends.omni_snapshot().message_zh,
+                    ));
+                }
+            }
             "asr" => {
                 require_whisper(&spec)?;
                 self.require_present(id)?;
@@ -471,6 +551,7 @@ impl Engine {
         }
         let mut next = self.settings.clone();
         match service {
+            "asr" if is_omni_asr(&spec) => next.local_omni_model = id.to_string(),
             "asr" => next.model_id = id.to_string(),
             "llm" => next.llm_model = id.to_string(),
             "tts" => return Err(CoreError::Message("TTS 还在规划中".into())),
@@ -493,6 +574,7 @@ impl Engine {
             })
         };
         match service {
+            "asr" if is_omni_asr(spec) => self.omni_is_active() && self.settings.local_omni_model == spec.id,
             "asr" => {
                 self.settings.asr_enabled
                     && self.settings.model_id == spec.id
@@ -851,16 +933,26 @@ fn catalog_row(spec: ModelSpec, service: String, query: &CatalogQuery) -> Catalo
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| spec.family.clone());
     let display_name = display_name_of(&spec);
+    let omni_asr = service == "asr" && spec.engine.as_deref() == Some("sglang-omni");
     let running = !spec.planned
         && match service.as_str() {
+            "asr" if omni_asr => {
+                query.omni_enabled
+                    && query.omni_model == spec.id
+                    && matches!(query.omni_phase.as_str(), "starting" | "ready")
+            }
             "asr" => {
                 query.asr_enabled && query.asr_model == spec.id && query.asr_local && query.asr_hot
             }
             "llm" => query.llm_enabled && query.llm_model == spec.id && query.llm_hot,
             _ => false,
         };
-    let is_default = (service == "asr" && query.asr_model == spec.id)
-        || (service == "llm" && query.llm_model == spec.id);
+    let is_default = if omni_asr {
+        query.omni_enabled && query.omni_model == spec.id
+    } else {
+        (service == "asr" && query.asr_model == spec.id)
+            || (service == "llm" && query.llm_model == spec.id)
+    };
     let is_fallback = service == "asr" && query.fallback_model == spec.id;
     CatalogModel {
         running,
@@ -956,6 +1048,20 @@ fn reject_planned(spec: &ModelSpec, service: &str) -> Result<(), CoreError> {
         Err(CoreError::Message("TTS 还在规划中，暂时不能操作".into()))
     } else {
         Ok(())
+    }
+}
+
+fn is_omni_asr(spec: &ModelSpec) -> bool {
+    model_service(spec) == Some("asr") && spec.engine.as_deref() == Some("sglang-omni")
+}
+
+impl Engine {
+    fn omni_is_active(&self) -> bool {
+        self.settings.local_omni_enabled
+            && matches!(
+                self.backends.omni_snapshot().phase,
+                OmniPhase::Starting | OmniPhase::Ready
+            )
     }
 }
 

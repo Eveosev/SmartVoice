@@ -7,8 +7,8 @@ use smartvoice_core::{
     model_status_for, reset_abandoned_session_for, stop_without_engine_lock, AbandonedSession,
     BackendKind, BackendManager, BackendStatus, CatalogModel, DictationOutcome, DictationPhase,
     DownloadSnap, Drafted, EndpointView, Engine, EngineGuard, EngineLock, FallbackDecideReport,
-    FallbackDecision, HardwareInfo, HostInfo, HotkeyAction, HotkeyEvent, Role, SessionControl,
-    Settings, TestReport, APP_NAME, BATCH_FALLBACK_NOTICE, FINAL_PASS_TIMEOUT,
+    FallbackDecision, HardwareInfo, HostInfo, HotkeyAction, HotkeyEvent, OmniSnapshot, Role,
+    SessionControl, Settings, TestReport, APP_NAME, BATCH_FALLBACK_NOTICE, FINAL_PASS_TIMEOUT,
     RECOGNITION_TIMEOUT_NOTICE, RECOVERY_NOTICE, STATUS_EVENT,
 };
 use smartvoice_hotkey::{DictationActivity, HotkeyWatcher};
@@ -1041,6 +1041,12 @@ async fn model_catalog(state: State<'_, AppState>) -> Result<Vec<CatalogModel>, 
 }
 
 #[tauri::command(rename_all = "snake_case")]
+async fn omni_status(state: State<'_, AppState>) -> Result<OmniSnapshot, String> {
+    let engine = Arc::clone(&state.engine);
+    with_engine(engine, "omni_status", |engine| Ok(engine.omni_status())).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
 async fn start_model(state: State<'_, AppState>, id: String) -> Result<(), String> {
     let engine = Arc::clone(&state.engine);
     with_engine(engine, "start_model", move |engine| {
@@ -1597,6 +1603,7 @@ pub fn run() {
             backend_fallback_decide,
             host_info,
             model_catalog,
+            omni_status,
             start_model,
             stop_model,
             reload_model,

@@ -31,7 +31,7 @@
 
 | 设计稿提议 | 实际 |
 | --- | --- |
-| 新的 `BackendStatus{service, source, state}` | 继续用 `BackendStatus{role, kind, state}`。来源就是 `settings.asr_backend` / `llm_backend`（`whisper_inproc`/`ollama` → 本机，`lan_server` → 局域网，`cloud_openai` → 云端）。 |
+| 新的 `BackendStatus{service, source, state}` | 继续用 `BackendStatus{role, kind, state}`。来源就是 `settings.asr_backend` / `llm_backend`（`whisper_inproc` / `mlx_sidecar` / `ollama` → 本机，`lan_server` → 局域网，`cloud_openai` → 云端）。 |
 | `fallback_policy: ask \| auto \| never` | 保持 `ask \| always \| never`。界面文案是先问我 / 自动切换 / 不切换。 |
 | `confirm_fallback` | 继续用 `backend_fallback_decide`。弹窗里「本次会话不再询问」只写 `sessionStorage`，`remember` 固定为 false，避免把策略永久改成自动或不切换。 |
 | `asr_source` / `llm_source` / `default_model[service]` | 不新增。默认模型仍是 `model_id`、`llm_model`、`fallback_model`。 |
@@ -43,10 +43,12 @@
 密钥只进钥匙串（账号 `endpoint:{id}`，主用端点还会镜像到原来的 `asr-api-key` / `llm-api-key`）。界面只看到 `sk-…abcd` 或 `…a91f` 这种掩码。不足 8 个字符显示 `••••`。
 
 ### 新增命令
-`host_info`、`model_catalog`、`start_model`、`stop_model`、`reload_model`、`set_default_model`、`delete_model`、`verify_model`、`download_model`、`pause_download`、`partial_downloads`、`clear_partial_downloads`、`list_endpoints`、`upsert_endpoint`、`delete_endpoint`、`set_endpoint_secret`、`test_endpoint`。
+`host_info`、`model_catalog`、`omni_status`、`start_model`、`stop_model`、`reload_model`、`set_default_model`、`delete_model`、`verify_model`、`download_model`、`pause_download`、`partial_downloads`、`clear_partial_downloads`、`list_endpoints`、`upsert_endpoint`、`delete_endpoint`、`set_endpoint_secret`、`test_endpoint`。
+
+`omni_status` 返回本机 sglang-omni 子进程阶段：`stopped` / `starting` / `ready` / `failed`，以及中文说明和实际的 `http://127.0.0.1:{port}/v1`。模型页在「正在启动」时轮询它。
 
 ### 新增设置字段
-`asr_enabled`（默认开）、`tts_enabled`（默认关）、`asr_warmup`（默认开）、`llm_warmup`（默认关）、`endpoints: Vec<StoredEndpoint>`。旧的 `settings.json` 仍能读。
+`asr_enabled`（默认开）、`tts_enabled`（默认关）、`asr_warmup`（默认开）、`llm_warmup`（默认关）、`endpoints: Vec<StoredEndpoint>`、`local_omni_enabled`（默认关）、`local_omni_model`（默认 `qwen3-asr-0.6b`）。旧的 `settings.json` 仍能读。`asr_backend` 多了 `mlx_sidecar`：只表示本机 sglang-omni 开关打开，整段转写仍用 `fallback_model` 的 whisper，不改 `model_id`，也不移动模型目录。
 
 ### 模型目录字段
 `ModelSpec` 增加可选的 `display_name`、`variant`、`size_bytes`、`min_mem_gb`、`lang_label`、`context_tokens`、`capabilities`、`planned`、`service`、`engine`、`fallback`。缺省时按 `role` 归到 ASR / LLM。`whisper-tiny` / `whisper-base` 仍不写 `size_bytes`（校验只看 sha1）。`minicpm-o-4.5` 是 `asr+polish`，不进这个页面的目录。
@@ -58,5 +60,5 @@
 ## 4. 暂缓
 - HTTP Range 断点续传。暂停会留下 `.part`，下次下载从头写。
 - TTS 引擎，以及任何 TTS 命令。
-- sglang-omni 随应用分发。目录里能看到 Qwen3 ASR，但 `start_model` 会明确失败：运行时还没有打包。本机 whisper.cpp 仍在进程内，界面上的 `127.0.0.1:8080` 是预留的 loopback。
+- 不把 sglang-omni 二进制打进应用包。Mac 上用已安装的 `qwen3_asr_server`（或 `SMARTVOICE_SGLANG_OMNI_BIN`）。模型页打开「本机 sglang-omni」或启动 `qwen3-asr-0.6b` 后拉起进程，等 `/health` 就绪再显示真实端口。找不到可执行文件或模型目录时，`start_model` 用中文说明失败，听写继续走 whisper.cpp。未打开该开关时，界面上的 `127.0.0.1:8080` 仍是预留地址，不是正在监听的端口。验证步骤见 `docs/streaming/M1-6_MAC_SMOKE.md`。
 - 录音 HUD 不换成整页弹窗，继续用 332×80 上的紧凑确认卡。

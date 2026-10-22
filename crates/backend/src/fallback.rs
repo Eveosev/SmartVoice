@@ -69,19 +69,7 @@ pub fn validate_asr_choice(
     allow_cloud: bool,
 ) -> Result<(), BackendErrorInfo> {
     match kind {
-        BackendKind::WhisperInproc | BackendKind::Ollama => Ok(()),
-        BackendKind::MlxSidecar => {
-            let code = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-                ErrorCode::SwitchFailed
-            } else {
-                ErrorCode::UnsupportedPlatform
-            };
-            Err(describe(
-                code,
-                "",
-                "MLX sidecar is packaged in a later milestone",
-            ))
-        }
+        BackendKind::WhisperInproc | BackendKind::Ollama | BackendKind::MlxSidecar => Ok(()),
         BackendKind::LanServer => {
             if endpoint.trim().is_empty() {
                 return Err(describe(ErrorCode::NotConfigured, "", "empty lan endpoint"));
@@ -274,5 +262,6 @@ mod tests {
         )
         .is_ok());
         assert!(validate_asr_choice(BackendKind::WhisperInproc, "", false, false).is_ok());
+        assert!(validate_asr_choice(BackendKind::MlxSidecar, "", false, false).is_ok());
     }
 }

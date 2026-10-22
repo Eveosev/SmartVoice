@@ -28,7 +28,7 @@ export type Settings = {
   llm_enabled: boolean;
   llm_base_url: string;
   llm_model: string;
-  asr_backend: "whisper_inproc" | "lan_server" | "cloud_openai";
+  asr_backend: "whisper_inproc" | "mlx_sidecar" | "lan_server" | "cloud_openai";
   asr_endpoint: string;
   asr_remote_model: string;
   fallback_policy: "ask" | "always" | "never";
@@ -74,6 +74,10 @@ export type Settings = {
   kb_stream_phase_a: "auto" | "always" | "never";
   kb_stream_rewrite_high_only: boolean;
   polish_mode: "end_only" | "debounce" | "off";
+  /** Local sglang-omni process. Off until the user turns it on or starts that model. */
+  local_omni_enabled: boolean;
+  /** Catalog id. The on-disk folder name is not this id and is never renamed. */
+  local_omni_model: string;
 };
 
 export type ServiceId = "asr" | "llm" | "tts";
@@ -398,6 +402,7 @@ export const api = {
     }),
   hostInfo: () => invoke<unknown>("host_info").then(normalizeHost).catch(() => null),
   modelCatalog: () => invoke<unknown>("model_catalog").then(normalizeCatalog).catch(() => []),
+  omniStatus: () => invoke<unknown>("omni_status").then(normalizeOmni).catch(() => STOPPED_OMNI),
   startModel: (id: string) => invoke<void>("start_model", { id }),
   stopModel: (id: string) => invoke<void>("stop_model", { id }),
   reloadModel: (id: string) => invoke<void>("reload_model", { id }),
@@ -607,6 +612,45 @@ export type BackendKindName =
   | "lan_server"
   | "cloud_openai"
   | "ollama";
+
+export type OmniPhaseName = "stopped" | "starting" | "ready" | "failed";
+
+export type OmniStatus = {
+  phase: OmniPhaseName;
+  phase_zh: string;
+  endpoint: string;
+  model_id: string;
+  model_name: string;
+  message_zh: string;
+  detail: string;
+};
+
+export const STOPPED_OMNI: OmniStatus = {
+  phase: "stopped",
+  phase_zh: "已停止",
+  endpoint: "",
+  model_id: "",
+  model_name: "",
+  message_zh: "已停止",
+  detail: "",
+};
+
+function normalizeOmni(raw: unknown): OmniStatus {
+  if (!raw || typeof raw !== "object") return STOPPED_OMNI;
+  const obj = raw as Record<string, unknown>;
+  const phase = obj.phase;
+  const known =
+    phase === "stopped" || phase === "starting" || phase === "ready" || phase === "failed";
+  return {
+    phase: known ? phase : "stopped",
+    phase_zh: typeof obj.phase_zh === "string" && obj.phase_zh ? obj.phase_zh : "已停止",
+    endpoint: typeof obj.endpoint === "string" ? obj.endpoint : "",
+    model_id: typeof obj.model_id === "string" ? obj.model_id : "",
+    model_name: typeof obj.model_name === "string" ? obj.model_name : "",
+    message_zh: typeof obj.message_zh === "string" ? obj.message_zh : "",
+    detail: typeof obj.detail === "string" ? obj.detail : "",
+  };
+}
 
 export type TestStep = { name: string; ok: boolean; detail: string };
 

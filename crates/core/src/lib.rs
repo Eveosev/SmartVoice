@@ -24,8 +24,8 @@ use smartvoice_asr::{
 };
 use smartvoice_audio::{list_input_devices, AudioCapture, AudioChunk, AudioDeviceInfo};
 use smartvoice_backend::{
-    ggml_present, selected_stream_cap, session_stream_choice, BackendProfile, DictateReport,
-    OsSecretStore, SecretStore, StreamConfig, ASR_KEY_ACCOUNT, LLM_KEY_ACCOUNT,
+    ggml_present, negotiate_local_omni, BackendProfile, DictateReport, OsSecretStore, SecretStore,
+    StreamConfig, ASR_KEY_ACCOUNT, LLM_KEY_ACCOUNT,
 };
 use smartvoice_hotkey::{HotkeyWatcher, KeyBinding};
 use smartvoice_inject::{default_injector, FocusKind, Injector};
@@ -42,8 +42,9 @@ pub use align::{tokenize, Revision, StableAligner, TextLayers, Unit};
 pub use rolling::{stream_log_enabled, stream_trace, PartialEvent};
 pub use smartvoice_backend::{
     detect_hardware, host_info, BackendKind, BackendManager, BackendState, BackendStatus,
-    FallbackDecideReport, FallbackDecision, FallbackPolicy, HardwareInfo, HostInfo, Role,
-    StatusListener, StreamMode, TestReport, BATCH_FALLBACK_NOTICE, STATUS_EVENT,
+    FallbackDecideReport, FallbackDecision, FallbackPolicy, HardwareInfo, HostInfo, OmniPhase,
+    OmniSnapshot, Role, StatusListener, StreamMode, TestReport, BATCH_FALLBACK_NOTICE,
+    STATUS_EVENT,
 };
 pub use smartvoice_hotkey::{
     known_key_names, HotkeyAction, HotkeyError, HotkeyEvent, KeyEventKind,
@@ -855,6 +856,15 @@ impl Engine {
             }
         }
         engine.backends.refresh_initial(&engine.model_search());
+        if engine.settings.local_omni_enabled
+            && engine.settings.asr_warmup
+            && engine.settings.asr_backend == "mlx_sidecar"
+        {
+            let id = engine.settings.local_omni_model.clone();
+            if let Err(err) = engine.launch_omni(&id) {
+                eprintln!("smartvoice: sglang-omni 未启动（{err}）");
+            }
+        }
         engine.kick_asr_warmup();
         let _ = engine.settings_view();
         engine.refresh_cards_snap();
@@ -957,6 +967,16 @@ impl Engine {
         self.profile_dirty = false;
         self.settings.save(&self.paths.settings_path)?;
         let _ = self.settings_view();
+        if previous.local_omni_enabled && !self.settings.local_omni_enabled {
+            self.backends.stop_omni();
+        }
+        if !previous.local_omni_enabled && self.settings.local_omni_enabled && !self.session_live()
+        {
+            let id = self.settings.local_omni_model.clone();
+            if let Err(err) = self.launch_omni(&id) {
+                eprintln!("smartvoice: sglang-omni 未启动（{err}）");
+            }
+        }
         Ok(())
     }
 
@@ -1928,18 +1948,26 @@ impl Engine {
     );
     }
 
-    /// Native sidecar health is M1-6. Until then a session never claims Native.
-    fn native_sidecar_ready() -> bool {
-        false
+    /// True when the local sglang-omni child is up and its HTTP health passed.
+    fn native_sidecar_ready(&self) -> bool {
+        self.settings.local_omni_enabled && self.backends.omni_native_ready()
     }
 
     fn arm_session(&mut self) {
         self.backend_session_finished = false;
         let kind = self.backends.asr_kind();
-        let whisper_ready = kind == BackendKind::WhisperInproc
-            && ggml_present(&self.settings.model_id, &self.model_search());
-        let cap = selected_stream_cap(kind, Self::native_sidecar_ready(), whisper_ready);
-        let (mode, notice) = session_stream_choice(self.settings.streaming_asr, cap);
+        let search = self.model_search();
+        let whisper_ready = ggml_present(&self.settings.model_id, &search)
+            || ggml_present(&self.settings.fallback_model, &search);
+        let omni_requested =
+            self.settings.local_omni_enabled && kind == BackendKind::MlxSidecar;
+        let (mode, notice) = negotiate_local_omni(
+            self.settings.streaming_asr,
+            kind,
+            omni_requested,
+            self.native_sidecar_ready(),
+            whisper_ready,
+        );
         stream_trace(&format!("step=session-arm mode={mode:?}"));
         self.session_model_id = self.settings.model_id.clone();
         self.session_polish = self.wants_end_polish();
@@ -2048,7 +2076,9 @@ impl Engine {
         if !self.settings.asr_warmup {
             return;
         }
-        if self.backends.asr_kind() != BackendKind::WhisperInproc {
+        if self.backends.asr_kind() != BackendKind::WhisperInproc
+            && self.backends.asr_kind() != BackendKind::MlxSidecar
+        {
             return;
         }
         let search = self.model_search();
@@ -3132,7 +3162,41 @@ mod tests {
             .any(|row| row.service == "tts" && row.planned));
         let info = engine.host_info();
         assert!(!info.chip.is_empty());
-        assert!(engine.start_model("qwen3-asr-0.6b").is_err());
+        let missing = engine.start_model("qwen3-asr-0.6b").unwrap_err();
+        assert!(
+            missing.to_string().contains("没找到模型目录"),
+            "{missing}"
+        );
+        assert!(missing.to_string().contains("不会移动"));
+    }
+
+    #[test]
+    fn unhealthy_omni_keeps_scripted_dictation_on_whisper() {
+        let paths = unique_paths();
+        std::fs::create_dir_all(&paths.models_dir).unwrap();
+        let folder = paths.models_dir.join("Qwen3-ASR-0.6B-hf");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("config.json"), b"{}\n").unwrap();
+        std::fs::write(folder.join("model.safetensors"), b"weights").unwrap();
+        let loose = paths.models_dir.join("loose.bin");
+        std::fs::write(&loose, b"stay").unwrap();
+        let mut engine = scripted(paths, "仍走 whisper");
+        let mut settings = engine.settings_view();
+        settings.models_dir = Some(engine.paths.models_dir.display().to_string());
+        settings.asr_warmup = false;
+        engine.save_settings(settings).unwrap();
+        let err = engine.start_model("qwen3-asr-0.6b").unwrap_err();
+        assert!(err.to_string().contains("没有找到") || err.to_string().contains("无法启动"), "{err}");
+        assert_eq!(std::fs::read(&loose).unwrap(), b"stay");
+        assert!(folder.join("config.json").is_file());
+        let chunk = AudioChunk {
+            sample_rate_hz: 16_000,
+            channels: 1,
+            pcm: vec![0; 1600],
+        };
+        let out = engine.transcribe_chunk(chunk, |_, _| {}).unwrap();
+        assert_eq!(out.record.transcript, "仍走 whisper");
+        assert!(!engine.backends.omni_native_ready());
     }
 
     #[test]

@@ -58,6 +58,42 @@ pub fn prefer_stream(
 /// Shown when streaming was requested and this session still finishes in batch.
 pub const BATCH_FALLBACK_NOTICE: &str = "当前后端不支持边说边出字，松开后识别";
 
+/// Local sglang-omni was requested and is not healthy. Whisper still runs.
+pub const OMNI_WHISPER_FALLBACK_NOTICE: &str = "本机 sglang-omni 未就绪，已改用本地 whisper";
+
+/// Session choice for M1-6.
+///
+/// A healthy local omni service reports [`StreamMode::Native`] so M1-7 can
+/// open the realtime socket. This function does not open that socket. When
+/// omni was requested and is down, whisper rolling (or batch) is used and the
+/// caller shows a warning. A user-supplied URL never moves to whisper here.
+pub fn negotiate_local_omni(
+    streaming_enabled: bool,
+    kind: crate::types::BackendKind,
+    omni_requested: bool,
+    omni_healthy: bool,
+    whisper_ready: bool,
+) -> (StreamMode, Option<&'static str>) {
+    if kind.is_user_url() {
+        let cap = selected_stream_cap(kind, false, false);
+        return session_stream_choice(streaming_enabled, cap);
+    }
+    if omni_requested && omni_healthy {
+        return session_stream_choice(streaming_enabled, crate::traits::StreamCap::Native);
+    }
+    if omni_requested {
+        if !streaming_enabled {
+            return (StreamMode::Batch, None);
+        }
+        if whisper_ready {
+            return (StreamMode::Rolling, Some(OMNI_WHISPER_FALLBACK_NOTICE));
+        }
+        return (StreamMode::Batch, Some(OMNI_WHISPER_FALLBACK_NOTICE));
+    }
+    let cap = selected_stream_cap(kind, false, whisper_ready);
+    session_stream_choice(streaming_enabled, cap)
+}
+
 /// Capability of the backend the user already selected.
 ///
 /// Native is only the local sidecar, and only when that sidecar is ready.
@@ -301,6 +337,29 @@ mod tests {
         assert_eq!(
             selected_stream_cap(BackendKind::MlxSidecar, false, true),
             StreamCap::None
+        );
+        let (mode, notice) = negotiate_local_omni(true, BackendKind::MlxSidecar, true, false, true);
+        assert_eq!(mode, StreamMode::Rolling);
+        assert_eq!(notice, Some(OMNI_WHISPER_FALLBACK_NOTICE));
+        assert_eq!(
+            negotiate_local_omni(true, BackendKind::MlxSidecar, true, true, true).0,
+            StreamMode::Native
+        );
+        assert_eq!(
+            negotiate_local_omni(false, BackendKind::MlxSidecar, true, true, true).0,
+            StreamMode::Batch
+        );
+        assert_eq!(
+            negotiate_local_omni(true, BackendKind::LanServer, true, false, true).0,
+            StreamMode::Batch
+        );
+        assert!(negotiate_local_omni(true, BackendKind::LanServer, true, false, true)
+            .1
+            .unwrap()
+            .contains("边说边出字"));
+        assert_eq!(
+            negotiate_local_omni(true, BackendKind::WhisperInproc, false, false, true).0,
+            StreamMode::Rolling
         );
         assert_eq!(
             session_stream_choice(false, StreamCap::Native),

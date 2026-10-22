@@ -81,7 +81,14 @@ export function saveUiPrefs(prefs: UiPrefs) {
 }
 
 function asrBackend(value: unknown): Settings["asr_backend"] {
-  if (value === "lan_server" || value === "cloud_openai" || value === "whisper_inproc") return value;
+  if (
+    value === "lan_server" ||
+    value === "cloud_openai" ||
+    value === "whisper_inproc" ||
+    value === "mlx_sidecar"
+  ) {
+    return value;
+  }
   return "whisper_inproc";
 }
 
@@ -151,6 +158,8 @@ export const fallbackSettings = (): Settings => {
     kb_stream_phase_a: "auto",
     kb_stream_rewrite_high_only: false,
     polish_mode: "end_only",
+    local_omni_enabled: false,
+    local_omni_model: "qwen3-asr-0.6b",
   };
 };
 
@@ -237,6 +246,8 @@ export function hydrateSettings(raw: unknown): Settings {
     kb_stream_phase_a: choice(obj.kb_stream_phase_a, ["auto", "always", "never"] as const, "auto"),
     kb_stream_rewrite_high_only: flag(obj.kb_stream_rewrite_high_only, false),
     polish_mode: choice(obj.polish_mode, ["end_only", "debounce", "off"] as const, "end_only"),
+    local_omni_enabled: flag(obj.local_omni_enabled, false),
+    local_omni_model: text(obj.local_omni_model, "qwen3-asr-0.6b"),
   };
 }
 
@@ -301,6 +312,8 @@ export function backendSettings(settings: Settings): Record<string, unknown> {
     kb_stream_phase_a: settings.kb_stream_phase_a,
     kb_stream_rewrite_high_only: settings.kb_stream_rewrite_high_only,
     polish_mode: settings.polish_mode,
+    local_omni_enabled: settings.local_omni_enabled,
+    local_omni_model: settings.local_omni_model,
   };
 }
 
