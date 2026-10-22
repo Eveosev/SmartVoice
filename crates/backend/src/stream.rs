@@ -1,7 +1,7 @@
-//! Streaming ASR seam. M1-1 does not open a decoder.
+//! Streaming ASR seam.
 //!
-//! The native event shape is pinned in `docs/streaming/SGLANG_OMNI_STREAM_API.md`.
-//! `NativeOmniStream` itself lands in M1-7.
+//! Rolling whisper lives in [`crate::rolling`]. Native segment events are pinned
+//! in `docs/streaming/SGLANG_OMNI_STREAM_API.md`; `NativeOmniStream` lands in M1-7.
 
 use serde::de::{self, Deserializer, Visitor};
 use serde::{Deserialize, Serialize, Serializer};
@@ -94,6 +94,7 @@ pub struct StreamConfig {
     pub hop_ms: u32,
     pub window_ms: u32,
     pub lookback_ms: u32,
+    pub min_speech_ms: u32,
 }
 
 impl Default for StreamConfig {
@@ -105,6 +106,7 @@ impl Default for StreamConfig {
             hop_ms: 400,
             window_ms: 1_200,
             lookback_ms: 8_000,
+            min_speech_ms: 280,
         }
     }
 }
@@ -123,14 +125,72 @@ pub struct Hypothesis {
     pub text: String,
     pub is_final: bool,
     pub model: String,
+    /// Wall time of the decode that produced this hypothesis. `0` when unknown.
+    pub decode_ms: u64,
+}
+
+/// Draft-step counters. `rtf` is mean step time divided by the audio window.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StreamStats {
+    pub steps: u64,
+    pub dropped: u64,
+    pub mean_step_ms: u64,
+    pub last_step_ms: u64,
+    pub window_ms: u32,
+    pub rtf: f32,
+}
+
+impl Default for StreamStats {
+    fn default() -> Self {
+        Self {
+            steps: 0,
+            dropped: 0,
+            mean_step_ms: 0,
+            last_step_ms: 0,
+            window_ms: 0,
+            rtf: 0.0,
+        }
+    }
 }
 
 #[async_trait::async_trait]
 pub trait AsrStream: Send {
-    async fn push(&mut self, frame: &[i16], t0_ms: u64) -> Result<(), BackendError>;
-    async fn poll(&mut self) -> Result<Option<Hypothesis>, BackendError>;
+    async fn push(&mut self, frame: &[i16], t0_ms: u64) -> Result<(), BackendError> {
+        self.push_pcm(frame, t0_ms)
+    }
+    async fn poll(&mut self) -> Result<Option<Hypothesis>, BackendError> {
+        self.poll_hyp()
+    }
     fn update_hotwords(&mut self, delta: &HotwordDelta);
-    async fn cancel(&mut self);
+    async fn cancel(&mut self) {
+        self.shutdown();
+    }
+
+    /// Sync append. The default drives [`Self::push`] for scripted test doubles.
+    /// Rolling overrides this and does not call back into `push`.
+    fn push_pcm(&mut self, frame: &[i16], t0_ms: u64) -> Result<(), BackendError> {
+        crate::runtime::block_on(self.push(frame, t0_ms))
+    }
+    fn poll_hyp(&mut self) -> Result<Option<Hypothesis>, BackendError> {
+        crate::runtime::block_on(self.poll())
+    }
+    fn set_speech(&mut self, ok: bool) {
+        let _ = ok;
+    }
+    fn set_lock_ms(&mut self, ms: u64) {
+        let _ = ms;
+    }
+    fn set_prompt(&mut self, prompt: &str) {
+        let _ = prompt;
+    }
+    fn stats(&self) -> StreamStats {
+        StreamStats::default()
+    }
+    /// True when release gave up waiting for an in-flight draft step.
+    fn abandoned(&self) -> bool {
+        false
+    }
+    fn shutdown(&mut self) {}
 }
 
 /// `StreamCap` stored as a string. A historical bool `false` is `None` and
@@ -303,6 +363,7 @@ mod tests {
             text: value["text"].as_str().unwrap().to_string(),
             is_final: value["is_final"].as_bool().unwrap(),
             model: "qwen3-asr".into(),
+            decode_ms: 0,
         };
         assert_eq!(hyp.text, "今天通付");
         assert!(!hyp.is_final);
@@ -337,6 +398,7 @@ mod tests {
                 text: "你好".into(),
                 is_final: false,
                 model: "script".into(),
+                decode_ms: 0,
             }),
         });
         block_on(stream.push(&[0, 1, 2], 0)).unwrap();

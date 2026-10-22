@@ -100,10 +100,12 @@ function HudFace({
   onDrag: () => void;
 }) {
   const mode: HudMode = visual.mode === "capsule" ? "capsule" : visual.mode;
+  const fleeting = visual.mode === "error" && visual.message === "没听到说话";
   return (
     <div
       className={locked ? "hud is-locked" : "hud"}
       data-mode={mode}
+      data-fleeting={fleeting ? "true" : "false"}
       role="status"
       aria-live="polite"
       aria-label={visual.mode === "dot" ? "SmartVoice 空闲" : undefined}
@@ -142,7 +144,7 @@ function HudFace({
         <>
           <StatusDot tone="danger" />
           <span className="hud-ellipsis" title={visual.message}>
-            识别失败，录音已保存
+            {visual.message}
           </span>
         </>
       ) : (
@@ -232,6 +234,7 @@ export function Overlay() {
 
   useEffect(() => {
     if (sheet || forced || demo) return;
+    let stopped = false;
     let stop = () => {};
     void api.settings().then((settings) => {
       const slice = overlaySlice(settings);
@@ -243,6 +246,7 @@ export function Overlay() {
     });
     void api.phase().then((state) => setPhase(state.phase));
     void listenState((state) => {
+      if (stopped) return;
       setPhase(state.phase);
       if (state.phase.kind === "recording" || state.phase.kind === "transcribing" || state.phase.kind === "downloading") {
         setDone(null);
@@ -260,25 +264,34 @@ export function Overlay() {
         setDone({ text: state.last_text, marks: state.applied_cards ?? [] });
       }
     }).then((unlisten) => {
-      stop = unlisten;
+      if (stopped) unlisten();
+      else stop = unlisten;
     });
-    return () => stop();
+    return () => {
+      stopped = true;
+      stop();
+    };
   }, [demo, forced, sheet]);
 
   useEffect(() => {
     if (sheet || forced || demo) return;
+    let stopped = false;
     let stop = () => {};
     void listenBackendStatus((status) => {
-      if (status.role !== "asr") return;
+      if (stopped || status.role !== "asr") return;
       if (status.state === "awaiting_fallback_confirm") {
         setConfirm(status.error?.message_zh || "连接不上所选后端");
       } else {
         setConfirm(null);
       }
     }).then((unlisten) => {
-      stop = unlisten;
+      if (stopped) unlisten();
+      else stop = unlisten;
     });
-    return () => stop();
+    return () => {
+      stopped = true;
+      stop();
+    };
   }, [demo, forced, sheet]);
 
   useEffect(() => {
@@ -337,7 +350,8 @@ export function Overlay() {
 
   useEffect(() => {
     if (!error) return;
-    const id = window.setTimeout(() => setError(null), 3500);
+    const dwell = error === "没听到说话" ? 240 : 3500;
+    const id = window.setTimeout(() => setError(null), dwell);
     return () => window.clearTimeout(id);
   }, [error]);
 

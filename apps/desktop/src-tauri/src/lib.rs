@@ -1,18 +1,20 @@
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex, RwLock};
 
+use smartvoice_core::stream_log_enabled;
 use smartvoice_core::{
-    detect_hardware, known_key_names, BackendKind, BackendStatus, CatalogModel, DictationOutcome,
-    DictationPhase, DownloadSnap, EndpointView, Engine, FallbackDecideReport, FallbackDecision,
-    HardwareInfo, HostInfo, HotkeyAction, HotkeyEvent, Role, Settings, TestReport, APP_NAME,
-    BATCH_FALLBACK_NOTICE, STATUS_EVENT,
+    build_catalog, catalog_query_offline, detect_hardware, host_info_for, known_key_names,
+    model_status_for, reset_abandoned_session_for, stop_without_engine_lock, AbandonedSession,
+    BackendKind, BackendManager, BackendStatus, CatalogModel, DictationOutcome, DictationPhase,
+    DownloadSnap, Drafted, EndpointView, Engine, EngineGuard, EngineLock, FallbackDecideReport,
+    FallbackDecision, HardwareInfo, HostInfo, HotkeyAction, HotkeyEvent, Role, SessionControl,
+    Settings, TestReport, APP_NAME, BATCH_FALLBACK_NOTICE, FINAL_PASS_TIMEOUT,
+    RECOGNITION_TIMEOUT_NOTICE, RECOVERY_NOTICE, STATUS_EVENT,
 };
-use smartvoice_hotkey::{
-    dictation_hotkey_effect, DictationActivity, DictationHotkeyEffect, HotkeyWatcher, KeyBinding,
-};
+use smartvoice_hotkey::{DictationActivity, HotkeyWatcher};
 use smartvoice_kb::{
-    CardCommandError, CardQuery, CorrectionEvent, DuplicateHit, EntityCard, ImportReport,
-    RetrievalLogEntry,
+    select_cards, CardCommandError, CardQuery, CorrectionEvent, DuplicateHit, EntityCard,
+    ImportReport, RetrievalLogEntry,
 };
 use smartvoice_storage::HistoryRecord;
 use smartvoice_storage::StoredEndpoint;
@@ -22,9 +24,68 @@ use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 struct AppState {
-    engine: Mutex<Engine>,
+    engine: Arc<EngineLock>,
+    /// Phase, live flag, and epoch. The hotkey pump and the watchdog use this
+    /// instead of `engine`.
+    control: Arc<SessionControl>,
+    /// Microphone. A stuck engine mutex must not block the next press from recording.
+    capture: Arc<Mutex<smartvoice_audio::AudioCapture>>,
+    capture_view: smartvoice_audio::CaptureView,
+    backends: Arc<BackendManager>,
+    /// Same allocation as `Engine::settings_handle`. Not held across inference.
+    settings: Arc<RwLock<Settings>>,
+    /// Same allocation as `Engine::cards_handle`.
+    cards: Arc<RwLock<Vec<EntityCard>>>,
+    phase: Arc<RwLock<DictationPhase>>,
+    models_dir: std::path::PathBuf,
     hotkeys: HotkeyWatcher,
     level_epoch: AtomicU64,
+}
+
+/// UI commands give up instead of sitting behind warmup or capture start.
+const ENGINE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(8);
+
+fn lock_for<'a>(engine: &'a EngineLock, name: &'static str) -> Result<EngineGuard<'a>, String> {
+    let waited = std::time::Instant::now();
+    loop {
+        match engine.try_lock(name) {
+            Some(guard) => {
+                let wait_ms = waited.elapsed().as_millis();
+                if wait_ms >= 30 {
+                    eprintln!("smartvoice: ui {name} engine lock wait_ms={wait_ms}");
+                }
+                return Ok(guard);
+            }
+            None => {
+                if waited.elapsed() >= ENGINE_LOCK_WAIT {
+                    eprintln!(
+                        "smartvoice: t={} step=engine-lock-busy waiter={name} holder={} wait_ms={}",
+                        desktop_ms(),
+                        engine.holder_name(),
+                        waited.elapsed().as_millis()
+                    );
+                    return Err("界面正忙，请再试一次".into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+    }
+}
+
+async fn with_engine<T, F>(engine: Arc<EngineLock>, name: &'static str, f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut Engine) -> Result<T, String> + Send + 'static,
+{
+    let started = std::time::Instant::now();
+    let out = tauri::async_runtime::spawn_blocking(move || {
+        let mut engine = lock_for(&engine, name)?;
+        f(&mut engine)
+    })
+    .await
+    .map_err(|err| err.to_string())??;
+    log_cmd(name, started);
+    Ok(out)
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -87,10 +148,31 @@ fn emit_kb(app: &AppHandle, reason: &str) {
 fn emit_state(app: &AppHandle, extra: Option<UiState>) {
     let state = extra.unwrap_or_else(|| {
         let guard = app.state::<AppState>();
-        let engine = guard.engine.lock().expect("engine lock");
-        ui(engine.phase(), None, None, HotkeyWatcher::probe().is_ok())
+        let phase = guard.control.phase();
+        ui(phase, None, None, HotkeyWatcher::probe().is_ok())
     });
+    *app.state::<AppState>()
+        .phase
+        .write()
+        .unwrap_or_else(|err| err.into_inner()) = state.phase.clone();
+    if stream_log_enabled() {
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis())
+            .unwrap_or(0);
+        eprintln!(
+            "smartvoice: t={t} step=overlay phase={:?} error={}",
+            state.phase,
+            state.error.as_deref().unwrap_or("")
+        );
+    }
     let _ = app.emit("dictation-state", state);
+}
+
+fn emit_session_state(app: &AppHandle, epoch: u64, state: UiState) {
+    let control = Arc::clone(&app.state::<AppState>().control);
+    let phase = state.phase.clone();
+    control.with_epoch(epoch, &phase, || emit_state(app, Some(state)));
 }
 
 /// Restore the main window. Not used by the hotkey tap or the dictation worker.
@@ -116,22 +198,85 @@ fn configure_overlay(app: &AppHandle) {
     let _ = overlay.set_shadow(false);
 }
 
+fn desktop_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or(0)
+}
+
 fn begin_locked(app: &AppHandle) -> Result<(), String> {
     let state = app.state::<AppState>();
-    let mut engine = state.engine.lock().map_err(|e| e.to_string())?;
-    engine.begin_dictation().map_err(|e| e.to_string())?;
-    drop(engine);
+    if state.control.is_recovering() {
+        emit_state(
+            app,
+            Some(ui(
+                state.control.phase(),
+                None,
+                Some(RECOVERY_NOTICE.into()),
+                true,
+            )),
+        );
+        return Err(RECOVERY_NOTICE.into());
+    }
+    if let Some(mut engine) = state
+        .engine
+        .try_lock_for("begin", std::time::Duration::from_millis(200))
+    {
+        if let Err(err) = engine.begin_dictation() {
+            let message = err.to_string();
+            let missing_mic = message.contains("no input device");
+            if missing_mic && !matches!(engine.phase(), DictationPhase::Recording) {
+                engine.set_phase(DictationPhase::Recording);
+                engine.set_session_live(true);
+            }
+            if !missing_mic {
+                eprintln!(
+                    "smartvoice: t={} step=begin-dictation result=err reason={message}",
+                    desktop_ms()
+                );
+                return Err(message);
+            }
+            eprintln!(
+                "smartvoice: t={} step=begin-dictation result=ok phase=Recording mic=absent",
+                desktop_ms()
+            );
+        } else {
+            eprintln!(
+                "smartvoice: t={} step=begin-dictation result=ok phase=Recording",
+                desktop_ms()
+            );
+        }
+        let epoch = state.control.epoch();
+        drop(engine);
+        emit_session_state(
+            app,
+            epoch,
+            ui(
+                DictationPhase::Recording,
+                None,
+                None,
+                HotkeyWatcher::probe().is_ok(),
+            ),
+        );
+        spawn_level_pump(app);
+        return Ok(());
+    }
+    eprintln!(
+        "smartvoice: t={} step=engine-lock-busy waiter=begin holder={} wait_ms=200",
+        desktop_ms(),
+        state.engine.holder_name()
+    );
     emit_state(
         app,
         Some(ui(
-            DictationPhase::Recording,
+            state.control.phase(),
             None,
-            None,
+            Some(RECOVERY_NOTICE.into()),
             HotkeyWatcher::probe().is_ok(),
         )),
     );
-    spawn_level_pump(app);
-    Ok(())
+    Err(RECOVERY_NOTICE.into())
 }
 
 /// `audio://level` at ~30 Hz while the phase stays `recording`.
@@ -149,52 +294,146 @@ fn spawn_level_pump(app: &AppHandle) {
             if state.level_epoch.load(Ordering::Relaxed) != epoch {
                 break;
             }
-            let Ok(engine) = state.engine.try_lock() else {
-                continue;
-            };
-            if !matches!(engine.phase(), DictationPhase::Recording) {
+            if !matches!(state.control.phase(), DictationPhase::Recording) {
                 break;
             }
-            let level = engine.audio_level();
-            drop(engine);
+            let level = state
+                .capture
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .level();
+            let partials = state
+                .engine
+                .try_lock("level")
+                .map(|engine| engine.take_partials())
+                .unwrap_or_default();
             let _ = app.emit("audio://level", level);
+            for partial in partials {
+                let _ = app.emit("dictation-partial", partial);
+            }
         })
         .expect("level pump");
 }
 
-fn finish_locked(app: &AppHandle) -> Result<DictationOutcome, String> {
-    emit_state(
-        app,
-        Some(ui(
-            DictationPhase::Transcribing,
-            None,
-            None,
-            HotkeyWatcher::probe().is_ok(),
-        )),
-    );
-    let state = app.state::<AppState>();
-    let mut engine = state.engine.lock().map_err(|e| e.to_string())?;
-    let app_clone = app.clone();
-    let out = engine
-        .finish_dictation(move |received, total| {
-            let _ = app_clone.emit(
-                "dictation-state",
-                ui(
-                    DictationPhase::Downloading { received, total },
-                    None,
-                    None,
-                    true,
-                ),
+fn spawn_recovery(app: &AppHandle, abandoned: AbandonedSession) {
+    let app = app.clone();
+    std::thread::Builder::new()
+        .name("smartvoice-recovery".into())
+        .spawn(move || {
+            let state = app.state::<AppState>();
+            if let Err(err) =
+                stop_without_engine_lock(&state.control, &state.capture, abandoned.epoch)
+            {
+                eprintln!(
+                    "smartvoice: step=recovery-capture-error epoch={} error={err}",
+                    abandoned.epoch
+                );
+                return;
+            }
+            while !state
+                .capture
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .device_released()
+            {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            // These calls may block on the backend, but never own the Engine mutex.
+            state.backends.abandon_stuck_asr();
+            state.backends.set_dictation_live(false);
+            loop {
+                if let Some(mut engine) = state.engine.try_lock("recovery") {
+                    engine.finish_abandon(abandoned.epoch);
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            eprintln!(
+                "smartvoice: step=recovery-complete epoch={}",
+                abandoned.epoch
             );
         })
-        .map_err(|e| e.to_string())?;
+        .expect("recovery");
+}
+
+fn spawn_final_watch(app: &AppHandle, epoch: u64) -> Arc<AtomicBool> {
+    let finished = Arc::new(AtomicBool::new(false));
+    let finished_flag = Arc::clone(&finished);
+    let watch_app = app.clone();
+    std::thread::Builder::new()
+        .name("smartvoice-final-budget".into())
+        .spawn(move || {
+            std::thread::sleep(FINAL_PASS_TIMEOUT + std::time::Duration::from_secs(5));
+            let already = finished_flag.swap(true, Ordering::SeqCst);
+            eprintln!(
+                "smartvoice: t={} step=watchdog-fired already_finished={}",
+                desktop_ms(),
+                u8::from(already)
+            );
+            if already {
+                return;
+            }
+            // Phase, live, and epoch do not take the engine mutex. The overlay
+            // matches that reset even when whisper_full still holds the mutex.
+            let state = watch_app.state::<AppState>();
+            let Some(abandoned) = reset_abandoned_session_for(&state.control, epoch) else {
+                return;
+            };
+            emit_session_state(
+                &watch_app,
+                abandoned.epoch,
+                ui(
+                    abandoned.phase.clone(),
+                    None,
+                    Some(abandoned.error.to_string()),
+                    HotkeyWatcher::probe().is_ok(),
+                ),
+            );
+            spawn_recovery(&watch_app, abandoned);
+        })
+        .expect("final budget");
+    finished
+}
+
+fn fail_session(
+    app: &AppHandle,
+    epoch: u64,
+    hotkey_ok: bool,
+    finished: &AtomicBool,
+    message: String,
+) -> Result<DictationOutcome, String> {
+    finished.store(true, Ordering::SeqCst);
+    let state = app.state::<AppState>();
+    // A commit failure owns completion; release it before abandoning this epoch.
+    state.control.release_completion(epoch);
+    let Some(abandoned) = reset_abandoned_session_for(&state.control, epoch) else {
+        emit_session_state(
+            app,
+            epoch,
+            ui(DictationPhase::Idle, None, Some(message.clone()), hotkey_ok),
+        );
+        return Err(message);
+    };
+    emit_session_state(
+        app,
+        abandoned.epoch,
+        ui(DictationPhase::Idle, None, Some(message.clone()), hotkey_ok),
+    );
+    spawn_recovery(app, abandoned);
+    Err(message)
+}
+
+fn publish_outcome(
+    app: &AppHandle,
+    epoch: u64,
+    out: DictationOutcome,
+    hotkey_ok: bool,
+) -> DictationOutcome {
     let history_id = out.record.id.clone();
-    drop(engine);
     let applied_cards = app
         .state::<AppState>()
         .engine
-        .lock()
-        .ok()
+        .try_lock("reader")
         .and_then(|engine| engine.retrieval_debug(&history_id).ok())
         .unwrap_or_default()
         .into_iter()
@@ -203,9 +442,10 @@ fn finish_locked(app: &AppHandle) -> Result<DictationOutcome, String> {
         .collect();
     let notice = out.notice.clone();
     let stream_note = notice.as_deref() == Some(BATCH_FALLBACK_NOTICE);
-    emit_state(
+    emit_session_state(
         app,
-        Some(UiState {
+        epoch,
+        UiState {
             phase: DictationPhase::Idle,
             last_text: if notice.is_some() && !stream_note {
                 None
@@ -213,55 +453,193 @@ fn finish_locked(app: &AppHandle) -> Result<DictationOutcome, String> {
                 Some(out.record.refined_text.clone())
             },
             error: notice,
-            hotkey_ok: HotkeyWatcher::probe().is_ok(),
+            hotkey_ok,
             applied_cards,
-        }),
+        },
     );
-    Ok(out)
+    out
+}
+
+fn finish_locked(app: &AppHandle) -> Result<DictationOutcome, String> {
+    let hotkey_ok = HotkeyWatcher::probe().is_ok();
+    let state = app.state::<AppState>();
+    let epoch = state
+        .control
+        .claim_release(&state.capture_view)
+        .ok_or_else(|| "not recording".to_string())?;
+    eprintln!("smartvoice: step=input-disabled epoch={epoch}");
+    let finished = spawn_final_watch(app, epoch);
+    emit_session_state(
+        app,
+        epoch,
+        ui(DictationPhase::Transcribing, None, None, hotkey_ok),
+    );
+    let drafted = match state.engine.prepare_release(epoch) {
+        Ok(drafted) => drafted,
+        Err(err) => {
+            return fail_session(app, epoch, hotkey_ok, &finished, err.to_string());
+        }
+    };
+    let job = match drafted {
+        Drafted::Done(out) => {
+            finished.store(true, Ordering::SeqCst);
+            if state.control.is_current(epoch) {
+                return Ok(publish_outcome(app, epoch, out, hotkey_ok));
+            }
+            return Ok(out);
+        }
+        Drafted::Ready(job) => job,
+    };
+    let Some(mut engine) = state
+        .engine
+        .try_lock_for("finish-prepare", std::time::Duration::from_millis(200))
+    else {
+        return fail_session(app, epoch, hotkey_ok, &finished, RECOVERY_NOTICE.into());
+    };
+    if !state.control.is_current(epoch) {
+        return Err(RECOGNITION_TIMEOUT_NOTICE.into());
+    }
+    if engine.scripted_decode() {
+        if !state.control.claim_completion(epoch) {
+            return Err(RECOGNITION_TIMEOUT_NOTICE.into());
+        }
+        let app_clone = app.clone();
+        let result = engine.run_prepared_job(job, move |received, total| {
+            emit_session_state(
+                &app_clone,
+                epoch,
+                ui(
+                    DictationPhase::Downloading { received, total },
+                    None,
+                    None,
+                    true,
+                ),
+            );
+        });
+        drop(engine);
+        finished.store(true, Ordering::SeqCst);
+        return match result {
+            Ok(out) => Ok(publish_outcome(app, epoch, out, hotkey_ok)),
+            Err(err) => fail_session(app, epoch, hotkey_ok, &finished, err.to_string()),
+        };
+    }
+    drop(engine);
+    eprintln!(
+        "smartvoice: t={} step=finish-execute-enter epoch={epoch}",
+        desktop_ms()
+    );
+    let app_clone = app.clone();
+    let run = job.execute(move |received, total| {
+        if app_clone.state::<AppState>().control.is_current(epoch) {
+            emit_session_state(
+                &app_clone,
+                epoch,
+                ui(
+                    DictationPhase::Downloading { received, total },
+                    None,
+                    None,
+                    true,
+                ),
+            );
+        }
+    });
+    // Runtime release can wait on native work. Keep it outside Engine, with
+    // the watchdog still eligible to replace that runtime.
+    if app.state::<AppState>().control.is_current(epoch) {
+        job.finish_backend();
+    }
+    eprintln!(
+        "smartvoice: t={} step=finish-execute-return epoch={epoch}",
+        desktop_ms()
+    );
+    let state = app.state::<AppState>();
+    if finished.load(Ordering::SeqCst) || !state.control.is_current(epoch) {
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis())
+            .unwrap_or(0);
+        eprintln!("smartvoice: t={t} step=final-late-return epoch={epoch} ignored=1");
+        return Ok(DictationOutcome {
+            record: HistoryRecord {
+                id: String::new(),
+                mode: "voice_transcript".into(),
+                transcript: String::new(),
+                refined_text: String::new(),
+                duration_ms: 0,
+                audio_path: None,
+                model: None,
+                created_at: 0,
+            },
+            injected: false,
+            notice: Some(RECOGNITION_TIMEOUT_NOTICE.to_string()),
+        });
+    }
+    let Some(mut engine) = state
+        .engine
+        .try_lock_for("finish-commit", std::time::Duration::from_millis(200))
+    else {
+        return fail_session(app, epoch, hotkey_ok, &finished, RECOVERY_NOTICE.into());
+    };
+    let result = engine.finish_job_epoch(epoch, job, run);
+    drop(engine);
+    finished.store(true, Ordering::SeqCst);
+    match result {
+        Ok(out) => Ok(publish_outcome(app, epoch, out, hotkey_ok)),
+        Err(err) => fail_session(app, epoch, hotkey_ok, &finished, err.to_string()),
+    }
 }
 
 #[tauri::command(rename_all = "snake_case")]
 async fn get_settings(state: State<'_, AppState>) -> Result<Settings, String> {
+    let engine = Arc::clone(&state.engine);
+    let snap = Arc::clone(&state.settings);
     let started = std::time::Instant::now();
-    let settings = state
-        .engine
-        .lock()
-        .map_err(|e| e.to_string())?
-        .settings_view();
+    let settings = tauri::async_runtime::spawn_blocking(move || {
+        if let Some(engine) = engine.try_lock("reader") {
+            engine.settings_view()
+        } else {
+            snap.read().unwrap_or_else(|err| err.into_inner()).clone()
+        }
+    })
+    .await
+    .map_err(|err| err.to_string())?;
     log_cmd("get_settings", started);
     Ok(settings)
 }
 
 #[tauri::command(rename_all = "snake_case")]
-fn save_settings(state: State<AppState>, settings: Settings) -> Result<(), String> {
-    let mut engine = state.engine.lock().map_err(|e| e.to_string())?;
-    engine.save_settings(settings).map_err(|e| e.to_string())?;
-    state.hotkeys.set_bindings(vec![KeyBinding {
-        action: HotkeyAction::Dictation,
-        key: engine.settings.hotkey.clone(),
-        hold_to_talk: engine.settings.hold_to_talk,
-    }]);
+async fn save_settings(app: AppHandle, settings: Settings) -> Result<(), String> {
+    let engine = Arc::clone(&app.state::<AppState>().engine);
+    let binding = with_engine(engine, "save_settings", move |engine| {
+        engine
+            .save_settings(settings)
+            .map_err(|err| err.to_string())?;
+        Ok(engine.hotkey_binding())
+    })
+    .await?;
+    app.state::<AppState>().hotkeys.set_bindings(vec![binding]);
     Ok(())
 }
 
 #[tauri::command(rename_all = "snake_case")]
-fn list_history(state: State<AppState>) -> Result<Vec<HistoryRecord>, String> {
-    state
-        .engine
-        .lock()
-        .map_err(|e| e.to_string())?
-        .list_history(100)
-        .map_err(|e| e.to_string())
+async fn list_history(state: State<'_, AppState>) -> Result<Vec<HistoryRecord>, String> {
+    let engine = Arc::clone(&state.engine);
+    with_engine(engine, "list_history", |engine| {
+        engine.list_history(100).map_err(|err| err.to_string())
+    })
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
-fn list_mics(state: State<AppState>) -> Result<Vec<smartvoice_audio::AudioDeviceInfo>, String> {
-    state
-        .engine
-        .lock()
-        .map_err(|e| e.to_string())?
-        .list_mics()
-        .map_err(|e| e.to_string())
+async fn list_mics() -> Result<Vec<smartvoice_audio::AudioDeviceInfo>, String> {
+    let started = std::time::Instant::now();
+    let mics = tauri::async_runtime::spawn_blocking(|| {
+        smartvoice_audio::list_input_devices().map_err(|err| err.to_string())
+    })
+    .await
+    .map_err(|err| err.to_string())??;
+    log_cmd("list_mics", started);
+    Ok(mics)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -275,172 +653,180 @@ fn list_hotkeys() -> Vec<String> {
 }
 
 #[tauri::command(rename_all = "snake_case")]
-fn get_phase(state: State<AppState>) -> Result<UiState, String> {
-    let engine = state.engine.lock().map_err(|e| e.to_string())?;
-    Ok(ui(
-        engine.phase(),
-        None,
-        None,
-        HotkeyWatcher::probe().is_ok(),
-    ))
+async fn get_phase(state: State<'_, AppState>) -> Result<UiState, String> {
+    let control = Arc::clone(&state.control);
+    let phase_snap = Arc::clone(&state.phase);
+    tauri::async_runtime::spawn_blocking(move || {
+        let phase = control.phase();
+        *phase_snap.write().unwrap_or_else(|err| err.into_inner()) = phase.clone();
+        Ok(ui(phase, None, None, HotkeyWatcher::probe().is_ok()))
+    })
+    .await
+    .map_err(|err| err.to_string())?
 }
 
 #[tauri::command(rename_all = "snake_case")]
-fn model_status(state: State<AppState>) -> Result<smartvoice_asr::ModelStatus, String> {
-    state
-        .engine
-        .lock()
-        .map_err(|e| e.to_string())?
-        .model_status()
-        .map_err(|e| e.to_string())
+async fn model_status(state: State<'_, AppState>) -> Result<smartvoice_asr::ModelStatus, String> {
+    let engine = Arc::clone(&state.engine);
+    let settings = Arc::clone(&state.settings);
+    let models_dir = state.models_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(engine) = engine.try_lock("reader") {
+            return engine.model_status().map_err(|err| err.to_string());
+        }
+        let settings = settings.read().unwrap_or_else(|err| err.into_inner());
+        model_status_for(&settings, &models_dir).map_err(|err| err.to_string())
+    })
+    .await
+    .map_err(|err| err.to_string())?
 }
 
 #[tauri::command(rename_all = "snake_case")]
-fn begin_dictation(app: AppHandle) -> Result<(), String> {
-    begin_locked(&app)
+async fn begin_dictation(app: AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || begin_locked(&app))
+        .await
+        .map_err(|err| err.to_string())?
 }
 
 #[tauri::command(rename_all = "snake_case")]
-fn finish_dictation(app: AppHandle) -> Result<DictationOutcome, String> {
-    finish_locked(&app)
+async fn finish_dictation(app: AppHandle) -> Result<DictationOutcome, String> {
+    tauri::async_runtime::spawn_blocking(move || finish_locked(&app))
+        .await
+        .map_err(|err| err.to_string())?
 }
 
 #[tauri::command(rename_all = "snake_case")]
-fn ensure_model(
-    app: AppHandle,
-    state: State<AppState>,
-) -> Result<smartvoice_asr::ModelStatus, String> {
-    let mut engine = state.engine.lock().map_err(|e| e.to_string())?;
-    let handle = app.clone();
-    engine
-        .ensure_model(move |received, total| {
-            let _ = handle.emit(
-                "dictation-state",
-                ui(
-                    DictationPhase::Downloading { received, total },
-                    None,
-                    None,
-                    true,
-                ),
-            );
-        })
-        .map_err(|e| e.to_string())?;
-    engine.model_status().map_err(|e| e.to_string())
+async fn ensure_model(app: AppHandle) -> Result<smartvoice_asr::ModelStatus, String> {
+    let engine = Arc::clone(&app.state::<AppState>().engine);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut engine = lock_for(&engine, "ensure_model")?;
+        engine
+            .ensure_model(|received, total| {
+                let _ = app.emit(
+                    "dictation-state",
+                    ui(
+                        DictationPhase::Downloading { received, total },
+                        None,
+                        None,
+                        true,
+                    ),
+                );
+            })
+            .map_err(|err| err.to_string())?;
+        engine.model_status().map_err(|err| err.to_string())
+    })
+    .await
+    .map_err(|err| err.to_string())?
 }
 
 #[tauri::command(rename_all = "snake_case")]
-fn list_cards(
-    state: State<AppState>,
+async fn list_cards(
+    state: State<'_, AppState>,
     search: Option<String>,
     project_id: Option<String>,
     limit: Option<u32>,
 ) -> Result<Vec<EntityCard>, String> {
-    state
-        .engine
-        .lock()
-        .map_err(|e| e.to_string())?
-        .list_cards(CardQuery {
-            search,
-            project_id,
-            include_deleted: false,
-            limit: limit.unwrap_or(200),
-        })
-        .map_err(|e| e.to_string())
+    let engine = Arc::clone(&state.engine);
+    let snap = Arc::clone(&state.cards);
+    let query = CardQuery {
+        search,
+        project_id,
+        include_deleted: false,
+        limit: limit.unwrap_or(200),
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(engine) = engine.try_lock("reader") {
+            return engine.list_cards(query).map_err(|err| err.to_string());
+        }
+        let cards = snap.read().unwrap_or_else(|err| err.into_inner());
+        Ok(select_cards(&cards, &query))
+    })
+    .await
+    .map_err(|err| err.to_string())?
 }
 
 #[tauri::command(rename_all = "snake_case")]
-fn upsert_card(
-    app: AppHandle,
-    state: State<AppState>,
-    card: EntityCard,
-) -> Result<EntityCard, CardCommandError> {
-    let saved = match state.engine.lock() {
-        Ok(mut engine) => match engine.upsert_card(card) {
-            Ok(saved) => saved,
-            Err(smartvoice_core::CoreError::Kb(err)) => return Err(CardCommandError::from(err)),
-            Err(err) => {
-                return Err(CardCommandError::Other {
-                    message: err.to_string(),
-                })
-            }
-        },
-        Err(err) => {
-            return Err(CardCommandError::Other {
+async fn upsert_card(app: AppHandle, card: EntityCard) -> Result<EntityCard, CardCommandError> {
+    let engine = Arc::clone(&app.state::<AppState>().engine);
+    let saved = tauri::async_runtime::spawn_blocking(move || {
+        let mut engine = engine.lock_traced("upsert-card");
+        match engine.upsert_card(card) {
+            Ok(saved) => Ok(saved),
+            Err(smartvoice_core::CoreError::Kb(err)) => Err(CardCommandError::from(err)),
+            Err(err) => Err(CardCommandError::Other {
                 message: err.to_string(),
-            })
+            }),
         }
-    };
+    })
+    .await
+    .map_err(|err| CardCommandError::Other {
+        message: err.to_string(),
+    })??;
     emit_kb(&app, "upsert");
     Ok(saved)
 }
 
 #[tauri::command(rename_all = "snake_case")]
-fn find_duplicate_card(
-    state: State<AppState>,
+async fn find_duplicate_card(
+    state: State<'_, AppState>,
     name: String,
     aliases: Vec<String>,
     misrecognitions: Vec<String>,
     exclude_id: Option<String>,
 ) -> Result<Option<DuplicateHit>, String> {
-    state
-        .engine
-        .lock()
-        .map_err(|e| e.to_string())?
-        .find_duplicate_card(&name, &aliases, &misrecognitions, exclude_id.as_deref())
-        .map_err(|e| e.to_string())
+    let engine = Arc::clone(&state.engine);
+    with_engine(engine, "find_duplicate_card", move |engine| {
+        engine
+            .find_duplicate_card(&name, &aliases, &misrecognitions, exclude_id.as_deref())
+            .map_err(|err| err.to_string())
+    })
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
-fn delete_card(app: AppHandle, state: State<AppState>, id: String) -> Result<(), String> {
-    state
-        .engine
-        .lock()
-        .map_err(|e| e.to_string())?
-        .delete_card(&id)
-        .map_err(|e| e.to_string())?;
+async fn delete_card(app: AppHandle, id: String) -> Result<(), String> {
+    let engine = Arc::clone(&app.state::<AppState>().engine);
+    with_engine(engine, "delete_card", move |engine| {
+        engine.delete_card(&id).map_err(|err| err.to_string())
+    })
+    .await?;
     emit_kb(&app, "delete");
     Ok(())
 }
 
 #[tauri::command(rename_all = "snake_case")]
-fn import_cards_csv(
-    app: AppHandle,
-    state: State<AppState>,
-    csv: String,
-) -> Result<ImportReport, String> {
-    let report = state
-        .engine
-        .lock()
-        .map_err(|e| e.to_string())?
-        .import_cards_csv(&csv)
-        .map_err(|e| e.to_string())?;
+async fn import_cards_csv(app: AppHandle, csv: String) -> Result<ImportReport, String> {
+    let engine = Arc::clone(&app.state::<AppState>().engine);
+    let report = with_engine(engine, "import_cards_csv", move |engine| {
+        engine.import_cards_csv(&csv).map_err(|err| err.to_string())
+    })
+    .await?;
     emit_kb(&app, "import");
     Ok(report)
 }
 
 #[tauri::command(rename_all = "snake_case")]
-fn export_cards_csv(state: State<AppState>) -> Result<String, String> {
-    state
-        .engine
-        .lock()
-        .map_err(|e| e.to_string())?
-        .export_cards_csv()
-        .map_err(|e| e.to_string())
+async fn export_cards_csv(state: State<'_, AppState>) -> Result<String, String> {
+    let engine = Arc::clone(&state.engine);
+    with_engine(engine, "export_cards_csv", |engine| {
+        engine.export_cards_csv().map_err(|err| err.to_string())
+    })
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
-fn update_history_text(
+async fn update_history_text(
     app: AppHandle,
-    state: State<AppState>,
     history_id: String,
     new_text: String,
 ) -> Result<Option<CorrectionEvent>, String> {
-    let ev = state
-        .engine
-        .lock()
-        .map_err(|e| e.to_string())?
-        .update_history_text(&history_id, &new_text)
-        .map_err(|e| e.to_string())?;
+    let engine = Arc::clone(&app.state::<AppState>().engine);
+    let ev = with_engine(engine, "update_history_text", move |engine| {
+        engine
+            .update_history_text(&history_id, &new_text)
+            .map_err(|err| err.to_string())
+    })
+    .await?;
     if ev.is_some() {
         emit_kb(&app, "learn");
     }
@@ -448,60 +834,62 @@ fn update_history_text(
 }
 
 #[tauri::command(rename_all = "snake_case")]
-fn add_term_to_dictionary(
+async fn add_term_to_dictionary(
     app: AppHandle,
-    state: State<AppState>,
     surface: String,
     card_id: Option<String>,
 ) -> Result<EntityCard, String> {
-    let card = state
-        .engine
-        .lock()
-        .map_err(|e| e.to_string())?
-        .add_term_to_dictionary(&surface, card_id.as_deref())
-        .map_err(|e| e.to_string())?;
+    let engine = Arc::clone(&app.state::<AppState>().engine);
+    let card = with_engine(engine, "add_term_to_dictionary", move |engine| {
+        engine
+            .add_term_to_dictionary(&surface, card_id.as_deref())
+            .map_err(|err| err.to_string())
+    })
+    .await?;
     emit_kb(&app, "upsert");
     Ok(card)
 }
 
 #[tauri::command(rename_all = "snake_case")]
-fn retrieval_debug(
-    state: State<AppState>,
+async fn retrieval_debug(
+    state: State<'_, AppState>,
     history_id: String,
 ) -> Result<Vec<RetrievalLogEntry>, String> {
-    state
-        .engine
-        .lock()
-        .map_err(|e| e.to_string())?
-        .retrieval_debug(&history_id)
-        .map_err(|e| e.to_string())
+    let engine = Arc::clone(&state.engine);
+    with_engine(engine, "retrieval_debug", move |engine| {
+        engine
+            .retrieval_debug(&history_id)
+            .map_err(|err| err.to_string())
+    })
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
-fn reject_retrieval(
+async fn reject_retrieval(
     app: AppHandle,
-    state: State<AppState>,
     history_id: String,
     card_id: String,
 ) -> Result<(), String> {
-    state
-        .engine
-        .lock()
-        .map_err(|e| e.to_string())?
-        .reject_retrieval(&history_id, &card_id)
-        .map_err(|e| e.to_string())?;
+    let engine = Arc::clone(&app.state::<AppState>().engine);
+    with_engine(engine, "reject_retrieval", move |engine| {
+        engine
+            .reject_retrieval(&history_id, &card_id)
+            .map_err(|err| err.to_string())
+    })
+    .await?;
     emit_kb(&app, "learn");
     Ok(())
 }
 
 #[tauri::command(rename_all = "snake_case")]
-fn undo_rewrite(app: AppHandle, state: State<AppState>, history_id: String) -> Result<(), String> {
-    state
-        .engine
-        .lock()
-        .map_err(|e| e.to_string())?
-        .undo_rewrite(&history_id)
-        .map_err(|e| e.to_string())?;
+async fn undo_rewrite(app: AppHandle, history_id: String) -> Result<(), String> {
+    let engine = Arc::clone(&app.state::<AppState>().engine);
+    with_engine(engine, "undo_rewrite", move |engine| {
+        engine
+            .undo_rewrite(&history_id)
+            .map_err(|err| err.to_string())
+    })
+    .await?;
     emit_kb(&app, "learn");
     Ok(())
 }
@@ -511,85 +899,92 @@ async fn backend_status(
     state: State<'_, AppState>,
     role: Option<Role>,
 ) -> Result<Vec<BackendStatus>, String> {
-    let started = std::time::Instant::now();
-    let rows = state
-        .engine
-        .lock()
-        .map_err(|e| e.to_string())?
-        .backend_statuses(role);
-    log_cmd("backend_status", started);
-    Ok(rows)
+    let engine = Arc::clone(&state.engine);
+    with_engine(engine, "backend_status", move |engine| {
+        Ok(engine.backend_statuses(role))
+    })
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
-fn backend_detect_hardware() -> HardwareInfo {
-    detect_hardware()
+async fn backend_detect_hardware() -> HardwareInfo {
+    tauri::async_runtime::spawn_blocking(detect_hardware)
+        .await
+        .unwrap_or_else(|_| detect_hardware())
 }
 
 #[tauri::command(rename_all = "snake_case")]
-fn backend_prepare(state: State<AppState>, role: Role) -> Result<(), String> {
-    state
-        .engine
-        .lock()
-        .map_err(|e| e.to_string())?
-        .backend_prepare(role)
-        .map_err(|e| e.to_string())
+async fn backend_prepare(state: State<'_, AppState>, role: Role) -> Result<(), String> {
+    let engine = Arc::clone(&state.engine);
+    with_engine(engine, "backend_prepare", move |engine| {
+        engine.backend_prepare(role).map_err(|err| err.to_string())
+    })
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
-fn backend_unload(state: State<AppState>, role: Role) -> Result<(), String> {
-    state
-        .engine
-        .lock()
-        .map_err(|e| e.to_string())?
-        .backend_unload(role)
-        .map_err(|e| e.to_string())
+async fn backend_unload(state: State<'_, AppState>, role: Role) -> Result<(), String> {
+    let engine = Arc::clone(&state.engine);
+    with_engine(engine, "backend_unload", move |engine| {
+        engine.backend_unload(role).map_err(|err| err.to_string())
+    })
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
-fn backend_retry_now(state: State<AppState>, role: Role) -> Result<(), String> {
-    state
-        .engine
-        .lock()
-        .map_err(|e| e.to_string())?
-        .backend_retry_now(role)
-        .map_err(|e| e.to_string())
+async fn backend_retry_now(state: State<'_, AppState>, role: Role) -> Result<(), String> {
+    let engine = Arc::clone(&state.engine);
+    with_engine(engine, "backend_retry_now", move |engine| {
+        engine
+            .backend_retry_now(role)
+            .map_err(|err| err.to_string())
+    })
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
-fn backend_test_connection(
-    state: State<AppState>,
+async fn backend_test_connection(
+    state: State<'_, AppState>,
     kind: BackendKind,
     endpoint: String,
     api_key: Option<String>,
     model: String,
     allow_cloud: bool,
 ) -> Result<TestReport, String> {
-    Ok(state
-        .engine
-        .lock()
-        .map_err(|e| e.to_string())?
-        .backend_test_connection(kind, &endpoint, api_key.as_deref(), &model, allow_cloud))
+    let engine = Arc::clone(&state.engine);
+    with_engine(engine, "backend_test_connection", move |engine| {
+        Ok(
+            engine.backend_test_connection(
+                kind,
+                &endpoint,
+                api_key.as_deref(),
+                &model,
+                allow_cloud,
+            ),
+        )
+    })
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
-fn backend_fallback_decide(
-    state: State<AppState>,
+async fn backend_fallback_decide(
+    state: State<'_, AppState>,
     role: Role,
     decision: FallbackDecision,
     remember: bool,
 ) -> Result<FallbackDecideReport, String> {
-    state
-        .engine
-        .lock()
-        .map_err(|e| e.to_string())?
-        .backend_fallback_decide(role, decision, remember)
-        .map_err(|e| e.to_string())
+    let engine = Arc::clone(&state.engine);
+    with_engine(engine, "backend_fallback_decide", move |engine| {
+        engine
+            .backend_fallback_decide(role, decision, remember)
+            .map_err(|err| err.to_string())
+    })
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
-fn backend_switch(
-    state: State<AppState>,
+async fn backend_switch(
+    state: State<'_, AppState>,
     role: Role,
     kind: BackendKind,
     model: String,
@@ -598,104 +993,115 @@ fn backend_switch(
 ) -> Result<BackendStatus, String> {
     // Secrets go through save_settings into the keychain. Never log the value.
     drop(api_key);
-    state
-        .engine
-        .lock()
-        .map_err(|e| e.to_string())?
-        .backend_switch(role, kind, model, endpoint)
-        .map_err(|e| e.to_string())
+    let engine = Arc::clone(&state.engine);
+    with_engine(engine, "backend_switch", move |engine| {
+        engine
+            .backend_switch(role, kind, model, endpoint)
+            .map_err(|err| err.to_string())
+    })
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
 async fn host_info(state: State<'_, AppState>) -> Result<HostInfo, String> {
+    let engine = Arc::clone(&state.engine);
+    let settings = Arc::clone(&state.settings);
+    let models_dir = state.models_dir.clone();
     let started = std::time::Instant::now();
-    let dir = state
-        .engine
-        .lock()
-        .map_err(|e| e.to_string())?
-        .model_search_dir();
-    let info = tauri::async_runtime::spawn_blocking(move || smartvoice_core::host_info(&dir))
-        .await
-        .map_err(|err| err.to_string())?;
+    let info = tauri::async_runtime::spawn_blocking(move || {
+        if let Some(engine) = engine.try_lock("reader") {
+            return engine.host_info();
+        }
+        let settings = settings.read().unwrap_or_else(|err| err.into_inner());
+        host_info_for(&settings, &models_dir)
+    })
+    .await
+    .map_err(|err| err.to_string())?;
     log_cmd("host_info", started);
     Ok(info)
 }
 
 #[tauri::command(rename_all = "snake_case")]
 async fn model_catalog(state: State<'_, AppState>) -> Result<Vec<CatalogModel>, String> {
+    let engine = Arc::clone(&state.engine);
+    let settings = Arc::clone(&state.settings);
+    let models_dir = state.models_dir.clone();
     let started = std::time::Instant::now();
-    let query = state
-        .engine
-        .lock()
-        .map_err(|e| e.to_string())?
-        .catalog_query();
-    let rows = tauri::async_runtime::spawn_blocking(move || smartvoice_core::build_catalog(query))
-        .await
-        .map_err(|err| err.to_string())?;
+    let rows = tauri::async_runtime::spawn_blocking(move || {
+        if let Some(engine) = engine.try_lock("reader") {
+            return engine.model_catalog();
+        }
+        let settings = settings.read().unwrap_or_else(|err| err.into_inner());
+        build_catalog(catalog_query_offline(&settings, &models_dir))
+    })
+    .await
+    .map_err(|err| err.to_string())?;
     log_cmd("model_catalog", started);
     Ok(rows)
 }
 
 #[tauri::command(rename_all = "snake_case")]
-fn start_model(state: State<AppState>, id: String) -> Result<(), String> {
-    state
-        .engine
-        .lock()
-        .map_err(|e| e.to_string())?
-        .start_model(&id)
-        .map_err(|e| e.to_string())
+async fn start_model(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    let engine = Arc::clone(&state.engine);
+    with_engine(engine, "start_model", move |engine| {
+        engine.start_model(&id).map_err(|err| err.to_string())
+    })
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
-fn stop_model(state: State<AppState>, id: String) -> Result<(), String> {
-    state
-        .engine
-        .lock()
-        .map_err(|e| e.to_string())?
-        .stop_model(&id)
-        .map_err(|e| e.to_string())
+async fn stop_model(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    let engine = Arc::clone(&state.engine);
+    with_engine(engine, "stop_model", move |engine| {
+        engine.stop_model(&id).map_err(|err| err.to_string())
+    })
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
-fn reload_model(state: State<AppState>, id: String) -> Result<(), String> {
-    state
-        .engine
-        .lock()
-        .map_err(|e| e.to_string())?
-        .reload_model(&id)
-        .map_err(|e| e.to_string())
+async fn reload_model(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    let engine = Arc::clone(&state.engine);
+    with_engine(engine, "reload_model", move |engine| {
+        engine.reload_model(&id).map_err(|err| err.to_string())
+    })
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
-fn set_default_model(state: State<AppState>, service: String, id: String) -> Result<(), String> {
-    state
-        .engine
-        .lock()
-        .map_err(|e| e.to_string())?
-        .set_default_model(&service, &id)
-        .map_err(|e| e.to_string())
+async fn set_default_model(
+    state: State<'_, AppState>,
+    service: String,
+    id: String,
+) -> Result<(), String> {
+    let engine = Arc::clone(&state.engine);
+    with_engine(engine, "set_default_model", move |engine| {
+        engine
+            .set_default_model(&service, &id)
+            .map_err(|err| err.to_string())
+    })
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
-fn delete_model(state: State<AppState>, id: String) -> Result<(), String> {
-    state
-        .engine
-        .lock()
-        .map_err(|e| e.to_string())?
-        .delete_model_file(&id)
-        .map_err(|e| e.to_string())
+async fn delete_model(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    let engine = Arc::clone(&state.engine);
+    with_engine(engine, "delete_model", move |engine| {
+        engine.delete_model_file(&id).map_err(|err| err.to_string())
+    })
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
 async fn verify_model(app: AppHandle, id: String) -> Result<smartvoice_asr::ModelStatus, String> {
     let started = std::time::Instant::now();
-    let target = app
-        .state::<AppState>()
-        .engine
-        .lock()
-        .map_err(|e| e.to_string())?
-        .verify_target(&id)
-        .map_err(|e| e.to_string())?;
+    let engine = Arc::clone(&app.state::<AppState>().engine);
+    let target = tauri::async_runtime::spawn_blocking(move || {
+        lock_for(&engine, "verify_model")?
+            .verify_target(&id)
+            .map_err(|err| err.to_string())
+    })
+    .await
+    .map_err(|err| err.to_string())??;
     let hashed = tauri::async_runtime::spawn_blocking(move || {
         let result = smartvoice_asr::check_existing(&target.path, &target.spec);
         (target, result)
@@ -717,75 +1123,85 @@ async fn verify_model(app: AppHandle, id: String) -> Result<smartvoice_asr::Mode
         filename,
         source: target.source,
     };
-    app.state::<AppState>()
-        .engine
-        .lock()
-        .map_err(|e| e.to_string())?
-        .note_verified(&target.id, ok);
+    let engine = Arc::clone(&app.state::<AppState>().engine);
+    let noted = target.id.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        lock_for(&engine, "verify_model")?.note_verified(&noted, ok);
+        Ok::<(), String>(())
+    })
+    .await
+    .map_err(|err| err.to_string())??;
     log_cmd("verify_model", started);
     result.map_err(|err| err.to_string())?;
     Ok(status)
 }
 
 #[tauri::command(rename_all = "snake_case")]
-fn download_model(app: AppHandle, state: State<AppState>, id: String) -> Result<(), String> {
-    let engine = state.engine.lock().map_err(|e| e.to_string())?;
-    engine
-        .spawn_download(&id, move |snap: DownloadSnap| {
-            if snap.state == "done" {
-                if let Ok(engine) = app.state::<AppState>().engine.lock() {
-                    engine.mark_verified(&snap.id);
+async fn download_model(app: AppHandle, id: String) -> Result<(), String> {
+    let engine = Arc::clone(&app.state::<AppState>().engine);
+    tauri::async_runtime::spawn_blocking(move || {
+        let engine = lock_for(&engine, "download_model")?;
+        engine
+            .spawn_download(&id, move |snap: DownloadSnap| {
+                if snap.state == "done" {
+                    if let Some(engine) = app.state::<AppState>().engine.try_lock("download-done") {
+                        engine.mark_verified(&snap.id);
+                    }
                 }
-            }
-            let _ = app.emit("model-download", snap);
-        })
-        .map_err(|e| e.to_string())
+                let _ = app.emit("model-download", snap);
+            })
+            .map_err(|err| err.to_string())
+    })
+    .await
+    .map_err(|err| err.to_string())?
 }
 
 #[tauri::command(rename_all = "snake_case")]
-fn pause_download(state: State<AppState>, id: String) -> Result<(), String> {
-    state
-        .engine
-        .lock()
-        .map_err(|e| e.to_string())?
-        .pause_download(&id)
-        .map_err(|e| e.to_string())
+async fn pause_download(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    let engine = Arc::clone(&state.engine);
+    with_engine(engine, "pause_download", move |engine| {
+        engine.pause_download(&id).map_err(|err| err.to_string())
+    })
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
-fn partial_downloads(
-    state: State<AppState>,
+async fn partial_downloads(
+    state: State<'_, AppState>,
 ) -> Result<Vec<smartvoice_asr::PartialDownload>, String> {
-    Ok(state
-        .engine
-        .lock()
-        .map_err(|e| e.to_string())?
-        .partial_downloads())
+    let engine = Arc::clone(&state.engine);
+    with_engine(engine, "partial_downloads", |engine| {
+        Ok(engine.partial_downloads())
+    })
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
-fn clear_partial_downloads(state: State<AppState>) -> Result<usize, String> {
-    state
-        .engine
-        .lock()
-        .map_err(|e| e.to_string())?
-        .clear_partial_downloads()
-        .map_err(|e| e.to_string())
+async fn clear_partial_downloads(state: State<'_, AppState>) -> Result<usize, String> {
+    let engine = Arc::clone(&state.engine);
+    with_engine(engine, "clear_partial_downloads", |engine| {
+        engine
+            .clear_partial_downloads()
+            .map_err(|err| err.to_string())
+    })
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
 async fn list_endpoints(
     app: AppHandle,
-    state: State<'_, AppState>,
     service: Option<String>,
 ) -> Result<Vec<EndpointView>, String> {
+    let engine = Arc::clone(&app.state::<AppState>().engine);
     let started = std::time::Instant::now();
-    let (views, missing, probes) = {
-        let engine = state.engine.lock().map_err(|e| e.to_string())?;
+    let (views, missing, probes) = tauri::async_runtime::spawn_blocking(move || {
+        let engine = lock_for(&engine, "list_endpoints")?;
         let views = engine.list_endpoints(service.as_deref());
         let (missing, probes) = engine.endpoint_followup();
-        (views, missing, probes)
-    };
+        Ok::<_, String>((views, missing, probes))
+    })
+    .await
+    .map_err(|err| err.to_string())??;
     log_cmd("list_endpoints", started);
     spawn_endpoint_refresh(&app, missing, probes);
     Ok(views)
@@ -801,8 +1217,7 @@ fn spawn_endpoint_refresh(app: &AppHandle, missing: Vec<String>, probes: Vec<Str
             let secrets = app
                 .state::<AppState>()
                 .engine
-                .lock()
-                .ok()
+                .try_lock("endpoint-secrets")
                 .map(|engine| engine.secrets_handle());
             if let Some(secrets) = secrets {
                 let accounts = missing;
@@ -821,7 +1236,7 @@ fn spawn_endpoint_refresh(app: &AppHandle, missing: Vec<String>, probes: Vec<Str
                 })
                 .await
                 .unwrap_or_default();
-                if let Ok(engine) = app.state::<AppState>().engine.lock() {
+                if let Some(engine) = app.state::<AppState>().engine.try_lock("endpoint-remember") {
                     engine.remember_secrets(&pairs);
                     let _ = app.emit("endpoints-updated", engine.list_endpoints(None));
                 }
@@ -832,7 +1247,7 @@ fn spawn_endpoint_refresh(app: &AppHandle, missing: Vec<String>, probes: Vec<Str
             tauri::async_runtime::spawn(async move {
                 let job = {
                     let state = app.state::<AppState>();
-                    let Ok(engine) = state.engine.lock() else {
+                    let Some(engine) = state.engine.try_lock("probe-job") else {
                         return;
                     };
                     let Ok(job) = engine.probe_job(&id) else {
@@ -858,7 +1273,7 @@ fn spawn_endpoint_refresh(app: &AppHandle, missing: Vec<String>, probes: Vec<Str
                 let Ok(report) = report else {
                     return;
                 };
-                if let Ok(engine) = app.state::<AppState>().engine.lock() {
+                if let Some(engine) = app.state::<AppState>().engine.try_lock("store-probe") {
                     if engine.store_probe(&id, &report).is_ok() {
                         let _ = app.emit("endpoints-updated", engine.list_endpoints(None));
                     }
@@ -869,52 +1284,55 @@ fn spawn_endpoint_refresh(app: &AppHandle, missing: Vec<String>, probes: Vec<Str
 }
 
 #[tauri::command(rename_all = "snake_case")]
-fn upsert_endpoint(
-    state: State<AppState>,
+async fn upsert_endpoint(
+    state: State<'_, AppState>,
     endpoint: StoredEndpoint,
 ) -> Result<EndpointView, String> {
-    state
-        .engine
-        .lock()
-        .map_err(|e| e.to_string())?
-        .upsert_endpoint(endpoint)
-        .map_err(|e| e.to_string())
+    let engine = Arc::clone(&state.engine);
+    with_engine(engine, "upsert_endpoint", move |engine| {
+        engine
+            .upsert_endpoint(endpoint)
+            .map_err(|err| err.to_string())
+    })
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
-fn delete_endpoint(state: State<AppState>, id: String) -> Result<(), String> {
-    state
-        .engine
-        .lock()
-        .map_err(|e| e.to_string())?
-        .delete_endpoint(&id)
-        .map_err(|e| e.to_string())
+async fn delete_endpoint(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    let engine = Arc::clone(&state.engine);
+    with_engine(engine, "delete_endpoint", move |engine| {
+        engine.delete_endpoint(&id).map_err(|err| err.to_string())
+    })
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
-fn set_endpoint_secret(
-    state: State<AppState>,
+async fn set_endpoint_secret(
+    state: State<'_, AppState>,
     id: String,
     secret: String,
 ) -> Result<EndpointView, String> {
-    state
-        .engine
-        .lock()
-        .map_err(|e| e.to_string())?
-        .set_endpoint_secret(&id, &secret)
-        .map_err(|e| e.to_string())
+    let engine = Arc::clone(&state.engine);
+    with_engine(engine, "set_endpoint_secret", move |engine| {
+        engine
+            .set_endpoint_secret(&id, &secret)
+            .map_err(|err| err.to_string())
+    })
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
 async fn test_endpoint(app: AppHandle, id: String) -> Result<EndpointView, String> {
     let started = std::time::Instant::now();
-    let job = app
-        .state::<AppState>()
-        .engine
-        .lock()
-        .map_err(|e| e.to_string())?
-        .probe_job(&id)
-        .map_err(|e| e.to_string())?;
+    let engine = Arc::clone(&app.state::<AppState>().engine);
+    let probe_id = id.clone();
+    let job = tauri::async_runtime::spawn_blocking(move || {
+        lock_for(&engine, "test_endpoint")?
+            .probe_job(&probe_id)
+            .map_err(|err| err.to_string())
+    })
+    .await
+    .map_err(|err| err.to_string())??;
     let report = tauri::async_runtime::spawn_blocking(move || {
         smartvoice_core::BackendManager::probe_saved(
             job.llm,
@@ -928,13 +1346,14 @@ async fn test_endpoint(app: AppHandle, id: String) -> Result<EndpointView, Strin
     })
     .await
     .map_err(|err| err.to_string())?;
-    let view = app
-        .state::<AppState>()
-        .engine
-        .lock()
-        .map_err(|e| e.to_string())?
-        .store_probe(&id, &report)
-        .map_err(|e| e.to_string())?;
+    let engine = Arc::clone(&app.state::<AppState>().engine);
+    let view = tauri::async_runtime::spawn_blocking(move || {
+        lock_for(&engine, "test_endpoint")?
+            .store_probe(&id, &report)
+            .map_err(|err| err.to_string())
+    })
+    .await
+    .map_err(|err| err.to_string())??;
     log_cmd("test_endpoint", started);
     Ok(view)
 }
@@ -982,17 +1401,18 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show" => show_main(app),
             "record" => {
-                let state = app.state::<AppState>();
-                let recording = state
-                    .engine
-                    .lock()
-                    .map(|e| matches!(e.phase(), DictationPhase::Recording))
-                    .unwrap_or(false);
-                if recording {
-                    let _ = finish_locked(app);
-                } else {
-                    let _ = begin_locked(app);
-                }
+                let app = app.clone();
+                let _ = std::thread::Builder::new()
+                    .name("smartvoice-tray-record".into())
+                    .spawn(move || {
+                        let state = app.state::<AppState>();
+                        let recording = matches!(state.control.phase(), DictationPhase::Recording);
+                        if recording {
+                            let _ = finish_locked(&app);
+                        } else {
+                            let _ = begin_locked(&app);
+                        }
+                    });
             }
             "quit" => app.exit(0),
             _ => {}
@@ -1006,16 +1426,24 @@ fn setup_backend_poll(app: &AppHandle) {
     let handle = app.clone();
     std::thread::Builder::new()
         .name("smartvoice-backend-poll".into())
-        .spawn(move || loop {
-            std::thread::sleep(std::time::Duration::from_secs(2));
-            let state = handle.state::<AppState>();
-            let Ok(mut engine) = state.engine.try_lock() else {
-                continue;
-            };
-            if !engine.wants_backend_poll() {
-                continue;
+        .spawn(move || {
+            let mut pending = None;
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                let state = handle.state::<AppState>();
+                let Some(mut engine) = state.engine.try_lock("backend-poll") else {
+                    continue;
+                };
+                if let Some(result) = pending.take() {
+                    engine.apply_backend_poll(&result);
+                }
+                if state.control.is_recovering() {
+                    continue;
+                }
+                let job = engine.backend_poll_job();
+                drop(engine);
+                pending = Some(job.execute());
             }
-            engine.poll_asr();
         })
         .expect("backend poll");
 }
@@ -1023,7 +1451,7 @@ fn setup_backend_poll(app: &AppHandle) {
 fn setup_backend_events(app: &AppHandle) {
     let handle = app.clone();
     let state = app.state::<AppState>();
-    let engine = state.engine.lock().expect("engine lock");
+    let engine = state.engine.lock_traced("setup-backend");
     engine.set_backend_listener(Arc::new(move |status| {
         let _ = handle.emit(STATUS_EVENT, status);
     }));
@@ -1032,53 +1460,47 @@ fn setup_backend_events(app: &AppHandle) {
 
 fn setup_hotkeys(app: &AppHandle) {
     let state = app.state::<AppState>();
-    let binding = state
-        .engine
-        .lock()
-        .map(|e| e.hotkey_binding())
-        .unwrap_or_else(|_| KeyBinding::default_dictation());
+    let binding = state.engine.lock_traced("setup-hotkeys").hotkey_binding();
     state.hotkeys.set_bindings(vec![binding]);
     let (tx, rx) = mpsc::channel::<HotkeyEvent>();
-    let handle = app.clone();
-    std::thread::Builder::new()
-        .name("smartvoice-dictation".into())
-        .spawn(move || {
-            for event in rx {
-                if event.action != HotkeyAction::Dictation {
-                    continue;
-                }
-                // The tap callback only enqueues. Capture, ASR, KB, and paste run here,
-                // off the hotkey thread, and this path does not call TSM / HIToolbox.
-                let state = handle.state::<AppState>();
-                let hold_to_talk = state
-                    .hotkeys
-                    .bindings()
-                    .into_iter()
-                    .find(|binding| binding.action == HotkeyAction::Dictation)
-                    .map(|binding| binding.hold_to_talk)
-                    .unwrap_or(true);
-                let activity = state
-                    .engine
-                    .lock()
-                    .map(|engine| match engine.phase() {
-                        DictationPhase::Idle => DictationActivity::Idle,
-                        DictationPhase::Recording => DictationActivity::Recording,
-                        _ => DictationActivity::Busy,
-                    })
-                    .unwrap_or(DictationActivity::Busy);
-                match dictation_hotkey_effect(hold_to_talk, event.kind, activity) {
-                    DictationHotkeyEffect::Begin => {
-                        let _ = begin_locked(&handle);
-                    }
-                    DictationHotkeyEffect::Finish => {
-                        let _ = finish_locked(&handle);
-                    }
-                    DictationHotkeyEffect::Ignore => {}
-                }
-            }
-        })
-        .expect("dictation worker");
+    let activity_app = app.clone();
+    let begin_app = app.clone();
+    let finish_app = app.clone();
+    // Dropping the handle detaches the pump. `finish_locked` runs on
+    // smartvoice-final-pass so a Metal graph that never returns cannot keep
+    // the next Right Option queued on this thread.
+    let _pump = smartvoice_hotkey::spawn_dictation_pump(
+        rx,
+        move || {
+            let state = activity_app.state::<AppState>();
+            let hold_to_talk = state
+                .hotkeys
+                .bindings()
+                .into_iter()
+                .find(|binding| binding.action == HotkeyAction::Dictation)
+                .map(|binding| binding.hold_to_talk)
+                .unwrap_or(true);
+            let activity = match state.control.phase() {
+                DictationPhase::Idle => DictationActivity::Idle,
+                DictationPhase::Recording => DictationActivity::Recording,
+                _ => DictationActivity::Busy,
+            };
+            (hold_to_talk, activity)
+        },
+        move || {
+            let _ = begin_locked(&begin_app);
+        },
+        move || {
+            let _ = finish_locked(&finish_app);
+        },
+    );
     match state.hotkeys.spawn(move |event: HotkeyEvent| {
+        eprintln!(
+            "smartvoice: t={} step=hotkey-recv kind={:?} action={:?}",
+            desktop_ms(),
+            event.kind,
+            event.action
+        );
         let _ = tx.send(event);
     }) {
         Ok(_) => {}
@@ -1102,9 +1524,24 @@ pub fn run() {
         Engine::open_with_paths(paths, None).expect("engine")
     });
 
+    let settings = engine.settings_handle();
+    let cards = engine.cards_handle();
+    let control = engine.session_control();
+    let capture = engine.capture_handle();
+    let capture_view = capture.lock().unwrap_or_else(|err| err.into_inner()).view();
+    let backends = engine.backend_handle();
+    let models_dir = engine.paths.models_dir.clone();
     tauri::Builder::default()
         .manage(AppState {
-            engine: Mutex::new(engine),
+            engine: Arc::new(EngineLock::new(engine)),
+            control,
+            capture,
+            capture_view,
+            backends,
+            settings,
+            cards,
+            phase: Arc::new(RwLock::new(DictationPhase::Idle)),
+            models_dir,
             hotkeys: HotkeyWatcher::new(),
             level_epoch: AtomicU64::new(0),
         })

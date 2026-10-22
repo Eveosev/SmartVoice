@@ -205,6 +205,64 @@ pub fn dictation_hotkey_effect(
     }
 }
 
+fn hotkey_wall_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or(0)
+}
+
+/// One dictation hotkey at a time. `finish` runs on `smartvoice-final-pass`.
+///
+/// The final whisper call can sit inside a Metal graph until the process
+/// exits. Running it on this pump would leave every later press queued on
+/// `rx` and never started, even after the watchdog has put the engine back
+/// in Idle.
+pub fn spawn_dictation_pump<A, B, F>(
+    rx: mpsc::Receiver<HotkeyEvent>,
+    activity: A,
+    begin: B,
+    finish: F,
+) -> JoinHandle<()>
+where
+    A: Fn() -> (bool, DictationActivity) + Send + 'static,
+    B: Fn() + Send + 'static,
+    F: Fn() + Send + Sync + 'static,
+{
+    let finish = Arc::new(finish);
+    std::thread::Builder::new()
+        .name("smartvoice-dictation".into())
+        .spawn(move || {
+            while let Ok(event) = rx.recv() {
+                if event.action != HotkeyAction::Dictation {
+                    continue;
+                }
+                let (hold_to_talk, activity) = activity();
+                let effect = dictation_hotkey_effect(hold_to_talk, event.kind, activity);
+                eprintln!(
+                    "smartvoice: t={} step=hotkey-event kind={:?} activity={:?} effect={:?}",
+                    hotkey_wall_ms(),
+                    event.kind,
+                    activity,
+                    effect
+                );
+                match effect {
+                    DictationHotkeyEffect::Begin => begin(),
+                    DictationHotkeyEffect::Finish => {
+                        eprintln!("smartvoice: t={} step=final-pass-spawned", hotkey_wall_ms());
+                        let finish = Arc::clone(&finish);
+                        std::thread::Builder::new()
+                            .name("smartvoice-final-pass".into())
+                            .spawn(move || finish())
+                            .expect("final pass");
+                    }
+                    DictationHotkeyEffect::Ignore => {}
+                }
+            }
+        })
+        .expect("dictation worker")
+}
+
 fn match_binding(name: &str, bindings: &[KeyBinding]) -> Option<KeyBinding> {
     bindings
         .iter()
@@ -793,5 +851,91 @@ mod tests {
             dictation_hotkey_effect(false, KeyEventKind::Press, Busy),
             Ignore
         );
+    }
+
+    #[test]
+    fn a_stuck_finish_does_not_swallow_the_next_press() {
+        use std::sync::atomic::AtomicUsize;
+
+        let phase = Arc::new(Mutex::new(DictationActivity::Idle));
+        let begins = Arc::new(AtomicUsize::new(0));
+        let finish_entered = Arc::new(AtomicBool::new(false));
+        let (unblock_tx, block_rx) = mpsc::channel::<()>();
+        let block_rx = Arc::new(Mutex::new(Some(block_rx)));
+        let (tx, rx) = mpsc::channel();
+
+        let phase_now = Arc::clone(&phase);
+        let phase_begin = Arc::clone(&phase);
+        let begins_begin = Arc::clone(&begins);
+        let phase_finish = Arc::clone(&phase);
+        let entered = Arc::clone(&finish_entered);
+        let blocker = Arc::clone(&block_rx);
+        let pump = spawn_dictation_pump(
+            rx,
+            move || {
+                (
+                    true,
+                    *phase_now.lock().unwrap_or_else(|err| err.into_inner()),
+                )
+            },
+            move || {
+                begins_begin.fetch_add(1, Ordering::SeqCst);
+                *phase_begin.lock().unwrap_or_else(|err| err.into_inner()) =
+                    DictationActivity::Recording;
+            },
+            move || {
+                *phase_finish.lock().unwrap_or_else(|err| err.into_inner()) =
+                    DictationActivity::Busy;
+                entered.store(true, Ordering::SeqCst);
+                if let Some(rx) = blocker.lock().unwrap_or_else(|err| err.into_inner()).take() {
+                    let _ = rx.recv();
+                }
+            },
+        );
+
+        let press = HotkeyEvent {
+            action: HotkeyAction::Dictation,
+            kind: KeyEventKind::Press,
+        };
+        let release = HotkeyEvent {
+            action: HotkeyAction::Dictation,
+            kind: KeyEventKind::Release,
+        };
+        tx.send(press.clone()).expect("press");
+        let ready = wait_hotkey(|| {
+            begins.load(Ordering::SeqCst) == 1
+                && *phase.lock().unwrap_or_else(|err| err.into_inner())
+                    == DictationActivity::Recording
+        });
+        assert!(ready, "the first press never started");
+        tx.send(release).expect("release");
+        assert!(
+            wait_hotkey(|| finish_entered.load(Ordering::SeqCst)),
+            "the final pass never started"
+        );
+        *phase.lock().unwrap_or_else(|err| err.into_inner()) = DictationActivity::Idle;
+        tx.send(press).expect("second press");
+        assert!(
+            wait_hotkey(|| begins.load(Ordering::SeqCst) >= 2),
+            "the press after the timeout stayed queued behind the stuck final"
+        );
+        assert!(
+            !pump.is_finished(),
+            "the pump exited while the final was still running"
+        );
+        let _ = unblock_tx.send(());
+        drop(tx);
+        pump.join().expect("dictation pump");
+    }
+
+    fn wait_hotkey(mut pred: impl FnMut() -> bool) -> bool {
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while std::time::Instant::now() < deadline {
+            if pred() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
     }
 }

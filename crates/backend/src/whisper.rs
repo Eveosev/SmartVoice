@@ -1,6 +1,7 @@
 //! In-process whisper.cpp adapter. Inference still goes through `WhisperCppBackend`.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -13,6 +14,8 @@ use smartvoice_asr::{
 use smartvoice_audio::AudioChunk;
 
 use crate::error::BackendError;
+use crate::rolling::RollingStream;
+use crate::stream::{AsrStream, StreamConfig};
 use crate::traits::{AsrBackend, AsrCaps, BackendHealth, PrepareOpts, StreamCap};
 use crate::types::{AsrRequest, AsrResult, BackendId, BackendKind, BackendState, Segment, Timings};
 
@@ -21,7 +24,7 @@ pub fn whisper_caps() -> AsrCaps {
         hotwords: true,
         prompt: true,
         languages: vec!["zh".into(), "en".into(), "auto".into()],
-        stream: StreamCap::None,
+        stream: StreamCap::Rolling,
     }
 }
 
@@ -64,7 +67,31 @@ pub struct WhisperInProc {
     id: BackendId,
     model_id: String,
     path: Arc<Mutex<Option<PathBuf>>>,
-    runtime: WhisperCppBackend,
+    /// Swapped for a fresh backend when a Metal graph never returns. The
+    /// in-flight call keeps the previous `Arc`; dropping it would `whisper_free`
+    /// inside that graph.
+    runtime: Mutex<Arc<WhisperCppBackend>>,
+    /// Draft context kept until this backend is dropped. Release must not be
+    /// the thing that calls `ggml_metal_free`.
+    draft: Mutex<Option<(PathBuf, Arc<WhisperCppBackend>)>>,
+    /// Default true until settings apply the catalog table.
+    final_gpu: AtomicBool,
+    draft_gpu: AtomicBool,
+    retired: AtomicBool,
+}
+
+/// Contexts abandoned mid-`whisper_full`. Never dropped: `whisper_free` during
+/// a live Metal graph is the hang this slot exists to avoid.
+fn parked_backends() -> &'static Mutex<Vec<Arc<WhisperCppBackend>>> {
+    static PARKED: Mutex<Vec<Arc<WhisperCppBackend>>> = Mutex::new(Vec::new());
+    &PARKED
+}
+
+fn park_abandoned(backend: Arc<WhisperCppBackend>) {
+    parked_backends()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .push(backend);
 }
 
 impl WhisperInProc {
@@ -73,8 +100,63 @@ impl WhisperInProc {
             id: BackendId::new(BackendKind::WhisperInproc, model_id),
             model_id: model_id.to_string(),
             path: Arc::new(Mutex::new(None)),
-            runtime: WhisperCppBackend::unconfigured(),
+            runtime: Mutex::new(Arc::new(WhisperCppBackend::unconfigured())),
+            draft: Mutex::new(None),
+            final_gpu: AtomicBool::new(true),
+            draft_gpu: AtomicBool::new(true),
+            retired: AtomicBool::new(false),
         }
+    }
+
+    fn runtime(&self) -> Arc<WhisperCppBackend> {
+        Arc::clone(&self.runtime.lock().unwrap_or_else(|err| err.into_inner()))
+    }
+
+    /// The draft model for `path`, created once and reused for every press.
+    fn resident_draft(&self, path: &Path) -> Arc<WhisperCppBackend> {
+        let mut slot = self.draft.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some((loaded, backend)) = slot.as_ref() {
+            if loaded == path {
+                return Arc::clone(backend);
+            }
+        }
+        let backend = Arc::new(WhisperCppBackend::unconfigured());
+        backend.set_role("draft");
+        backend.set_uses_gpu(self.draft_gpu.load(Ordering::SeqCst));
+        backend.set_desired(path);
+        let previous = slot.replace((path.to_path_buf(), Arc::clone(&backend)));
+        drop(slot);
+        if let Some((_, old)) = previous {
+            // Freeing waits on the GPU permit. Do that off the caller so a
+            // model switch cannot sit on the engine lock during `whisper_free`.
+            std::thread::Builder::new()
+                .name("smartvoice-draft-release".into())
+                .spawn(move || drop(old))
+                .ok();
+        }
+        backend
+    }
+
+    #[cfg(test)]
+    fn draft_refs(&self, path: &Path) -> usize {
+        self.draft
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .as_ref()
+            .filter(|(loaded, _)| loaded == path)
+            .map(|(_, backend)| Arc::strong_count(backend))
+            .unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    fn draft_ptr(&self, path: &Path) -> usize {
+        self.draft
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .as_ref()
+            .filter(|(loaded, _)| loaded == path)
+            .map(|(_, backend)| Arc::as_ptr(backend) as usize)
+            .unwrap_or(0)
     }
 
     pub fn path_cell(&self) -> Arc<Mutex<Option<PathBuf>>> {
@@ -133,11 +215,14 @@ impl AsrBackend for WhisperInProc {
         if !looks_like_whisper_model(&path) {
             return Ok(());
         }
-        self.runtime.activate(&path, opts.warmup)?;
+        self.runtime().activate(&path, opts.warmup)?;
         Ok(())
     }
 
     async fn transcribe(&self, req: AsrRequest) -> Result<AsrResult, BackendError> {
+        if self.retired.load(Ordering::SeqCst) {
+            return Err(AsrError::Inference("识别超时，请再试一次".into()).into());
+        }
         let Some(path) = self.path_snapshot() else {
             return Err(AsrError::ModelMissing(self.model_id.clone()).into());
         };
@@ -148,8 +233,11 @@ impl AsrBackend for WhisperInProc {
             pcm: req.pcm_i16.to_vec(),
         };
         let started = Instant::now();
-        self.runtime.activate(&path, false)?;
-        let transcript = LegacyAsr::transcribe(&self.runtime, &audio, &legacy)?;
+        // Clone before the long call. `abandon_stuck` replaces `self.runtime`
+        // and must not drop the context this decode is still inside.
+        let runtime = self.runtime();
+        runtime.activate(&path, false)?;
+        let transcript = LegacyAsr::transcribe(runtime.as_ref(), &audio, &legacy)?;
         let asr_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         Ok(AsrResult {
             text: transcript.text,
@@ -174,8 +262,9 @@ impl AsrBackend for WhisperInProc {
     }
 
     async fn unload(&self) -> Result<(), BackendError> {
-        let live = self.runtime.session_held();
-        self.runtime.unload_context();
+        let runtime = self.runtime();
+        let live = runtime.session_held();
+        runtime.unload_context();
         if !live {
             *self.path.lock().unwrap_or_else(|err| err.into_inner()) = None;
         }
@@ -183,11 +272,138 @@ impl AsrBackend for WhisperInProc {
     }
 
     fn set_session_live(&self, live: bool) {
+        let runtime = self.runtime();
         if live {
-            self.runtime.hold_session();
+            runtime.hold_session();
         } else {
-            self.runtime.release_session();
+            runtime.release_session();
         }
+    }
+
+    fn cancel_inference(&self) {
+        self.runtime().request_cancel();
+    }
+
+    fn arm_final_budget(&self, budget: std::time::Duration) {
+        // Do not clear the draft's abort flag before the slot is free.
+        // Metal does not poll that flag inside a GPU graph, so clearing it
+        // and then waiting on the slot is the 8s release stall. `lock_timed`
+        // returns immediately while the flag is set and the slot is held, and
+        // clears the flag only once it owns the slot.
+        self.runtime().arm_deadline(budget);
+    }
+
+    fn clear_final_budget(&self) {
+        self.runtime().clear_cancel();
+    }
+
+    fn retire(&self) {
+        self.retired.store(true, Ordering::SeqCst);
+        let runtime = self.runtime();
+        runtime.request_cancel();
+        park_abandoned(runtime);
+        if let Some((_, draft)) = self
+            .draft
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .take()
+        {
+            draft.request_cancel();
+            park_abandoned(draft);
+        }
+        smartvoice_asr::abandon_gpu_permit();
+    }
+
+    fn final_threads(&self) -> i32 {
+        self.runtime().final_threads()
+    }
+
+    fn set_compute_gpu(&self, gpu: bool) {
+        self.final_gpu.store(gpu, Ordering::SeqCst);
+        let runtime = self.runtime();
+        runtime.set_role("final");
+        runtime.set_uses_gpu(gpu);
+    }
+
+    fn set_draft_gpu(&self, gpu: bool) {
+        self.draft_gpu.store(gpu, Ordering::SeqCst);
+        let backend = self
+            .draft
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .as_ref()
+            .map(|(_, backend)| Arc::clone(backend));
+        if let Some(backend) = backend {
+            backend.set_role("draft");
+            backend.set_uses_gpu(gpu);
+        }
+    }
+
+    fn abandon_stuck(&self) {
+        let fresh = Arc::new(WhisperCppBackend::unconfigured());
+        fresh.set_role("final");
+        fresh.set_uses_gpu(self.final_gpu.load(Ordering::SeqCst));
+        if let Some(path) = self.path_snapshot() {
+            fresh.set_desired(&path);
+        }
+        let old_runtime = {
+            let mut slot = self.runtime.lock().unwrap_or_else(|err| err.into_inner());
+            std::mem::replace(&mut *slot, fresh)
+        };
+        old_runtime.request_cancel();
+        let old_draft = self
+            .draft
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .take();
+        if let Some((_, draft)) = old_draft {
+            draft.request_cancel();
+            park_abandoned(draft);
+        }
+        // Park, do not drop. `Drop` of a context inside `whisper_full` is the
+        // Metal hang. The stuck thread owns its own clone of `old_runtime`.
+        park_abandoned(old_runtime);
+        smartvoice_asr::abandon_gpu_permit();
+        let parked = parked_backends().lock().map(|slot| slot.len()).unwrap_or(0);
+        eprintln!("smartvoice: step=asr-abandon runtime=fresh draft=parked parked={parked}");
+    }
+
+    fn preload_draft(&self, path: &Path) {
+        if !looks_like_whisper_model(path) {
+            return;
+        }
+        let backend = self.resident_draft(path);
+        if let Err(err) = backend.activate(path, true) {
+            eprintln!("smartvoice: draft warmup skipped ({err})");
+        }
+    }
+
+    fn open_stream(&self, cfg: StreamConfig) -> Result<Box<dyn AsrStream>, BackendError> {
+        let Some(path) = self.path_snapshot() else {
+            return Err(BackendError::unsupported("边说边出字"));
+        };
+        self.open_stream_at(&path, &self.model_id, cfg, true)
+    }
+
+    fn open_stream_at(
+        &self,
+        path: &Path,
+        model_name: &str,
+        cfg: StreamConfig,
+        share_resident: bool,
+    ) -> Result<Box<dyn AsrStream>, BackendError> {
+        if !looks_like_whisper_model(path) {
+            return Err(
+                AsrError::Inference(format!("不是可用的 ggml 模型: {}", path.display())).into(),
+            );
+        }
+        // Separate context from the final pass: two states on one context are
+        // not safe to run together, and Metal does not poll abort inside a
+        // GPU graph. The Arc is cached on `self` so dropping the stream at
+        // release does not `ggml_metal_free` while the final is computing.
+        let _ = share_resident;
+        let backend = self.resident_draft(path);
+        Ok(Box::new(RollingStream::whisper(backend, model_name, cfg)))
     }
 }
 
@@ -195,7 +411,7 @@ impl AsrBackend for WhisperInProc {
 mod tests {
     use super::*;
     use crate::block_on;
-    use crate::traits::PrepareReason;
+    use crate::traits::{AsrBackend, PrepareReason};
     use smartvoice_asr::ModelSource;
 
     fn search_at(root: &std::path::Path) -> ModelSearch {
@@ -279,7 +495,7 @@ mod tests {
         let backend = WhisperInProc::new("whisper-base");
         let caps = backend.capabilities();
         assert!(caps.hotwords && caps.prompt);
-        assert_eq!(caps.stream, StreamCap::None);
+        assert_eq!(caps.stream, StreamCap::Rolling);
         assert!(caps.languages.iter().any(|lang| lang == "zh"));
         assert!(backend.resolves_models());
         assert_eq!(backend.id().as_str(), "whisper_inproc:whisper-base");
@@ -299,5 +515,70 @@ mod tests {
             warmup: false,
         }))
         .unwrap();
+    }
+
+    #[test]
+    fn open_stream_needs_a_ggml_header() {
+        let root = std::env::temp_dir().join(format!("sv-open-stream-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let path = root.join("ggml-base.bin");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&path, b"dummy-ggml").unwrap();
+        let backend = WhisperInProc::new("whisper-base");
+        *backend.path_cell().lock().unwrap() = Some(path.clone());
+        let err = match backend.open_stream(StreamConfig::default()) {
+            Err(err) => err,
+            Ok(_) => panic!("dummy ggml must not open a stream"),
+        };
+        assert!(err.to_string().contains("ggml"), "{err}");
+        assert_eq!(backend.runtime().context_loads(), 0);
+
+        std::fs::write(&path, b"lmgg-header-only").unwrap();
+        let stream = backend.open_stream(StreamConfig::default()).unwrap();
+        assert!(
+            backend.draft_refs(&path) >= 2,
+            "the stream must hold the resident draft, refs={}",
+            backend.draft_refs(&path)
+        );
+        let ptr = backend.draft_ptr(&path);
+        drop(stream);
+        assert_eq!(
+            backend.draft_refs(&path),
+            1,
+            "dropping the stream must not free the draft context"
+        );
+        let again = backend.open_stream(StreamConfig::default()).unwrap();
+        assert_eq!(
+            backend.draft_ptr(&path),
+            ptr,
+            "the next press must reuse the resident draft context"
+        );
+        drop(again);
+        assert_eq!(backend.runtime().context_loads(), 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn abandon_stuck_installs_a_fresh_runtime_and_keeps_the_old_one() {
+        let backend = WhisperInProc::new("whisper-base");
+        let before = Arc::as_ptr(&backend.runtime()) as usize;
+        let parked_before = parked_backends().lock().map(|slot| slot.len()).unwrap_or(0);
+        backend.abandon_stuck();
+        let after = Arc::as_ptr(&backend.runtime()) as usize;
+        assert_ne!(
+            before, after,
+            "the next session still uses the stuck runtime"
+        );
+        let parked = parked_backends().lock().map(|slot| slot.len()).unwrap_or(0);
+        assert!(
+            parked > parked_before,
+            "the stuck runtime was dropped instead of parked"
+        );
+        let still = parked_backends()
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|item| Arc::as_ptr(item) as usize == before);
+        assert!(still, "the parked slot no longer holds the stuck runtime");
     }
 }

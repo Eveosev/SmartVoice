@@ -133,6 +133,18 @@ impl StableAligner {
         self.revision_enabled
     }
 
+    /// Latest audio time stamped on locked units. `0` when nothing is locked yet.
+    pub fn locked_until_ms(&self) -> u64 {
+        if self.use_native {
+            return 0;
+        }
+        self.locked
+            .iter()
+            .filter_map(|unit| unit.t_ms)
+            .max()
+            .unwrap_or(0)
+    }
+
     pub fn layers(&self) -> TextLayers {
         if self.use_native {
             let (locked, tentative, partial) = native_strings(&self.native);
@@ -861,7 +873,7 @@ fn native_strings(segs: &[NativeSeg]) -> (String, String, String) {
     }
 }
 
-fn char_distance(a: &str, b: &str) -> usize {
+pub(crate) fn char_distance(a: &str, b: &str) -> usize {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
     let mut prev: Vec<usize> = (0..=b.len()).collect();

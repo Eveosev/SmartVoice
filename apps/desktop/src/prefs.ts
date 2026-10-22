@@ -147,6 +147,7 @@ export const fallbackSettings = (): Settings => {
     stream_min_speech_ms: 280,
     vad_margin_db: 9,
     stream_draft_model: "whisper-base",
+    model_devices: {},
     kb_stream_phase_a: "auto",
     kb_stream_rewrite_high_only: false,
     polish_mode: "end_only",
@@ -155,6 +156,15 @@ export const fallbackSettings = (): Settings => {
 
 function flag(value: unknown, fallback: boolean): boolean {
   return typeof value === "boolean" ? value : fallback;
+}
+
+function readModelDevices(value: unknown): Record<string, "auto" | "cpu" | "gpu"> {
+  if (!value || typeof value !== "object") return {};
+  const out: Record<string, "auto" | "cpu" | "gpu"> = {};
+  for (const [key, raw] of Object.entries(value as Record<string, unknown>)) {
+    if (raw === "auto" || raw === "cpu" || raw === "gpu") out[key] = raw;
+  }
+  return out;
 }
 
 function choice<T extends string>(value: unknown, allowed: readonly T[], fallback: T): T {
@@ -223,6 +233,7 @@ export function hydrateSettings(raw: unknown): Settings {
     stream_min_speech_ms: clamp(obj.stream_min_speech_ms, 0, 5000, 280),
     vad_margin_db: clamp(obj.vad_margin_db, 0, 40, 9),
     stream_draft_model: text(obj.stream_draft_model, "whisper-base"),
+    model_devices: readModelDevices(obj.model_devices),
     kb_stream_phase_a: choice(obj.kb_stream_phase_a, ["auto", "always", "never"] as const, "auto"),
     kb_stream_rewrite_high_only: flag(obj.kb_stream_rewrite_high_only, false),
     polish_mode: choice(obj.polish_mode, ["end_only", "debounce", "off"] as const, "end_only"),
@@ -286,6 +297,7 @@ export function backendSettings(settings: Settings): Record<string, unknown> {
     stream_min_speech_ms: settings.stream_min_speech_ms,
     vad_margin_db: settings.vad_margin_db,
     stream_draft_model: settings.stream_draft_model,
+    model_devices: settings.model_devices,
     kb_stream_phase_a: settings.kb_stream_phase_a,
     kb_stream_rewrite_high_only: settings.kb_stream_rewrite_high_only,
     polish_mode: settings.polish_mode,

@@ -200,6 +200,7 @@ export function AppState({ children }: { children: ReactNode }) {
   }, []);
 
   useEffect(() => {
+    let stopped = false;
     let stop = () => {};
     void inTauri().then(setTauri);
     void (async () => {
@@ -210,6 +211,7 @@ export function AppState({ children }: { children: ReactNode }) {
       }
     })();
     void listenState((state) => {
+      if (stopped) return;
       setPhase(state.phase);
       setHotkeyOk(state.hotkey_ok);
       if (state.last_text) {
@@ -218,13 +220,16 @@ export function AppState({ children }: { children: ReactNode }) {
       }
       if (state.error) toast(state.error);
     }).then((unlisten) => {
-      stop = unlisten;
+      if (stopped) unlisten();
+      else stop = unlisten;
     });
     let stopKb = () => {};
     void listenKb(() => {
+      if (stopped) return;
       void refreshHistory();
     }).then((unlisten) => {
-      stopKb = unlisten;
+      if (stopped) unlisten();
+      else stopKb = unlisten;
     });
     let stopBackend = () => {};
     void api.backendStatus("asr").then((rows) => {
@@ -233,12 +238,14 @@ export function AppState({ children }: { children: ReactNode }) {
       if (asr) setAsrStatus(asr);
     });
     void listenBackendStatus((status) => {
-      if (previewLocked() || status.role !== "asr") return;
+      if (stopped || previewLocked() || status.role !== "asr") return;
       setAsrStatus(status);
     }).then((unlisten) => {
-      stopBackend = unlisten;
+      if (stopped) unlisten();
+      else stopBackend = unlisten;
     });
     return () => {
+      stopped = true;
       stop();
       stopKb();
       stopBackend();
@@ -312,8 +319,10 @@ export function AppState({ children }: { children: ReactNode }) {
   );
 
   useEffect(() => {
+    let stopped = false;
     let stop = () => {};
     void listenOverlayPrefs((prefs) => {
+      if (stopped) return;
       setSettings((prev) =>
         prev
           ? {
@@ -326,9 +335,13 @@ export function AppState({ children }: { children: ReactNode }) {
           : prev,
       );
     }).then((unlisten) => {
-      stop = unlisten;
+      if (stopped) unlisten();
+      else stop = unlisten;
     });
-    return () => stop();
+    return () => {
+      stopped = true;
+      stop();
+    };
   }, []);
 
   const toggleRecord = useCallback(async () => {

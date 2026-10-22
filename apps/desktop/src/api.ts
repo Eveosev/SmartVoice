@@ -69,6 +69,8 @@ export type Settings = {
   stream_min_speech_ms: number;
   vad_margin_db: number;
   stream_draft_model: string;
+  /** Per whisper model. `auto` follows the catalog table. */
+  model_devices: Record<string, "auto" | "cpu" | "gpu">;
   kb_stream_phase_a: "auto" | "always" | "never";
   kb_stream_rewrite_high_only: boolean;
   polish_mode: "end_only" | "debounce" | "off";

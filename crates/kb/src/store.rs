@@ -44,6 +44,37 @@ pub struct KbStore {
     mem: Mutex<Mem>,
 }
 
+/// Filter already-loaded cards. Callers that cannot take the engine lock use
+/// this on a snapshot instead of waiting.
+pub fn select_cards(cards: &[EntityCard], q: &CardQuery) -> Vec<EntityCard> {
+    let needle = q.search.as_deref().map(|s| s.to_lowercase());
+    let mut out: Vec<EntityCard> = cards
+        .iter()
+        .filter(|c| {
+            if let Some(pid) = q.project_id.as_deref() {
+                if !c.project_tags.iter().any(|t| t == pid) {
+                    return false;
+                }
+            }
+            if let Some(n) = &needle {
+                let name_hit = c.name.to_lowercase().contains(n);
+                let alias_hit = c
+                    .aliases
+                    .iter()
+                    .any(|a| a.surface.to_lowercase().contains(n));
+                if !name_hit && !alias_hit {
+                    return false;
+                }
+            }
+            true
+        })
+        .take(q.limit.max(1) as usize)
+        .cloned()
+        .collect();
+    out.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
+    out
+}
+
 impl KbStore {
     pub fn open(db: Database) -> Result<Self, KbError> {
         dedupe_names(&db)?;
@@ -65,33 +96,7 @@ impl KbStore {
 
     pub fn list_cards(&self, q: CardQuery) -> Result<Vec<EntityCard>, KbError> {
         let mem = self.lock()?;
-        let needle = q.search.as_deref().map(|s| s.to_lowercase());
-        let mut out: Vec<EntityCard> = mem
-            .cards
-            .iter()
-            .filter(|c| {
-                if let Some(pid) = q.project_id.as_deref() {
-                    if !c.project_tags.iter().any(|t| t == pid) {
-                        return false;
-                    }
-                }
-                if let Some(n) = &needle {
-                    let name_hit = c.name.to_lowercase().contains(n);
-                    let alias_hit = c
-                        .aliases
-                        .iter()
-                        .any(|a| a.surface.to_lowercase().contains(n));
-                    if !name_hit && !alias_hit {
-                        return false;
-                    }
-                }
-                true
-            })
-            .take(q.limit.max(1) as usize)
-            .cloned()
-            .collect();
-        out.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
-        Ok(out)
+        Ok(select_cards(&mem.cards, &q))
     }
 
     pub fn get_card(&self, id: &str) -> Result<EntityCard, KbError> {

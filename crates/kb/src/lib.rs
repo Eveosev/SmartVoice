@@ -24,7 +24,7 @@ pub use retrieval::{
     RetrievalResult, SessionPool, Transcript,
 };
 pub use snapshot::ContextSnapshot;
-pub use store::{DuplicateHit, KbStore};
+pub use store::{select_cards, DuplicateHit, KbStore};
 pub use text::{apply_rewrite, normalize_text, AlignMap, NormalizedText, RewriteOp, RewritePlan};
 
 use thiserror::Error;

@@ -60,6 +60,38 @@ pub struct ModelSpec {
     /// The installed directory can be passed to sglang-omni as `--model`.
     #[serde(default)]
     pub sglang_omni_direct: bool,
+    /// `cpu` or `gpu`. Whisper only. Missing entries use the name fallback.
+    #[serde(default)]
+    pub default_device: Option<String>,
+}
+
+/// Catalog device for a model id. `cpu` or `gpu`.
+///
+/// A listed `default_device` wins. Otherwise ids containing large, turbo, or
+/// medium go to the GPU, and everything else stays on CPU.
+pub fn catalog_default_device(model_id: &str) -> &'static str {
+    if let Some(spec) = find_model(model_id) {
+        match spec.default_device.as_deref() {
+            Some("gpu") => return "gpu",
+            Some("cpu") => return "cpu",
+            _ => {}
+        }
+    }
+    let id = model_id.to_ascii_lowercase();
+    if id.contains("large") || id.contains("turbo") || id.contains("medium") {
+        "gpu"
+    } else {
+        "cpu"
+    }
+}
+
+/// `cpu` and `gpu` override the table. `auto`, missing, and anything else follow it.
+pub fn resolve_model_device(model_id: &str, choice: Option<&str>) -> &'static str {
+    match choice.map(str::trim) {
+        Some("cpu") => "cpu",
+        Some("gpu") => "gpu",
+        _ => catalog_default_device(model_id),
+    }
 }
 
 /// Folder name under `models/`. Falls back to `id` when `dir` is empty.
@@ -123,4 +155,34 @@ pub fn display_name_of(spec: &ModelSpec) -> String {
         .clone()
         .filter(|name| !name.trim().is_empty())
         .unwrap_or_else(|| spec.id.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn whisper_defaults_follow_the_catalog_table() {
+        assert_eq!(catalog_default_device("whisper-tiny"), "cpu");
+        assert_eq!(catalog_default_device("whisper-base"), "cpu");
+        assert_eq!(catalog_default_device("whisper-small"), "cpu");
+        assert_eq!(catalog_default_device("whisper-large-v3-turbo"), "gpu");
+        assert!(
+            find_model("whisper-medium").is_none(),
+            "medium is not a catalog row"
+        );
+        assert_eq!(catalog_default_device("whisper-medium"), "gpu");
+        assert_eq!(catalog_default_device("whisper-large-v3"), "gpu");
+        assert_eq!(resolve_model_device("whisper-tiny", None), "cpu");
+        assert_eq!(resolve_model_device("whisper-tiny", Some("auto")), "cpu");
+        assert_eq!(resolve_model_device("whisper-tiny", Some("gpu")), "gpu");
+        assert_eq!(
+            resolve_model_device("whisper-large-v3-turbo", Some("cpu")),
+            "cpu"
+        );
+        assert_eq!(
+            resolve_model_device("whisper-large-v3-turbo", Some("auto")),
+            "gpu"
+        );
+    }
 }
