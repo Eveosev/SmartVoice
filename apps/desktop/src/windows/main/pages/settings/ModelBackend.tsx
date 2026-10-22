@@ -21,6 +21,14 @@ import { useApp } from "../../state";
 
 const SESSION_KEY = "smartvoice.fallback-session";
 
+/** Matches `default_device` in models/manifest.toml. Auto uses this label. */
+const WHISPER_DEVICE_ROWS = [
+  { id: "whisper-tiny", auto: "CPU" },
+  { id: "whisper-base", auto: "CPU" },
+  { id: "whisper-small", auto: "CPU" },
+  { id: "whisper-large-v3-turbo", auto: "GPU" },
+] as const;
+
 const BLANK_HOST: HostInfo = {
   chip: "",
   mem_bytes: null,
@@ -518,6 +526,31 @@ export function ModelBackend() {
             <small>只给 whisper 备选路径。第一次打开边说边出字时再下载。</small>
           </label>
         ) : null}
+        {service === "asr"
+          ? WHISPER_DEVICE_ROWS.map((row) => {
+              const choice = settings.model_devices[row.id] ?? "auto";
+              return (
+                <label className="models-field" key={row.id}>
+                  {row.id} 设备
+                  <select
+                    className="select"
+                    aria-label={`${row.id} 设备`}
+                    value={choice}
+                    onChange={(event) => {
+                      const next = event.target.value as "auto" | "cpu" | "gpu";
+                      void commit({
+                        model_devices: { ...settings.model_devices, [row.id]: next },
+                      });
+                    }}
+                  >
+                    <option value="auto">自动（{row.auto}）</option>
+                    <option value="cpu">CPU</option>
+                    <option value="gpu">GPU</option>
+                  </select>
+                </label>
+              );
+            })
+          : null}
         {service === "llm" ? (
           <label className="models-field">
             润色时机

@@ -155,6 +155,8 @@ pub struct WhisperJob {
     voiced_ms: u32,
     peak_run_ms: u32,
     noise_floor_db: i32,
+    /// When `step=final-start` was logged. `final-span` measures from here.
+    final_started: std::time::Instant,
     rolling_report: Option<rolling::RollingReport>,
 }
 
@@ -185,6 +187,13 @@ impl WhisperJob {
             self.audio_ms(),
             self.samples()
         );
+        if rolling::stream_log_enabled() {
+            eprintln!(
+                "smartvoice: t={} step=final-span since_final_start_ms={} decode_ms={decode_ms}",
+                wall_ms(),
+                elapsed_ms(self.final_started)
+            );
+        }
         WhisperRun { report }
     }
 
@@ -633,6 +642,7 @@ impl Engine {
         if !matches!(self.phase, DictationPhase::Idle) {
             return Err(CoreError::AlreadyRecording);
         }
+        smartvoice_asr::reset_decode_timing();
         self.flush_deferred_profile();
         stream_trace("step=begin-dictation");
         // Overlap model load with the press. The call returns as soon as the thread starts.
@@ -712,6 +722,7 @@ impl Engine {
                 snap.peak_run_ms,
                 snap.noise_floor_db,
             );
+            log_session_summary(elapsed_ms(release_at), 0);
             return Ok(ReleaseStep::Done(self.no_speech_outcome(duration_ms)));
         }
         let rolling = self.rolling.take();
@@ -764,6 +775,7 @@ impl Engine {
                 pending.peak_run_ms,
                 pending.noise_floor_db,
             );
+            log_session_summary(elapsed_ms(pending.release_at), 0);
             return Ok(Drafted::Done(self.no_speech_outcome(stopped.duration_ms)));
         }
         self.phase = DictationPhase::Transcribing;
@@ -795,6 +807,7 @@ impl Engine {
             voiced_ms: pending.voiced_ms,
             peak_run_ms: pending.peak_run_ms,
             noise_floor_db: pending.noise_floor_db,
+            final_started: std::time::Instant::now(),
             rolling_report: report,
         }))
     }
@@ -837,6 +850,7 @@ impl Engine {
             "smartvoice: t={} step=final-abandon epoch={epoch} phase=Idle gpu=released next=begin-dictation",
             wall_ms()
         );
+        log_session_summary(0, 0);
         self.kick_asr_warmup();
     }
 
@@ -867,6 +881,7 @@ impl Engine {
     ) -> Result<DictationOutcome, CoreError> {
         if let Some(scripted) = &self.scripted {
             let transcript = scripted.transcribe(&job.chunk, &job.request)?;
+            let paste_started = std::time::Instant::now();
             let out = self.commit_transcript(
                 job.history_id.clone(),
                 job.model_id.clone(),
@@ -874,7 +889,7 @@ impl Engine {
                 transcript,
             )?;
             let decision = if out.notice.as_deref() == Some(NO_SPEECH_NOTICE) {
-                "no-speech"
+                "hallucination"
             } else {
                 "final"
             };
@@ -886,7 +901,13 @@ impl Engine {
                 job.peak_run_ms,
                 job.noise_floor_db,
             );
-            if decision == "no-speech" {
+            let paste_ms = if decision == "hallucination" {
+                0
+            } else {
+                elapsed_ms(paste_started)
+            };
+            log_session_summary(elapsed_ms(job.release_at), paste_ms);
+            if decision == "hallucination" {
                 return Ok(out);
             }
             if let Some(report) = job.rolling_report.as_ref() {
@@ -934,6 +955,7 @@ impl Engine {
         let run_ms = job.peak_run_ms;
         let noise_floor_db = job.noise_floor_db;
         let rolling_report = job.rolling_report.clone();
+        let paste_ms;
         let out = match run.report {
             Err(err) if Self::is_recognition_timeout(&err) => {
                 if let Some(report) = rolling_report.as_ref() {
@@ -947,9 +969,11 @@ impl Engine {
                     run_ms,
                     noise_floor_db,
                 );
+                log_session_summary(elapsed_ms(release_at), 0);
                 return Ok(self.recognition_timeout(audio_ms));
             }
             Err(err) => {
+                log_session_summary(elapsed_ms(release_at), 0);
                 self.finish_session();
                 return Err(err);
             }
@@ -957,22 +981,27 @@ impl Engine {
                 transcript,
                 recovered,
             }) => {
-                if let Some(decision) = final_text_decision(transcript.text.trim()) {
+                if stream::is_hallucination_phrase(transcript.text.trim()) {
                     if let Some(report) = rolling_report.as_ref() {
                         rolling::log_stream_vs_final(report, "");
                     }
                     log_release(
                         release_at,
-                        decision,
+                        "hallucination",
                         press_ms,
                         voiced_ms,
                         run_ms,
                         noise_floor_db,
                     );
+                    log_session_summary(elapsed_ms(release_at), 0);
                     return Ok(self.no_speech_outcome(audio_ms));
                 }
+                let paste_started = std::time::Instant::now();
                 self.apply_recovered(&recovered);
-                self.commit_transcript(job.history_id, job.model_id, audio_ms, transcript)?
+                let committed =
+                    self.commit_transcript(job.history_id, job.model_id, audio_ms, transcript)?;
+                paste_ms = elapsed_ms(paste_started);
+                committed
             }
             Ok(DictateReport::Saved {
                 transcript,
@@ -984,19 +1013,19 @@ impl Engine {
             }) => {
                 // An empty Saved transcript is a held recording (remote down),
                 // not a whisper hallucination. Keep its notice.
-                if !transcript.trim().is_empty() {
-                    if let Some(decision) = final_text_decision(transcript.trim()) {
-                        log_release(
-                            release_at,
-                            decision,
-                            press_ms,
-                            voiced_ms,
-                            run_ms,
-                            noise_floor_db,
-                        );
-                        return Ok(self.no_speech_outcome(audio_ms));
-                    }
+                if stream::is_hallucination_phrase(transcript.trim()) {
+                    log_release(
+                        release_at,
+                        "hallucination",
+                        press_ms,
+                        voiced_ms,
+                        run_ms,
+                        noise_floor_db,
+                    );
+                    log_session_summary(elapsed_ms(release_at), 0);
+                    return Ok(self.no_speech_outcome(audio_ms));
                 }
+                let paste_started = std::time::Instant::now();
                 self.mark_dropped(&dropped_history_ids);
                 let rec = HistoryRecord {
                     id: job.history_id,
@@ -1009,11 +1038,13 @@ impl Engine {
                     created_at: now_secs(),
                 };
                 self.kb.db().insert_history(&rec)?;
-                self.attach_stream_notice(DictationOutcome {
+                let saved = self.attach_stream_notice(DictationOutcome {
                     record: rec,
                     injected: false,
                     notice: Some(notice),
-                })
+                });
+                paste_ms = elapsed_ms(paste_started);
+                saved
             }
         };
         if let Some(report) = rolling_report.as_ref() {
@@ -1027,6 +1058,7 @@ impl Engine {
             run_ms,
             noise_floor_db,
         );
+        log_session_summary(elapsed_ms(release_at), paste_ms);
         stream_trace(&format!(
             "step=final-end audio_ms={audio_ms} chars={}",
             out.record.transcript.chars().count()
@@ -1074,7 +1106,7 @@ impl Engine {
     ) -> Result<DictationOutcome, CoreError> {
         let (ctx, _) = self.hotwords_for_turn()?;
         let raw = transcript.text.trim().to_string();
-        if stream::is_no_speech_final(&raw) {
+        if stream::is_hallucination_phrase(&raw) {
             return Ok(self.no_speech_outcome(duration_ms));
         }
         let outcome = self.kb.retrieve(
@@ -1182,7 +1214,7 @@ impl Engine {
                     transcript,
                     recovered,
                 } => {
-                    if stream::is_no_speech_final(transcript.text.trim()) {
+                    if stream::is_hallucination_phrase(transcript.text.trim()) {
                         return Ok(self.no_speech_outcome(chunk.duration_ms()));
                     }
                     self.apply_recovered(&recovered);
@@ -1196,9 +1228,7 @@ impl Engine {
                     notice,
                     dropped_history_ids,
                 } => {
-                    if !transcript.trim().is_empty()
-                        && stream::is_no_speech_final(transcript.trim())
-                    {
+                    if stream::is_hallucination_phrase(transcript.trim()) {
                         return Ok(self.no_speech_outcome(chunk.duration_ms()));
                     }
                     self.mark_dropped(&dropped_history_ids);
@@ -1222,7 +1252,7 @@ impl Engine {
             }
         };
         let raw = transcript.text.trim().to_string();
-        if stream::is_no_speech_final(&raw) {
+        if stream::is_hallucination_phrase(&raw) {
             return Ok(self.no_speech_outcome(chunk.duration_ms()));
         }
         let outcome = self.kb.retrieve(
@@ -1316,6 +1346,7 @@ impl Engine {
 
     /// Draft worker for Rolling. Scripted presses and non-ggml files stay on the final pass only.
     fn start_rolling(&mut self) {
+        self.configure_devices();
         let rolling = self
             .session
             .as_ref()
@@ -1388,6 +1419,7 @@ impl Engine {
     }
 
     fn kick_asr_warmup(&self) {
+        self.configure_devices();
         if !self.settings.asr_warmup {
             return;
         }
@@ -1422,6 +1454,24 @@ impl Engine {
                 self.profile_dirty = false;
             }
         }
+    }
+
+    /// Auto follows the catalog table. An explicit cpu/gpu choice wins.
+    /// Set before any context is created so a CPU model never takes the GPU permit.
+    fn configure_devices(&self) {
+        self.backends
+            .set_final_device(self.device_is_gpu(&self.settings.model_id));
+        self.backends
+            .set_draft_device(self.device_is_gpu(&self.settings.stream_draft_model));
+    }
+
+    fn device_is_gpu(&self, model_id: &str) -> bool {
+        let choice = self
+            .settings
+            .model_devices
+            .get(model_id)
+            .map(String::as_str);
+        smartvoice_asr::resolve_model_device(model_id, choice) == "gpu"
     }
 
     fn model_id_for_turn(&self) -> String {
@@ -1771,21 +1821,6 @@ fn release_decision(duration_ms: u64, saw_speech: bool, preview: &str) -> Option
     None
 }
 
-fn final_text_decision(text: &str) -> Option<&'static str> {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return Some("no-speech");
-    }
-    if !stream::is_no_speech_final(trimmed) {
-        return None;
-    }
-    if stream::is_hallucination_phrase(trimmed) {
-        Some("hallucination")
-    } else {
-        Some("no-speech")
-    }
-}
-
 fn timeout_record(duration_ms: u64) -> DictationOutcome {
     DictationOutcome {
         record: HistoryRecord {
@@ -1830,6 +1865,20 @@ fn log_release(
 
 fn elapsed_ms(start: std::time::Instant) -> u64 {
     u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+fn log_session_summary(release_to_outcome_ms: u64, paste_ms: u64) {
+    if !rolling::stream_log_enabled() {
+        return;
+    }
+    let timing = smartvoice_asr::decode_timing();
+    eprintln!(
+        "smartvoice: t={} step=session-timing permit_wait_ms={} draft_ms={} final_ms={} paste_ms={paste_ms} release_to_outcome_ms={release_to_outcome_ms}",
+        wall_ms(),
+        timing.permit_wait_ms,
+        timing.draft_ms,
+        timing.final_ms
+    );
 }
 
 fn now_secs() -> i64 {
@@ -2742,36 +2791,6 @@ mod tests {
     }
 
     #[test]
-    fn a_single_short_burst_never_reaches_the_final() {
-        let mut engine = scripted(unique_paths(), "不该识别");
-        arm_take(
-            &mut engine,
-            &speech_clip(160),
-            |_pcm, _s, _e, _p, _cancel| "咳".into(),
-        );
-        let out = engine.finish_dictation(|_, _| {}).unwrap();
-        assert_eq!(out.notice.as_deref(), Some(NO_SPEECH_NOTICE));
-        assert!(out.record.transcript.is_empty());
-        assert!(!out.injected);
-        assert!(engine.list_history(10).unwrap().is_empty());
-        assert_eq!(engine.phase(), DictationPhase::Idle);
-    }
-
-    #[test]
-    fn a_one_character_final_is_not_pasted() {
-        let mut engine = scripted(unique_paths(), "啊");
-        arm_take(
-            &mut engine,
-            &speech_clip(400),
-            |_pcm, _s, _e, _p, _cancel| "你好".into(),
-        );
-        let out = engine.finish_dictation(|_, _| {}).unwrap();
-        assert_eq!(out.notice.as_deref(), Some(NO_SPEECH_NOTICE));
-        assert!(out.record.transcript.is_empty());
-        assert!(engine.list_history(10).unwrap().is_empty());
-    }
-
-    #[test]
     fn stuck_final_abandon_lets_the_next_take_finish() {
         let mut engine = scripted(unique_paths(), "下一句");
         engine.settings.asr_warmup = false;
@@ -2857,6 +2876,7 @@ mod tests {
             voiced_ms: 400,
             peak_run_ms: 400,
             noise_floor_db: -55,
+            final_started: Instant::now(),
             rolling_report: None,
         };
         let run = WhisperRun {

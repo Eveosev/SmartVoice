@@ -242,6 +242,9 @@ pub struct AppSettings {
     /// `end_only` (current polish), `debounce` (stored, not run yet), or `off`.
     #[serde(default = "default_polish_mode")]
     pub polish_mode: String,
+    /// Per-model whisper device. `auto` / `cpu` / `gpu`. Missing keys follow the catalog.
+    #[serde(default)]
+    pub model_devices: BTreeMap<String, String>,
 }
 
 impl Default for AppSettings {
@@ -292,6 +295,7 @@ impl Default for AppSettings {
             kb_stream_phase_a: default_kb_stream_phase(),
             kb_stream_rewrite_high_only: false,
             polish_mode: default_polish_mode(),
+            model_devices: BTreeMap::new(),
         }
     }
 }
@@ -635,6 +639,7 @@ mod tests {
         assert_eq!(loaded.kb_stream_phase_a, "auto");
         assert!(!loaded.kb_stream_rewrite_high_only);
         assert_eq!(loaded.polish_mode, "end_only");
+        assert!(loaded.model_devices.is_empty());
         let _ = std::fs::remove_file(&path);
     }
 

@@ -739,6 +739,18 @@ impl BackendManager {
         asr.abandon_stuck();
     }
 
+    /// Final whisper context device. Does not hold the manager lock across unload.
+    pub fn set_final_device(&self, gpu: bool) {
+        let asr = self.lock().asr.clone();
+        asr.set_compute_gpu(gpu);
+    }
+
+    /// Draft whisper context device. Does not hold the manager lock across unload.
+    pub fn set_draft_device(&self, gpu: bool) {
+        let asr = self.lock().asr.clone();
+        asr.set_draft_gpu(gpu);
+    }
+
     pub fn arm_final_budget(&self, budget: std::time::Duration) {
         let asr = self.lock().asr.clone();
         asr.arm_final_budget(budget);

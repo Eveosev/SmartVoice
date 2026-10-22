@@ -18,10 +18,14 @@ pub use layout::{
     remove_installed, CustomKind, CustomModel, ModelHit, PartialDownload, SGLANG_OMNI_DIRECT_NOTE,
 };
 pub use manifest::{
-    catalog_specs, default_model_id, display_name_of, find_model, is_directory_model,
-    listed_asr_models, model_dir_name, model_service, ModelSpec, MANIFEST_TOML,
+    catalog_default_device, catalog_specs, default_model_id, display_name_of, find_model,
+    is_directory_model, listed_asr_models, model_dir_name, model_service, resolve_model_device,
+    ModelSpec, MANIFEST_TOML,
 };
-pub use whisper::{abandon_gpu_permit, looks_like_whisper_model, WhisperCppBackend};
+pub use whisper::{
+    abandon_gpu_permit, decode_timing, looks_like_whisper_model, reset_decode_timing, DecodeTiming,
+    WhisperCppBackend,
+};
 
 /// Default whisper language when settings omit a value.
 pub const DEFAULT_LANGUAGE: &str = "zh";

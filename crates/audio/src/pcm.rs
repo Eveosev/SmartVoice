@@ -255,11 +255,11 @@ pub struct EnergyGate {
     ambient_floor: Option<f32>,
     floor_traced: bool,
     speech_run_ms: u32,
-    /// Longest continuous speech-like run. A pause resets [`Self::speech_run_ms`]
-    /// but this peak is what `saw_speech` uses.
+    /// Longest continuous speech-like run. Logged as `run_ms`. A pause resets
+    /// [`Self::speech_run_ms`]; the peak is kept for the release line only.
     peak_run_ms: u32,
     /// Speech-like frames over the whole take. A pause does not reset this.
-    /// Totals are logged only; they do not open the final pass.
+    /// `saw_speech` is this total reaching `min_speech_ms`.
     voiced_ms: u32,
     silence_run_ms: u32,
     in_speech: bool,
@@ -348,7 +348,7 @@ impl EnergyGate {
         self.voiced_ms = voiced;
         self.speech_run_ms = run;
         self.peak_run_ms = peak;
-        self.ever_speech = peak >= self.min_speech_ms;
+        self.ever_speech = voiced >= self.min_speech_ms;
         self.in_speech = run >= self.min_speech_ms;
         trace_gate(&format!(
             "floor_db={floor:.1} voiced_ms={voiced} run_ms={peak} reevaluate=1"
@@ -393,7 +393,7 @@ impl VoiceDetector for EnergyGate {
             if self.speech_run_ms > self.peak_run_ms {
                 self.peak_run_ms = self.speech_run_ms;
             }
-            if !self.ever_speech && self.peak_run_ms >= self.min_speech_ms {
+            if !self.ever_speech && self.voiced_ms >= self.min_speech_ms {
                 self.ever_speech = true;
                 trace_gate(&format!(
                     "saw_speech run_ms={} voiced_ms={}",
@@ -808,7 +808,7 @@ mod tests {
     }
 
     #[test]
-    fn a_gap_resets_the_voiced_run() {
+    fn voiced_frames_accumulate_across_a_gap() {
         let mut gate = EnergyGate::default();
         // The first 200 ms is the room. The tone has to rise above that floor.
         let mut lead = noise(3_200, 0.002, 5);
@@ -834,9 +834,9 @@ mod tests {
             gate.voiced_ms()
         );
         assert!(
-            !gate.saw_speech(),
-            "200ms + 130ms split by silence is not one run, run_ms={}",
-            gate.peak_run_ms()
+            gate.saw_speech(),
+            "voiced totals open the final, voiced_ms={}",
+            gate.voiced_ms()
         );
         assert!(gate.peak_run_ms() < 280, "run_ms={}", gate.peak_run_ms());
     }

@@ -172,6 +172,8 @@ struct States {
     /// Second state on the same context. Rolling draft decode uses this one.
     draft_state: Option<WhisperState>,
     draft_threads: i32,
+    uses_gpu: bool,
+    role: &'static str,
 }
 
 /// One Metal device is shared by every whisper context in the process.
@@ -184,10 +186,49 @@ struct States {
 /// only clears the holder when the generation still matches.
 static GPU_HOLDER: AtomicU64 = AtomicU64::new(0);
 static GPU_NEXT: AtomicU64 = AtomicU64::new(1);
+static PERMIT_WAIT_MS: AtomicU64 = AtomicU64::new(0);
+static DRAFT_COMPUTE_MS: AtomicU64 = AtomicU64::new(0);
+static FINAL_COMPUTE_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Where one session's whisper time went. Reset at `begin_dictation`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DecodeTiming {
+    pub permit_wait_ms: u64,
+    pub draft_ms: u64,
+    pub final_ms: u64,
+}
+
+pub fn reset_decode_timing() {
+    PERMIT_WAIT_MS.store(0, Ordering::Relaxed);
+    DRAFT_COMPUTE_MS.store(0, Ordering::Relaxed);
+    FINAL_COMPUTE_MS.store(0, Ordering::Relaxed);
+}
+
+pub fn decode_timing() -> DecodeTiming {
+    DecodeTiming {
+        permit_wait_ms: PERMIT_WAIT_MS.load(Ordering::Relaxed),
+        draft_ms: DRAFT_COMPUTE_MS.load(Ordering::Relaxed),
+        final_ms: FINAL_COMPUTE_MS.load(Ordering::Relaxed),
+    }
+}
+
+fn note_permit_wait(wait_ms: u64) {
+    PERMIT_WAIT_MS.fetch_add(wait_ms, Ordering::Relaxed);
+}
+
+fn note_compute(role: &str, elapsed_ms: u64) {
+    let cell = if role == "draft" {
+        &DRAFT_COMPUTE_MS
+    } else {
+        &FINAL_COMPUTE_MS
+    };
+    cell.fetch_add(elapsed_ms, Ordering::Relaxed);
+}
 
 #[derive(Debug)]
 struct GpuGuard {
     generation: u64,
+    role: &'static str,
     acquired: Instant,
 }
 
@@ -198,8 +239,8 @@ impl Drop for GpuGuard {
             .is_ok();
         let held_ms = u64::try_from(self.acquired.elapsed().as_millis()).unwrap_or(u64::MAX);
         gpu_trace(&format!(
-            "step=gpu-release gen={} held_ms={held_ms} owner={}",
-            self.generation,
+            "step=gpu-release ctx={} held_ms={held_ms} owner={}",
+            self.role,
             u8::from(released)
         ));
     }
@@ -214,8 +255,8 @@ fn next_gpu_generation() -> u64 {
     }
 }
 
-fn gpu_permit() -> GpuGuard {
-    match acquire_gpu(None) {
+fn gpu_permit(role: &'static str) -> GpuGuard {
+    match acquire_gpu(role, None) {
         Ok(guard) => guard,
         Err(_) => unreachable!("blocking gpu permit has no deadline"),
     }
@@ -224,30 +265,54 @@ fn gpu_permit() -> GpuGuard {
 /// Wait for [`gpu_permit`], but return `识别超时` when the caller's deadline
 /// (or cancel flag) trips first. Metal does not poll the abort callback inside
 /// a command buffer; this wait is the part that can still return.
-fn gpu_permit_for(gate: &CancelGate) -> Result<GpuGuard, AsrError> {
-    acquire_gpu(Some(gate))
+fn gpu_permit_for(role: &'static str, gate: &CancelGate) -> Result<GpuGuard, AsrError> {
+    acquire_gpu(role, Some(gate))
 }
 
-fn acquire_gpu(gate: Option<&CancelGate>) -> Result<GpuGuard, AsrError> {
+/// CPU contexts do not take the permit. A CPU final must not sit behind a
+/// Metal graph, and a GPU final must not sit behind CPU work.
+fn take_gpu(
+    uses_gpu: bool,
+    role: &'static str,
+    gate: Option<&CancelGate>,
+) -> Result<Option<GpuGuard>, AsrError> {
+    if !uses_gpu {
+        return Ok(None);
+    }
+    match gate {
+        Some(gate) => Ok(Some(gpu_permit_for(role, gate)?)),
+        None => Ok(Some(gpu_permit(role))),
+    }
+}
+
+fn acquire_gpu(role: &'static str, gate: Option<&CancelGate>) -> Result<GpuGuard, AsrError> {
     let started = Instant::now();
     let mut logged_wait = false;
     let generation = next_gpu_generation();
     loop {
         match GPU_HOLDER.compare_exchange(0, generation, Ordering::SeqCst, Ordering::SeqCst) {
             Ok(_) => {
-                gpu_trace(&format!("step=gpu-acquired gen={generation}"));
+                let wait_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                note_permit_wait(wait_ms);
+                gpu_trace(&format!(
+                    "step=gpu-acquired ctx={role} wait_ms={wait_ms} gen={generation}"
+                ));
                 return Ok(GpuGuard {
                     generation,
+                    role,
                     acquired: Instant::now(),
                 });
             }
             Err(holder) => {
                 if !logged_wait {
                     logged_wait = true;
-                    gpu_trace(&format!("step=gpu-wait gen={generation} holder={holder}"));
+                    gpu_trace(&format!("step=gpu-wait ctx={role} holder={holder}"));
                 }
                 if let Some(gate) = gate {
                     if gate.should_abort() || started.elapsed() >= Duration::from_secs(20) {
+                        let wait_ms =
+                            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                        note_permit_wait(wait_ms);
                         return Err(AsrError::Inference("识别超时".into()));
                     }
                 }
@@ -294,8 +359,13 @@ impl Drop for States {
     fn drop(&mut self) {
         // Take the states while the permit is held. A Drop that locks after
         // the guard goes out of scope frees the Metal context while another
-        // context may still be inside `whisper_full`.
-        let _gpu = gpu_permit();
+        // context may still be inside `whisper_full`. CPU contexts skip this:
+        // they never touched the Metal device.
+        let _gpu = if self.uses_gpu {
+            Some(gpu_permit(self.role))
+        } else {
+            None
+        };
         drop(self.final_state.take());
         drop(self.draft_state.take());
     }
@@ -308,6 +378,10 @@ struct Slot {
     warmed: bool,
     pending_unload: bool,
     last_reused: bool,
+    /// Default true so a backend that never heard a device choice still
+    /// serializes on the permit. The engine sets this from the catalog before load.
+    uses_gpu: bool,
+    role: &'static str,
 }
 
 impl Slot {
@@ -319,6 +393,8 @@ impl Slot {
             warmed: false,
             pending_unload: false,
             last_reused: false,
+            uses_gpu: true,
+            role: "final",
         }
     }
 }
@@ -330,6 +406,10 @@ impl Slot {
 pub struct WhisperCppBackend {
     inner: Mutex<Slot>,
     gate: CancelGate,
+    /// Mirrors [`Slot::uses_gpu`] so an unchanged choice does not wait on `whisper_full`.
+    uses_gpu: AtomicBool,
+    /// `true` is the draft context. An unchanged role does not take the slot lock.
+    role_draft: AtomicBool,
 }
 
 impl Default for WhisperCppBackend {
@@ -343,6 +423,8 @@ impl WhisperCppBackend {
         Self {
             inner: Mutex::new(Slot::empty()),
             gate: CancelGate::new(),
+            uses_gpu: AtomicBool::new(true),
+            role_draft: AtomicBool::new(false),
         }
     }
 
@@ -430,6 +512,28 @@ impl WhisperCppBackend {
         self.lock().desired = Some(path.to_path_buf());
     }
 
+    /// `false` means this context stays on CPU and does not take the GPU permit.
+    /// A change drops a loaded context so the next activate follows the new device.
+    pub fn set_uses_gpu(&self, gpu: bool) {
+        if self.uses_gpu.swap(gpu, Ordering::SeqCst) == gpu {
+            return;
+        }
+        let mut slot = self.lock();
+        // Drop while the old flag is still on the states. CPU drops skip the permit.
+        slot.states = None;
+        slot.lease.loaded = None;
+        slot.warmed = false;
+        slot.uses_gpu = gpu;
+    }
+
+    pub fn set_role(&self, role: &'static str) {
+        let draft = role == "draft";
+        if self.role_draft.swap(draft, Ordering::SeqCst) == draft {
+            return;
+        }
+        self.lock().role = if draft { "draft" } else { "final" };
+    }
+
     /// Load the desired model. `warmup` also runs the silent inference.
     pub fn activate(&self, path: &Path, warmup: bool) -> Result<(), AsrError> {
         self.set_desired(path);
@@ -477,7 +581,9 @@ impl WhisperCppBackend {
                         path.display()
                     )));
                 }
-                let states = load_states(&path)?;
+                let uses_gpu = slot.uses_gpu;
+                let role = slot.role;
+                let states = load_states(&path, uses_gpu, role)?;
                 slot.states = Some(states);
                 slot.lease.commit_load(path);
                 slot.warmed = false;
@@ -538,12 +644,19 @@ impl WhisperCppBackend {
     }
 }
 
-fn load_states(path: &Path) -> Result<States, AsrError> {
-    let _gpu = gpu_permit();
+fn load_states(path: &Path, uses_gpu: bool, role: &'static str) -> Result<States, AsrError> {
+    let device = if uses_gpu { "gpu" } else { "cpu" };
+    eprintln!(
+        "smartvoice: model load path={} ctx={role} device={device}",
+        path.display()
+    );
+    let _gpu = take_gpu(uses_gpu, role, None)?;
     let path_str = path
         .to_str()
         .ok_or_else(|| AsrError::Inference("model path is not utf-8".into()))?;
-    let ctx = WhisperContext::new_with_params(path_str, WhisperContextParameters::default())
+    let mut params = WhisperContextParameters::default();
+    params.use_gpu(uses_gpu);
+    let ctx = WhisperContext::new_with_params(path_str, params)
         .map_err(|err| AsrError::Inference(err.to_string()))?;
     let final_state = ctx
         .create_state()
@@ -555,11 +668,15 @@ fn load_states(path: &Path) -> Result<States, AsrError> {
         final_state: Some(final_state),
         draft_state: Some(draft_state),
         draft_threads: thread_count(DRAFT_THREAD_CAP),
+        uses_gpu,
+        role,
     })
 }
 
 fn warm_final(slot: &mut Slot, gate: *const CancelGate) -> Result<(), AsrError> {
     let states = slot.states.as_mut().ok_or(AsrError::NotConfigured)?;
+    let uses_gpu = states.uses_gpu;
+    let role = states.role;
     let state = states.final_state.as_mut().ok_or(AsrError::NotConfigured)?;
     let silence = AudioChunk {
         sample_rate_hz: 16_000,
@@ -571,7 +688,15 @@ fn warm_final(slot: &mut Slot, gate: *const CancelGate) -> Result<(), AsrError> 
         hotwords: Vec::new(),
         initial_prompt: None,
     };
-    decode(state, &silence, &req, FINAL_THREAD_CAP, gate, false)?;
+    decode(
+        state,
+        &silence,
+        &req,
+        FINAL_THREAD_CAP,
+        gate,
+        uses_gpu,
+        role,
+    )?;
     slot.warmed = true;
     Ok(())
 }
@@ -582,7 +707,8 @@ fn decode(
     req: &AsrRequest,
     thread_cap: usize,
     gate: *const CancelGate,
-    draft: bool,
+    uses_gpu: bool,
+    role: &'static str,
 ) -> Result<Transcript, AsrError> {
     let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
     params.set_print_special(false);
@@ -597,7 +723,7 @@ fn decode(
     // search, and it is what makes one release look stuck.
     params.set_temperature(0.0);
     params.set_temperature_inc(0.0);
-    if draft {
+    if role == "draft" {
         params.set_no_context(true);
         params.set_single_segment(true);
         params.set_no_timestamps(true);
@@ -622,18 +748,18 @@ fn decode(
     whisper_rs::convert_integer_to_float_audio(&audio.pcm, &mut float)
         .map_err(|err| AsrError::Inference(err.to_string()))?;
     let gate_ref = unsafe { &*gate };
-    let _gpu = gpu_permit_for(gate_ref)?;
+    let _gpu = take_gpu(uses_gpu, role, Some(gate_ref))?;
     let samples = float.len();
+    let device = if uses_gpu { "gpu" } else { "cpu" };
     gpu_trace(&format!(
-        "step=whisper-full-start draft={} samples={samples}",
-        u8::from(draft)
+        "step=whisper-full-start ctx={role} device={device} samples={samples}"
     ));
     let full_started = Instant::now();
     let full_result = state.full(params, &float);
     let full_ms = u64::try_from(full_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    note_compute(role, full_ms);
     gpu_trace(&format!(
-        "step=whisper-full-end draft={} elapsed_ms={full_ms}",
-        u8::from(draft)
+        "step=whisper-full-end ctx={role} device={device} elapsed_ms={full_ms}"
     ));
     drop(_gpu);
     // The callback is not polled inside a Metal command buffer. When the
@@ -688,8 +814,10 @@ impl AsrBackend for WhisperCppBackend {
         let gate = std::ptr::from_ref(&self.gate);
         let mut slot = self.lock_timed()?;
         let states = slot.states.as_mut().ok_or(AsrError::NotConfigured)?;
+        let uses_gpu = states.uses_gpu;
+        let role = states.role;
         let state = states.final_state.as_mut().ok_or(AsrError::NotConfigured)?;
-        decode(state, audio, req, FINAL_THREAD_CAP, gate, false)
+        decode(state, audio, req, FINAL_THREAD_CAP, gate, uses_gpu, role)
     }
 }
 
@@ -707,8 +835,10 @@ impl WhisperCppBackend {
         let gate = std::ptr::from_ref(&self.gate);
         let mut slot = self.lock_timed()?;
         let states = slot.states.as_mut().ok_or(AsrError::NotConfigured)?;
+        let uses_gpu = states.uses_gpu;
+        let role = states.role;
         let state = states.draft_state.as_mut().ok_or(AsrError::NotConfigured)?;
-        decode(state, audio, req, DRAFT_THREAD_CAP, gate, true)
+        decode(state, audio, req, DRAFT_THREAD_CAP, gate, uses_gpu, role)
     }
 }
 
@@ -866,9 +996,9 @@ mod tests {
         let _serial = serialize_gpu_tests();
         let entered = std::sync::Arc::new(AtomicBool::new(false));
         let flag = std::sync::Arc::clone(&entered);
-        let _hold = gpu_permit();
+        let _hold = gpu_permit("final");
         let worker = std::thread::spawn(move || {
-            let _permit = gpu_permit();
+            let _permit = gpu_permit("draft");
             flag.store(true, Ordering::SeqCst);
         });
         std::thread::sleep(Duration::from_millis(80));
@@ -887,10 +1017,10 @@ mod tests {
         let backend = WhisperCppBackend::unconfigured();
         // Arm after this thread owns the permit. Arming first would let a
         // neighbour test's 80 ms hold burn the budget before we start waiting.
-        let _hold = gpu_permit();
+        let _hold = gpu_permit("final");
         backend.arm_deadline(Duration::from_millis(50));
         let started = Instant::now();
-        let err = gpu_permit_for(&backend.gate).expect_err("deadline");
+        let err = gpu_permit_for("draft", &backend.gate).expect_err("deadline");
         let elapsed = started.elapsed();
         assert!(
             err.to_string().contains("识别超时"),
@@ -909,11 +1039,11 @@ mod tests {
     #[test]
     fn abandoning_the_gpu_permit_unblocks_the_next_acquire() {
         let _serial = serialize_gpu_tests();
-        let hold = gpu_permit();
+        let hold = gpu_permit("final");
         let entered = std::sync::Arc::new(AtomicBool::new(false));
         let flag = std::sync::Arc::clone(&entered);
         let worker = std::thread::spawn(move || {
-            let permit = gpu_permit();
+            let permit = gpu_permit("final");
             flag.store(true, Ordering::SeqCst);
             std::thread::sleep(Duration::from_millis(40));
             permit
@@ -938,7 +1068,7 @@ mod tests {
         let blocked = std::sync::Arc::new(AtomicBool::new(false));
         let blocked_flag = std::sync::Arc::clone(&blocked);
         let waiter = std::thread::spawn(move || {
-            let _permit = gpu_permit();
+            let _permit = gpu_permit("final");
             blocked_flag.store(true, Ordering::SeqCst);
         });
         std::thread::sleep(Duration::from_millis(40));
@@ -950,5 +1080,19 @@ mod tests {
         drop(next);
         waiter.join().expect("third acquire");
         assert!(blocked.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_cpu_context_does_not_take_the_gpu_permit() {
+        let _serial = serialize_gpu_tests();
+        let _hold = gpu_permit("final");
+        let started = Instant::now();
+        let guard = take_gpu(false, "final", None).expect("cpu skip");
+        assert!(guard.is_none());
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "cpu context waited on the gpu permit, elapsed={:?}",
+            started.elapsed()
+        );
     }
 }

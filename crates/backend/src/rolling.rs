@@ -398,6 +398,12 @@ fn worker_loop(shared: Arc<Shared>, mut decoder: Decoder) {
         let started = Instant::now();
         let text = run_decoder(&mut decoder, &shared, &pcm, job.start_ms, job.end_ms);
         let step_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        stream_trace(&format!(
+            "step=draft-step start_ms={} end_ms={} step_ms={step_ms} samples={}",
+            job.start_ms,
+            job.end_ms,
+            pcm.len()
+        ));
         note_step_pace(&shared, step_ms, job.end_ms);
         let stale = shared.latest_gen.load(Ordering::SeqCst) != job.gen;
         let trimmed = text.trim().to_string();

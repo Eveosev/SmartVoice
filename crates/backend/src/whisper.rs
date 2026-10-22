@@ -1,6 +1,7 @@
 //! In-process whisper.cpp adapter. Inference still goes through `WhisperCppBackend`.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -73,6 +74,9 @@ pub struct WhisperInProc {
     /// Draft context kept until this backend is dropped. Release must not be
     /// the thing that calls `ggml_metal_free`.
     draft: Mutex<Option<(PathBuf, Arc<WhisperCppBackend>)>>,
+    /// Default true until settings apply the catalog table.
+    final_gpu: AtomicBool,
+    draft_gpu: AtomicBool,
 }
 
 /// Contexts abandoned mid-`whisper_full`. Never dropped: `whisper_free` during
@@ -97,6 +101,8 @@ impl WhisperInProc {
             path: Arc::new(Mutex::new(None)),
             runtime: Mutex::new(Arc::new(WhisperCppBackend::unconfigured())),
             draft: Mutex::new(None),
+            final_gpu: AtomicBool::new(true),
+            draft_gpu: AtomicBool::new(true),
         }
     }
 
@@ -113,6 +119,8 @@ impl WhisperInProc {
             }
         }
         let backend = Arc::new(WhisperCppBackend::unconfigured());
+        backend.set_role("draft");
+        backend.set_uses_gpu(self.draft_gpu.load(Ordering::SeqCst));
         backend.set_desired(path);
         let previous = slot.replace((path.to_path_buf(), Arc::clone(&backend)));
         drop(slot);
@@ -288,8 +296,31 @@ impl AsrBackend for WhisperInProc {
         self.runtime().final_threads()
     }
 
+    fn set_compute_gpu(&self, gpu: bool) {
+        self.final_gpu.store(gpu, Ordering::SeqCst);
+        let runtime = self.runtime();
+        runtime.set_role("final");
+        runtime.set_uses_gpu(gpu);
+    }
+
+    fn set_draft_gpu(&self, gpu: bool) {
+        self.draft_gpu.store(gpu, Ordering::SeqCst);
+        let backend = self
+            .draft
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .as_ref()
+            .map(|(_, backend)| Arc::clone(backend));
+        if let Some(backend) = backend {
+            backend.set_role("draft");
+            backend.set_uses_gpu(gpu);
+        }
+    }
+
     fn abandon_stuck(&self) {
         let fresh = Arc::new(WhisperCppBackend::unconfigured());
+        fresh.set_role("final");
+        fresh.set_uses_gpu(self.final_gpu.load(Ordering::SeqCst));
         if let Some(path) = self.path_snapshot() {
             fresh.set_desired(&path);
         }

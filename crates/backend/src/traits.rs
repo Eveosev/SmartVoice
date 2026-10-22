@@ -91,6 +91,14 @@ pub trait AsrBackend: Send + Sync {
     /// the GPU permit so the next press does not wait on it. The stuck call is
     /// left running; its context is not freed.
     fn abandon_stuck(&self) {}
+    /// Final-pass context. `false` stays on CPU and does not take the GPU permit.
+    fn set_compute_gpu(&self, gpu: bool) {
+        let _ = gpu;
+    }
+    /// Draft context. Independent of the final pass.
+    fn set_draft_gpu(&self, gpu: bool) {
+        let _ = gpu;
+    }
     /// The draft loads its own whisper context and keeps it for the process
     /// lifetime. `share_resident` is ignored: the final pass must not wait on
     /// the draft's context, and release must not free it.
