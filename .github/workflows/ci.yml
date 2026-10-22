@@ -105,6 +105,12 @@ jobs:
           SMARTVOICE_WHISPER_MODEL: /home/runner/.cache/smartvoice/models/ggml-tiny.bin
           SMARTVOICE_REQUIRE_WHISPER: "1"
         run: cargo test -p smartvoice-asr --test transcribe_wav -- --nocapture
+      - name: Transcribe through BackendManager
+        timeout-minutes: 3
+        env:
+          SMARTVOICE_MODELS_DIR: /home/runner/.cache/smartvoice/models
+          SMARTVOICE_REQUIRE_WHISPER: "1"
+        run: cargo test -p smartvoice-backend --test manager_transcribe_wav -- --nocapture
 
   frontend:
     name: frontend typecheck

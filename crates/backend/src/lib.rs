@@ -35,8 +35,8 @@ pub use error::{
 pub use hardware::{detect_hardware, host_info};
 pub use health::{CacheRead, HealthCache, ProgressThrottle, STATUS_PROGRESS_MIN_GAP};
 pub use manager::{
-    BackendConfig, BackendManager, BackendProfile, DictateReport, FallbackEffects, SettingsPatch,
-    StatusListener,
+    BackendConfig, BackendManager, BackendProfile, DictateReport, FallbackEffects, LocalCaptureJob,
+    SettingsPatch, StatusListener,
 };
 pub use openai_http::{ClientConfig, OpenAiCompatClient};
 pub use rolling::{backoff_hop, plan_window, RollingStream, WindowInput, WindowPlan};

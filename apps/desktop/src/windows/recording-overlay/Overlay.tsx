@@ -234,6 +234,7 @@ export function Overlay() {
 
   useEffect(() => {
     if (sheet || forced || demo) return;
+    let stopped = false;
     let stop = () => {};
     void api.settings().then((settings) => {
       const slice = overlaySlice(settings);
@@ -245,6 +246,7 @@ export function Overlay() {
     });
     void api.phase().then((state) => setPhase(state.phase));
     void listenState((state) => {
+      if (stopped) return;
       setPhase(state.phase);
       if (state.phase.kind === "recording" || state.phase.kind === "transcribing" || state.phase.kind === "downloading") {
         setDone(null);
@@ -262,25 +264,34 @@ export function Overlay() {
         setDone({ text: state.last_text, marks: state.applied_cards ?? [] });
       }
     }).then((unlisten) => {
-      stop = unlisten;
+      if (stopped) unlisten();
+      else stop = unlisten;
     });
-    return () => stop();
+    return () => {
+      stopped = true;
+      stop();
+    };
   }, [demo, forced, sheet]);
 
   useEffect(() => {
     if (sheet || forced || demo) return;
+    let stopped = false;
     let stop = () => {};
     void listenBackendStatus((status) => {
-      if (status.role !== "asr") return;
+      if (stopped || status.role !== "asr") return;
       if (status.state === "awaiting_fallback_confirm") {
         setConfirm(status.error?.message_zh || "连接不上所选后端");
       } else {
         setConfirm(null);
       }
     }).then((unlisten) => {
-      stop = unlisten;
+      if (stopped) unlisten();
+      else stop = unlisten;
     });
-    return () => stop();
+    return () => {
+      stopped = true;
+      stop();
+    };
   }, [demo, forced, sheet]);
 
   useEffect(() => {

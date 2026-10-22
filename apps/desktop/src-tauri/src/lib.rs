@@ -1,16 +1,16 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, RwLock};
 
+use smartvoice_core::stream_log_enabled;
 use smartvoice_core::{
-    begin_without_engine_lock, build_catalog, catalog_query_offline, detect_hardware,
-    host_info_for, known_key_names, model_status_for, reset_abandoned_session, BackendKind,
-    BackendStatus, CatalogModel, DictationOutcome, DictationPhase, DownloadSnap, Drafted,
-    EndpointView, Engine, EngineGuard, EngineLock, FallbackDecideReport, FallbackDecision,
-    HardwareInfo, HostInfo, HotkeyAction, HotkeyEvent, ReleaseStep, Role, SessionControl, Settings,
-    TestReport, APP_NAME, BATCH_FALLBACK_NOTICE, FINAL_PASS_TIMEOUT, RECOGNITION_TIMEOUT_NOTICE,
-    STATUS_EVENT,
+    build_catalog, catalog_query_offline, detect_hardware, host_info_for, known_key_names,
+    model_status_for, reset_abandoned_session_for, stop_without_engine_lock, AbandonedSession,
+    BackendKind, BackendManager, BackendStatus, CatalogModel, DictationOutcome, DictationPhase,
+    DownloadSnap, Drafted, EndpointView, Engine, EngineGuard, EngineLock, FallbackDecideReport,
+    FallbackDecision, HardwareInfo, HostInfo, HotkeyAction, HotkeyEvent, Role, SessionControl,
+    Settings, TestReport, APP_NAME, BATCH_FALLBACK_NOTICE, FINAL_PASS_TIMEOUT,
+    RECOGNITION_TIMEOUT_NOTICE, RECOVERY_NOTICE, STATUS_EVENT,
 };
-use smartvoice_core::{stream_log_enabled, stream_trace};
 use smartvoice_hotkey::{DictationActivity, HotkeyWatcher};
 use smartvoice_kb::{
     select_cards, CardCommandError, CardQuery, CorrectionEvent, DuplicateHit, EntityCard,
@@ -30,6 +30,8 @@ struct AppState {
     control: Arc<SessionControl>,
     /// Microphone. A stuck engine mutex must not block the next press from recording.
     capture: Arc<Mutex<smartvoice_audio::AudioCapture>>,
+    capture_view: smartvoice_audio::CaptureView,
+    backends: Arc<BackendManager>,
     /// Same allocation as `Engine::settings_handle`. Not held across inference.
     settings: Arc<RwLock<Settings>>,
     /// Same allocation as `Engine::cards_handle`.
@@ -167,6 +169,12 @@ fn emit_state(app: &AppHandle, extra: Option<UiState>) {
     let _ = app.emit("dictation-state", state);
 }
 
+fn emit_session_state(app: &AppHandle, epoch: u64, state: UiState) {
+    let control = Arc::clone(&app.state::<AppState>().control);
+    let phase = state.phase.clone();
+    control.with_epoch(epoch, &phase, || emit_state(app, Some(state)));
+}
+
 /// Restore the main window. Not used by the hotkey tap or the dictation worker.
 fn show_main(app: &AppHandle) {
     let Some(window) = app.get_webview_window("main") else {
@@ -199,15 +207,18 @@ fn desktop_ms() -> u128 {
 
 fn begin_locked(app: &AppHandle) -> Result<(), String> {
     let state = app.state::<AppState>();
-    let control = Arc::clone(&state.control);
-    let capture = Arc::clone(&state.capture);
-    let settings = state
-        .settings
-        .read()
-        .unwrap_or_else(|err| err.into_inner())
-        .clone();
-    // The pump must not sit on the engine mutex. 200ms is the budget; a stuck
-    // final that still holds it starts the microphone on the capture mutex.
+    if state.control.is_recovering() {
+        emit_state(
+            app,
+            Some(ui(
+                state.control.phase(),
+                None,
+                Some(RECOVERY_NOTICE.into()),
+                true,
+            )),
+        );
+        return Err(RECOVERY_NOTICE.into());
+    }
     if let Some(mut engine) = state
         .engine
         .try_lock_for("begin", std::time::Duration::from_millis(200))
@@ -236,15 +247,17 @@ fn begin_locked(app: &AppHandle) -> Result<(), String> {
                 desktop_ms()
             );
         }
+        let epoch = state.control.epoch();
         drop(engine);
-        emit_state(
+        emit_session_state(
             app,
-            Some(ui(
+            epoch,
+            ui(
                 DictationPhase::Recording,
                 None,
                 None,
                 HotkeyWatcher::probe().is_ok(),
-            )),
+            ),
         );
         spawn_level_pump(app);
         return Ok(());
@@ -254,48 +267,16 @@ fn begin_locked(app: &AppHandle) -> Result<(), String> {
         desktop_ms(),
         state.engine.holder_name()
     );
-    begin_without_engine_lock(&control, &capture, &settings).map_err(|err| err.to_string())?;
     emit_state(
         app,
         Some(ui(
-            DictationPhase::Recording,
+            state.control.phase(),
             None,
-            None,
+            Some(RECOVERY_NOTICE.into()),
             HotkeyWatcher::probe().is_ok(),
         )),
     );
-    spawn_level_pump(app);
-    spawn_begin_retry(app);
-    Ok(())
-}
-
-/// Finish session setup once the engine mutex the stuck final is holding frees.
-fn spawn_begin_retry(app: &AppHandle) {
-    let app = app.clone();
-    std::thread::Builder::new()
-        .name("smartvoice-begin-retry".into())
-        .spawn(move || {
-            let state = app.state::<AppState>();
-            let mut engine = state.engine.lock_traced("begin-retry");
-            if !matches!(
-                engine.phase(),
-                DictationPhase::Idle | DictationPhase::Recording
-            ) {
-                return;
-            }
-            if let Err(err) = engine.begin_dictation() {
-                eprintln!(
-                    "smartvoice: t={} step=begin-dictation result=err reason={err} retry=1",
-                    desktop_ms()
-                );
-            } else {
-                eprintln!(
-                    "smartvoice: t={} step=begin-dictation result=ok phase=Recording retry=1",
-                    desktop_ms()
-                );
-            }
-        })
-        .expect("begin retry");
+    Err(RECOVERY_NOTICE.into())
 }
 
 /// `audio://level` at ~30 Hz while the phase stays `recording`.
@@ -334,7 +315,48 @@ fn spawn_level_pump(app: &AppHandle) {
         .expect("level pump");
 }
 
-fn spawn_final_watch(app: &AppHandle) -> Arc<AtomicBool> {
+fn spawn_recovery(app: &AppHandle, abandoned: AbandonedSession) {
+    let app = app.clone();
+    std::thread::Builder::new()
+        .name("smartvoice-recovery".into())
+        .spawn(move || {
+            let state = app.state::<AppState>();
+            if let Err(err) =
+                stop_without_engine_lock(&state.control, &state.capture, abandoned.epoch)
+            {
+                eprintln!(
+                    "smartvoice: step=recovery-capture-error epoch={} error={err}",
+                    abandoned.epoch
+                );
+                return;
+            }
+            while !state
+                .capture
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .device_released()
+            {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            // These calls may block on the backend, but never own the Engine mutex.
+            state.backends.abandon_stuck_asr();
+            state.backends.set_dictation_live(false);
+            loop {
+                if let Some(mut engine) = state.engine.try_lock("recovery") {
+                    engine.finish_abandon(abandoned.epoch);
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            eprintln!(
+                "smartvoice: step=recovery-complete epoch={}",
+                abandoned.epoch
+            );
+        })
+        .expect("recovery");
+}
+
+fn spawn_final_watch(app: &AppHandle, epoch: u64) -> Arc<AtomicBool> {
     let finished = Arc::new(AtomicBool::new(false));
     let finished_flag = Arc::clone(&finished);
     let watch_app = app.clone();
@@ -354,60 +376,59 @@ fn spawn_final_watch(app: &AppHandle) -> Arc<AtomicBool> {
             // Phase, live, and epoch do not take the engine mutex. The overlay
             // matches that reset even when whisper_full still holds the mutex.
             let state = watch_app.state::<AppState>();
-            let abandoned = reset_abandoned_session(&state.control);
-            emit_state(
+            let Some(abandoned) = reset_abandoned_session_for(&state.control, epoch) else {
+                return;
+            };
+            emit_session_state(
                 &watch_app,
-                Some(ui(
-                    abandoned.phase,
+                abandoned.epoch,
+                ui(
+                    abandoned.phase.clone(),
                     None,
                     Some(abandoned.error.to_string()),
                     HotkeyWatcher::probe().is_ok(),
-                )),
+                ),
             );
-            let mut logged = false;
-            let mut last_log = std::time::Instant::now();
-            loop {
-                if let Some(mut engine) = state.engine.try_lock("watchdog") {
-                    engine.finish_abandon(abandoned.epoch);
-                    eprintln!("smartvoice: t={} step=watchdog-reset-done", desktop_ms());
-                    break;
-                }
-                if !logged || last_log.elapsed() >= std::time::Duration::from_secs(1) {
-                    eprintln!(
-                        "smartvoice: t={} step=engine-lock-busy waiter=watchdog holder={}",
-                        desktop_ms(),
-                        state.engine.holder_name()
-                    );
-                    logged = true;
-                    last_log = std::time::Instant::now();
-                }
-                std::thread::sleep(std::time::Duration::from_millis(25));
-            }
+            spawn_recovery(&watch_app, abandoned);
         })
         .expect("final budget");
     finished
 }
 
-fn fail_idle(
+fn fail_session(
     app: &AppHandle,
+    epoch: u64,
     hotkey_ok: bool,
     finished: &AtomicBool,
     message: String,
 ) -> Result<DictationOutcome, String> {
     finished.store(true, Ordering::SeqCst);
-    emit_state(
+    let state = app.state::<AppState>();
+    // A commit failure owns completion; release it before abandoning this epoch.
+    state.control.release_completion(epoch);
+    let Some(abandoned) = reset_abandoned_session_for(&state.control, epoch) else {
+        emit_session_state(
+            app,
+            epoch,
+            ui(DictationPhase::Idle, None, Some(message.clone()), hotkey_ok),
+        );
+        return Err(message);
+    };
+    emit_session_state(
         app,
-        Some(ui(
-            DictationPhase::Idle,
-            None,
-            Some(message.clone()),
-            hotkey_ok,
-        )),
+        abandoned.epoch,
+        ui(DictationPhase::Idle, None, Some(message.clone()), hotkey_ok),
     );
+    spawn_recovery(app, abandoned);
     Err(message)
 }
 
-fn publish_outcome(app: &AppHandle, out: DictationOutcome, hotkey_ok: bool) -> DictationOutcome {
+fn publish_outcome(
+    app: &AppHandle,
+    epoch: u64,
+    out: DictationOutcome,
+    hotkey_ok: bool,
+) -> DictationOutcome {
     let history_id = out.record.id.clone();
     let applied_cards = app
         .state::<AppState>()
@@ -421,9 +442,10 @@ fn publish_outcome(app: &AppHandle, out: DictationOutcome, hotkey_ok: bool) -> D
         .collect();
     let notice = out.notice.clone();
     let stream_note = notice.as_deref() == Some(BATCH_FALLBACK_NOTICE);
-    emit_state(
+    emit_session_state(
         app,
-        Some(UiState {
+        epoch,
+        UiState {
             phase: DictationPhase::Idle,
             last_text: if notice.is_some() && !stream_note {
                 None
@@ -433,7 +455,7 @@ fn publish_outcome(app: &AppHandle, out: DictationOutcome, hotkey_ok: bool) -> D
             error: notice,
             hotkey_ok,
             applied_cards,
-        }),
+        },
     );
     out
 }
@@ -441,77 +463,66 @@ fn publish_outcome(app: &AppHandle, out: DictationOutcome, hotkey_ok: bool) -> D
 fn finish_locked(app: &AppHandle) -> Result<DictationOutcome, String> {
     let hotkey_ok = HotkeyWatcher::probe().is_ok();
     let state = app.state::<AppState>();
-    let mut engine = state.engine.lock_traced("finish-release");
-    let step = match engine.begin_release() {
-        Ok(step) => step,
-        Err(err) => {
-            drop(engine);
-            let message = err.to_string();
-            emit_state(
-                app,
-                Some(ui(
-                    DictationPhase::Idle,
-                    None,
-                    Some(message.clone()),
-                    hotkey_ok,
-                )),
-            );
-            return Err(message);
-        }
-    };
-    let pending = match step {
-        ReleaseStep::Done(out) => {
-            drop(engine);
-            return Ok(publish_outcome(app, out, hotkey_ok));
-        }
-        ReleaseStep::Pending(pending) => pending,
-    };
-    drop(engine);
-    emit_state(
+    let epoch = state
+        .control
+        .claim_release(&state.capture_view)
+        .ok_or_else(|| "not recording".to_string())?;
+    eprintln!("smartvoice: step=input-disabled epoch={epoch}");
+    let finished = spawn_final_watch(app, epoch);
+    emit_session_state(
         app,
-        Some(ui(DictationPhase::Transcribing, None, None, hotkey_ok)),
+        epoch,
+        ui(DictationPhase::Transcribing, None, None, hotkey_ok),
     );
-    let finished = spawn_final_watch(app);
-    stream_trace("step=final-dispatch");
-    let state = app.state::<AppState>();
-    let mut engine = state.engine.lock_traced("finish-draft");
-    let drafted = match engine.draft_joined(pending) {
+    let drafted = match state.engine.prepare_release(epoch) {
         Ok(drafted) => drafted,
         Err(err) => {
-            drop(engine);
-            return fail_idle(app, hotkey_ok, &finished, err.to_string());
+            return fail_session(app, epoch, hotkey_ok, &finished, err.to_string());
         }
     };
     let job = match drafted {
         Drafted::Done(out) => {
-            drop(engine);
             finished.store(true, Ordering::SeqCst);
-            return Ok(publish_outcome(app, out, hotkey_ok));
+            if state.control.is_current(epoch) {
+                return Ok(publish_outcome(app, epoch, out, hotkey_ok));
+            }
+            return Ok(out);
         }
         Drafted::Ready(job) => job,
     };
+    let Some(mut engine) = state
+        .engine
+        .try_lock_for("finish-prepare", std::time::Duration::from_millis(200))
+    else {
+        return fail_session(app, epoch, hotkey_ok, &finished, RECOVERY_NOTICE.into());
+    };
+    if !state.control.is_current(epoch) {
+        return Err(RECOGNITION_TIMEOUT_NOTICE.into());
+    }
     if engine.scripted_decode() {
+        if !state.control.claim_completion(epoch) {
+            return Err(RECOGNITION_TIMEOUT_NOTICE.into());
+        }
         let app_clone = app.clone();
         let result = engine.run_prepared_job(job, move |received, total| {
-            emit_state(
+            emit_session_state(
                 &app_clone,
-                Some(ui(
+                epoch,
+                ui(
                     DictationPhase::Downloading { received, total },
                     None,
                     None,
                     true,
-                )),
+                ),
             );
         });
         drop(engine);
         finished.store(true, Ordering::SeqCst);
         return match result {
-            Ok(out) => Ok(publish_outcome(app, out, hotkey_ok)),
-            Err(err) => fail_idle(app, hotkey_ok, &finished, err.to_string()),
+            Ok(out) => Ok(publish_outcome(app, epoch, out, hotkey_ok)),
+            Err(err) => fail_session(app, epoch, hotkey_ok, &finished, err.to_string()),
         };
     }
-    let epoch = engine.begin_final();
-    engine.arm_final_budget();
     drop(engine);
     eprintln!(
         "smartvoice: t={} step=finish-execute-enter epoch={epoch}",
@@ -519,24 +530,30 @@ fn finish_locked(app: &AppHandle) -> Result<DictationOutcome, String> {
     );
     let app_clone = app.clone();
     let run = job.execute(move |received, total| {
-        emit_state(
-            &app_clone,
-            Some(ui(
-                DictationPhase::Downloading { received, total },
-                None,
-                None,
-                true,
-            )),
-        );
+        if app_clone.state::<AppState>().control.is_current(epoch) {
+            emit_session_state(
+                &app_clone,
+                epoch,
+                ui(
+                    DictationPhase::Downloading { received, total },
+                    None,
+                    None,
+                    true,
+                ),
+            );
+        }
     });
+    // Runtime release can wait on native work. Keep it outside Engine, with
+    // the watchdog still eligible to replace that runtime.
+    if app.state::<AppState>().control.is_current(epoch) {
+        job.finish_backend();
+    }
     eprintln!(
         "smartvoice: t={} step=finish-execute-return epoch={epoch}",
         desktop_ms()
     );
     let state = app.state::<AppState>();
-    let mut engine = state.engine.lock_traced("finish-commit");
-    if finished.swap(true, Ordering::SeqCst) {
-        drop(engine);
+    if finished.load(Ordering::SeqCst) || !state.control.is_current(epoch) {
         let t = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|elapsed| elapsed.as_millis())
@@ -557,12 +574,18 @@ fn finish_locked(app: &AppHandle) -> Result<DictationOutcome, String> {
             notice: Some(RECOGNITION_TIMEOUT_NOTICE.to_string()),
         });
     }
-    engine.clear_final_budget();
+    let Some(mut engine) = state
+        .engine
+        .try_lock_for("finish-commit", std::time::Duration::from_millis(200))
+    else {
+        return fail_session(app, epoch, hotkey_ok, &finished, RECOVERY_NOTICE.into());
+    };
     let result = engine.finish_job_epoch(epoch, job, run);
     drop(engine);
+    finished.store(true, Ordering::SeqCst);
     match result {
-        Ok(out) => Ok(publish_outcome(app, out, hotkey_ok)),
-        Err(err) => fail_idle(app, hotkey_ok, &finished, err.to_string()),
+        Ok(out) => Ok(publish_outcome(app, epoch, out, hotkey_ok)),
+        Err(err) => fail_session(app, epoch, hotkey_ok, &finished, err.to_string()),
     }
 }
 
@@ -1403,16 +1426,24 @@ fn setup_backend_poll(app: &AppHandle) {
     let handle = app.clone();
     std::thread::Builder::new()
         .name("smartvoice-backend-poll".into())
-        .spawn(move || loop {
-            std::thread::sleep(std::time::Duration::from_secs(2));
-            let state = handle.state::<AppState>();
-            let Some(mut engine) = state.engine.try_lock("backend-poll") else {
-                continue;
-            };
-            if !engine.wants_backend_poll() {
-                continue;
+        .spawn(move || {
+            let mut pending = None;
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                let state = handle.state::<AppState>();
+                let Some(mut engine) = state.engine.try_lock("backend-poll") else {
+                    continue;
+                };
+                if let Some(result) = pending.take() {
+                    engine.apply_backend_poll(&result);
+                }
+                if state.control.is_recovering() {
+                    continue;
+                }
+                let job = engine.backend_poll_job();
+                drop(engine);
+                pending = Some(job.execute());
             }
-            engine.poll_asr();
         })
         .expect("backend poll");
 }
@@ -1497,12 +1528,16 @@ pub fn run() {
     let cards = engine.cards_handle();
     let control = engine.session_control();
     let capture = engine.capture_handle();
+    let capture_view = capture.lock().unwrap_or_else(|err| err.into_inner()).view();
+    let backends = engine.backend_handle();
     let models_dir = engine.paths.models_dir.clone();
     tauri::Builder::default()
         .manage(AppState {
             engine: Arc::new(EngineLock::new(engine)),
             control,
             capture,
+            capture_view,
+            backends,
             settings,
             cards,
             phase: Arc::new(RwLock::new(DictationPhase::Idle)),

@@ -141,6 +141,7 @@ struct Inner {
     dictation_live: bool,
     /// Model id requested while `dictation_live`. Applied on release.
     pending_model: Option<String>,
+    config_epoch: u64,
 }
 
 impl Inner {
@@ -230,6 +231,110 @@ pub struct BackendManager {
     final_gpu: AtomicBool,
 }
 
+/// Pins the adapter and path before dispatch, so a late download cannot enter
+/// the replacement runtime installed by recovery.
+pub struct LocalCaptureJob {
+    manager: Arc<BackendManager>,
+    asr: Arc<dyn AsrBackend>,
+    path: Option<Arc<Mutex<Option<PathBuf>>>>,
+    epoch: u64,
+}
+
+impl LocalCaptureJob {
+    pub fn finish_backend(&self) {
+        {
+            let mut guard = self.manager.lock();
+            if guard.config_epoch != self.epoch || !Arc::ptr_eq(&guard.asr, &self.asr) {
+                return;
+            }
+            guard.dictation_live = false;
+        }
+        self.clear_final_budget();
+        self.asr.set_session_live(false);
+    }
+
+    pub fn arm_final_budget(&self, budget: Duration) {
+        self.asr.arm_final_budget(budget);
+    }
+
+    pub fn clear_final_budget(&self) {
+        self.asr.clear_final_budget();
+    }
+
+    pub fn final_threads(&self) -> i32 {
+        self.asr.final_threads()
+    }
+
+    pub fn execute(
+        &self,
+        audio: &AudioChunk,
+        request: &smartvoice_asr::AsrRequest,
+        model_id: &str,
+        search: &ModelSearch,
+        on_download: &mut dyn FnMut(u64, Option<u64>),
+    ) -> Result<smartvoice_asr::Transcript, BackendError> {
+        {
+            let guard = self.manager.lock();
+            if guard.config_epoch != self.epoch || !Arc::ptr_eq(&guard.asr, &self.asr) {
+                return Err(AsrError::Inference("识别超时，请再试一次".into()).into());
+            }
+        }
+        if self.asr.resolves_models() {
+            let path = match ensure_model(model_id, search, |received, total| {
+                on_download(received, total);
+                let mut guard = self.manager.lock();
+                if guard.config_epoch == self.epoch && Arc::ptr_eq(&guard.asr, &self.asr) {
+                    guard.download_progress = total
+                        .filter(|total| *total > 0)
+                        .map(|total| (received as f32 / total as f32).clamp(0.0, 1.0));
+                    guard.asr_machine.transition(MachineInput::DownloadStarted);
+                }
+            }) {
+                Ok(path) => path,
+                Err(err) => return self.finish(Err(err.into()), search.candidates().len()),
+            };
+            if let Some(cell) = &self.path {
+                *cell.lock().unwrap_or_else(|err| err.into_inner()) = Some(path);
+            }
+        }
+        let result = block_on(
+            self.asr
+                .transcribe(AsrRequest::from_capture(audio, request)),
+        );
+        self.finish(result, search.candidates().len())
+    }
+
+    fn finish(
+        &self,
+        result: Result<AsrResult, BackendError>,
+        searched: usize,
+    ) -> Result<smartvoice_asr::Transcript, BackendError> {
+        {
+            let mut guard = self.manager.lock();
+            if guard.config_epoch != self.epoch || !Arc::ptr_eq(&guard.asr, &self.asr) {
+                return Err(AsrError::Inference("识别超时，请再试一次".into()).into());
+            }
+            if result.is_ok() {
+                guard.download_progress = None;
+                guard.asr_machine.observe_success();
+                guard.asr_error = None;
+            } else if let Err(err) = &result {
+                let info = match err {
+                    BackendError::Asr(asr) => info_for_asr(asr, searched),
+                    _ => describe(ErrorCode::Timeout, "", &err.to_string()),
+                };
+                guard.asr_machine.transition(MachineInput::RequestFailed {
+                    code: info.code,
+                    detail: info.detail.clone(),
+                });
+                guard.asr_error = Some(info);
+            }
+        }
+        self.manager.publish(Role::Asr, false);
+        result.map(to_transcript)
+    }
+}
+
 impl BackendManager {
     pub fn from_settings(
         asr_model: &str,
@@ -282,6 +387,7 @@ impl BackendManager {
                 llm_temperature: 0.2,
                 dictation_live: false,
                 pending_model: None,
+                config_epoch: 0,
             }),
             final_gpu: AtomicBool::new(true),
         }
@@ -333,6 +439,7 @@ impl BackendManager {
                 llm_temperature: 0.2,
                 dictation_live: false,
                 pending_model: None,
+                config_epoch: 0,
             }),
             final_gpu: AtomicBool::new(true),
         }
@@ -545,16 +652,23 @@ impl BackendManager {
                 return Err(err.into());
             }
         };
-        if let Some(cell) = self.lock().whisper_path.clone() {
-            let live = self.lock().dictation_live;
-            let mut slot = cell.lock().unwrap_or_else(|err| err.into_inner());
-            let frozen = live && slot.as_ref().is_some_and(|current| current != &path);
-            if !frozen {
-                *slot = Some(path.clone());
-            }
-        }
+        self.bind_whisper_path(&path);
         self.note_download_verified_if_downloading();
         Ok(path)
+    }
+
+    fn bind_whisper_path(&self, path: &Path) {
+        let (cell, live) = {
+            let guard = self.lock();
+            (guard.whisper_path.clone(), guard.dictation_live)
+        };
+        if let Some(cell) = cell {
+            let mut slot = cell.lock().unwrap_or_else(|err| err.into_inner());
+            let frozen = live && slot.as_ref().is_some_and(|current| current != path);
+            if !frozen {
+                *slot = Some(path.to_path_buf());
+            }
+        }
     }
 
     pub fn note_asr_success(&self) {
@@ -740,8 +854,51 @@ impl BackendManager {
     /// Replace a whisper context that is stuck inside `whisper_full`.
     /// The manager lock is not held across the swap.
     pub fn abandon_stuck_asr(&self) {
-        let asr = self.lock().asr.clone();
-        asr.abandon_stuck();
+        let asr = {
+            let mut guard = self.lock();
+            guard.config_epoch = guard.config_epoch.wrapping_add(1);
+            if guard.asr.resolves_models() {
+                let fresh = WhisperInProc::new(&guard.asr_model);
+                fresh.set_compute_gpu(self.final_gpu.load(Ordering::SeqCst));
+                let cell = fresh.path_cell();
+                if let Some(old) = &guard.whisper_path {
+                    *cell.lock().unwrap_or_else(|err| err.into_inner()) =
+                        old.lock().unwrap_or_else(|err| err.into_inner()).clone();
+                }
+                guard.whisper_path = Some(cell);
+                std::mem::replace(&mut guard.asr, Arc::new(fresh))
+            } else {
+                guard.asr.clone()
+            }
+        };
+        asr.retire();
+    }
+
+    pub fn local_capture_job(self: &Arc<Self>) -> Option<LocalCaptureJob> {
+        let guard = self.lock();
+        if guard.asr_kind.is_user_url() {
+            return None;
+        }
+        Some(LocalCaptureJob {
+            manager: Arc::clone(self),
+            asr: Arc::clone(&guard.asr),
+            path: guard.whisper_path.clone(),
+            epoch: guard.config_epoch,
+        })
+    }
+
+    pub fn capture_cleanup(self: &Arc<Self>) -> LocalCaptureJob {
+        let guard = self.lock();
+        LocalCaptureJob {
+            manager: Arc::clone(self),
+            asr: Arc::clone(&guard.asr),
+            path: guard.whisper_path.clone(),
+            epoch: guard.config_epoch,
+        }
+    }
+
+    pub fn config_epoch(&self) -> u64 {
+        self.lock().config_epoch
     }
 
     /// Final whisper context device. Does not hold the manager lock across unload.
@@ -1041,13 +1198,14 @@ impl BackendManager {
     pub fn wants_health_poll(&self) -> bool {
         let guard = self.lock();
         guard.asr_kind.is_user_url()
-            && matches!(
-                guard.asr_machine.state,
-                BackendState::Unavailable
-                    | BackendState::AwaitingFallbackConfirm
-                    | BackendState::DegradedLocal
-                    | BackendState::Loading
-            )
+            && (guard.pending.len() > 0
+                || matches!(
+                    guard.asr_machine.state,
+                    BackendState::Unavailable
+                        | BackendState::AwaitingFallbackConfirm
+                        | BackendState::DegradedLocal
+                        | BackendState::Loading
+                ))
     }
 
     pub fn apply_profile(
@@ -1095,6 +1253,7 @@ impl BackendManager {
         {
             let mut guard = self.lock();
             let kind_changed = guard.asr_kind != profile.asr_kind;
+            guard.config_epoch = guard.config_epoch.wrapping_add(1);
             guard.asr = fallback;
             guard.asr_kind = profile.asr_kind;
             guard.asr_model = if profile.asr_kind == BackendKind::WhisperInproc {
@@ -1177,31 +1336,71 @@ impl BackendManager {
                 recovered: Vec::new(),
             });
         }
-        self.refresh_local_flag(search);
-        if self.lock().asr_kind == BackendKind::CloudOpenai && !self.lock().allow_cloud_audio_upload
-        {
+        self.dictate_for(
+            self.config_epoch(),
+            audio,
+            legacy,
+            model_id,
+            search,
+            on_download,
+            history_id,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dictate_for(
+        &self,
+        epoch: u64,
+        audio: &AudioChunk,
+        legacy: &smartvoice_asr::AsrRequest,
+        _model_id: &str,
+        search: &ModelSearch,
+        _on_download: &mut dyn FnMut(u64, Option<u64>),
+        history_id: &str,
+    ) -> Result<DictateReport, BackendError> {
+        let (remote, cloud_blocked, mut cache) = {
+            let guard = self.lock();
+            if guard.config_epoch != epoch || !guard.asr_kind.is_user_url() {
+                return Err(AsrError::Inference("识别超时".into()).into());
+            }
+            (
+                guard.remote.clone(),
+                guard.asr_kind == BackendKind::CloudOpenai && !guard.allow_cloud_audio_upload,
+                guard.probe_cache.clone(),
+            )
+        };
+        self.refresh_local_flag_for(search, epoch);
+        if cloud_blocked {
             let info = describe(ErrorCode::CloudNotAllowed, "", "cloud upload is off");
-            return Ok(self.hold_audio(audio, history_id, info));
+            return self.hold_audio_for(epoch, audio, history_id, info);
         }
-        let client = match self.lock().remote.clone() {
+        let client = match remote {
             Some(client) => client,
             None => {
                 let info = describe(ErrorCode::NotConfigured, "", "remote client is missing");
-                return Ok(self.hold_audio(audio, history_id, info));
+                return self.hold_audio_for(epoch, audio, history_id, info);
             }
         };
-        let probe = {
+        let probe = cached_health(
+            &mut cache,
+            &client,
+            Instant::now(),
+            Duration::from_millis(800),
+            true,
+        );
+        {
             let mut guard = self.lock();
-            cached_health(
-                &mut guard.probe_cache,
-                &client,
-                Instant::now(),
-                Duration::from_millis(800),
-                true,
-            )
-        };
+            if guard.config_epoch != epoch {
+                return Err(AsrError::Inference("识别超时".into()).into());
+            }
+            guard.probe_cache = cache;
+        }
         if probe.ok && probe.state == BackendState::Ready {
-            let recovered = self.flush_remote(&client);
+            // Pending history belongs to the background poll, independent of
+            // whether this recording finishes or is abandoned by its watchdog.
+            if self.config_epoch() != epoch {
+                return Err(AsrError::Inference("识别超时".into()).into());
+            }
             match client.transcribe_pcm(
                 &audio.pcm,
                 audio.sample_rate_hz,
@@ -1210,27 +1409,36 @@ impl BackendManager {
                 &legacy.hotwords,
             ) {
                 Ok(text) => {
-                    self.note_asr_success();
+                    {
+                        let mut guard = self.lock();
+                        if guard.config_epoch != epoch {
+                            return Err(AsrError::Inference("识别超时".into()).into());
+                        }
+                        guard.asr_machine.observe_success();
+                        guard.asr_error = None;
+                    }
+                    self.publish(Role::Asr, false);
                     return Ok(DictateReport::Paste {
                         transcript: smartvoice_asr::Transcript {
                             text: text.text,
                             detected_language: text.language,
                             segments: Vec::new(),
                         },
-                        recovered,
+                        recovered: Vec::new(),
                     });
                 }
-                Err(err) => return Ok(self.hold_audio(audio, history_id, err.info)),
+                Err(err) => return self.hold_audio_for(epoch, audio, history_id, err.info),
             }
         }
         let info = probe.error.unwrap_or_else(|| {
+            let guard = self.lock();
             connect_info(
-                self.lock().asr_kind.display_name(),
-                &self.lock().asr_endpoint,
+                guard.asr_kind.display_name(),
+                &guard.asr_endpoint,
                 "health check failed",
             )
         });
-        Ok(self.hold_audio(audio, history_id, info))
+        self.hold_audio_for(epoch, audio, history_id, info)
     }
 
     pub fn test_connection(
@@ -1331,15 +1539,19 @@ impl BackendManager {
             .filter(|key| !key.is_empty())
             .map(str::to_string)
             .or_else(|| self.lock().llm_api_key.clone());
+        let (timeout, temperature) = {
+            let guard = self.lock();
+            (guard.llm_timeout, guard.llm_temperature)
+        };
         match OpenAiCompatClient::new(ClientConfig {
             endpoint: endpoint.to_string(),
             model: model.to_string(),
             api_key: key,
-            timeout: self.lock().llm_timeout,
-            temperature: self.lock().llm_temperature,
+            timeout,
+            temperature,
             name: "润色".into(),
         }) {
-            Ok(client) => client.test_llm(self.lock().llm_timeout.max(Duration::from_secs(2))),
+            Ok(client) => client.test_llm(timeout.max(Duration::from_secs(2))),
             Err(info) => failed_report(info),
         }
     }
@@ -1396,27 +1608,34 @@ impl BackendManager {
             return Vec::new();
         }
         self.refresh_local_flag(search);
-        let Some(client) = self.lock().remote.clone() else {
-            return Vec::new();
+        let (client, epoch) = {
+            let guard = self.lock();
+            let Some(client) = guard.remote.clone() else {
+                return Vec::new();
+            };
+            (client, guard.config_epoch)
         };
         let probe = client.health_timeout(Duration::from_millis(800));
-        if probe.ok && probe.state == BackendState::Ready {
-            {
-                let mut guard = self.lock();
+        let ready = probe.ok && probe.state == BackendState::Ready;
+        {
+            let mut guard = self.lock();
+            if guard.config_epoch != epoch {
+                return Vec::new();
+            }
+            if ready {
                 guard.probe_cache.put(Instant::now(), probe);
                 guard.asr_machine.transition(MachineInput::PrimaryRecovered);
                 guard.asr_error = None;
+            } else if let Some(info) = probe.error {
+                guard
+                    .asr_machine
+                    .transition(MachineInput::HealthCheckFailed);
+                guard.asr_error = Some(info);
             }
-            self.publish(Role::Asr, false);
-            return self.flush_remote(&client);
         }
-        if let Some(info) = probe.error {
-            self.apply(
-                Role::Asr,
-                MachineInput::HealthCheckFailed,
-                Some(info),
-                false,
-            );
+        self.publish(Role::Asr, false);
+        if ready {
+            return self.flush_remote_for(&client, epoch);
         }
         Vec::new()
     }
@@ -1435,9 +1654,10 @@ impl BackendManager {
             return;
         }
         let info = probe.error.unwrap_or_else(|| {
+            let guard = self.lock();
             connect_info(
-                self.lock().asr_kind.display_name(),
-                &self.lock().asr_endpoint,
+                guard.asr_kind.display_name(),
+                &guard.asr_endpoint,
                 "health check failed",
             )
         });
@@ -1453,19 +1673,38 @@ impl BackendManager {
     }
 
     fn refresh_local_flag(&self, search: &ModelSearch) {
-        let model = self.lock().fallback_model.clone();
-        let present = ggml_present(&model, search) || !self.lock().asr.resolves_models();
-        self.lock().asr_machine.local_whisper_available = present;
+        self.refresh_local_flag_for(search, self.config_epoch());
     }
 
-    fn hold_audio(
+    fn refresh_local_flag_for(&self, search: &ModelSearch, epoch: u64) {
+        let (model, resolves_models) = {
+            let guard = self.lock();
+            if guard.config_epoch != epoch {
+                return;
+            }
+            (guard.fallback_model.clone(), guard.asr.resolves_models())
+        };
+        let present = ggml_present(&model, search) || !resolves_models;
+        let mut guard = self.lock();
+        if guard.config_epoch == epoch {
+            guard.asr_machine.local_whisper_available = present;
+        }
+    }
+
+    fn hold_audio_for(
         &self,
+        epoch: u64,
         audio: &AudioChunk,
         history_id: &str,
         info: BackendErrorInfo,
-    ) -> DictateReport {
+    ) -> Result<DictateReport, BackendError> {
+        let fallback;
         let outcome = {
             let mut guard = self.lock();
+            if guard.config_epoch != epoch {
+                return Err(AsrError::Inference("识别超时".into()).into());
+            }
+            fallback = guard.asr.clone();
             let inner = &mut *guard;
             let outcome = note_unreachable(
                 &mut inner.asr_machine,
@@ -1487,27 +1726,41 @@ impl BackendManager {
         };
         self.publish(Role::Asr, false);
         if outcome.state == BackendState::DegradedLocal {
-            if let Ok(transcript) = self.transcribe_local(audio) {
+            let request = smartvoice_asr::AsrRequest {
+                language_hint: Some("zh".into()),
+                ..Default::default()
+            };
+            if let Ok(transcript) =
+                block_on(fallback.transcribe(AsrRequest::from_capture(audio, &request)))
+                    .map(to_transcript)
+            {
                 let path = outcome.push.item.path.clone();
-                self.lock().pending.take_history(history_id);
-                return DictateReport::Saved {
+                let model = {
+                    let mut guard = self.lock();
+                    if guard.config_epoch != epoch {
+                        return Err(AsrError::Inference("识别超时".into()).into());
+                    }
+                    guard.pending.take_history(history_id);
+                    guard.fallback_model.clone()
+                };
+                return Ok(DictateReport::Saved {
                     transcript: transcript.text.clone(),
                     refined: transcript.text,
                     audio_path: Some(path),
-                    model: self.lock().fallback_model.clone(),
+                    model,
                     notice: format!("已改用本地 whisper。{}", outcome.notice),
                     dropped_history_ids: outcome.push.dropped_history_ids,
-                };
+                });
             }
         }
-        DictateReport::Saved {
+        Ok(DictateReport::Saved {
             transcript: String::new(),
             refined: outcome.notice.clone(),
             audio_path: Some(outcome.push.item.path),
             model: "pending".into(),
             notice: outcome.notice,
             dropped_history_ids: outcome.push.dropped_history_ids,
-        }
+        })
     }
 
     fn transcribe_local(
@@ -1560,10 +1813,20 @@ impl BackendManager {
         Ok(recovered)
     }
 
-    fn flush_remote(&self, client: &OpenAiCompatClient) -> Vec<RecoveredAudio> {
-        let items = self.lock().pending.drain();
+    fn flush_remote_for(&self, client: &OpenAiCompatClient, epoch: u64) -> Vec<RecoveredAudio> {
+        let items = {
+            let mut guard = self.lock();
+            if guard.config_epoch != epoch {
+                return Vec::new();
+            }
+            guard.pending.drain()
+        };
         let mut recovered = Vec::new();
         for item in items {
+            if self.lock().config_epoch != epoch {
+                self.lock().pending.requeue(item);
+                continue;
+            }
             let Ok(audio) = smartvoice_audio::load_wav(&item.path) else {
                 self.lock().pending.requeue(item);
                 continue;
@@ -1624,6 +1887,116 @@ mod tests {
     use async_trait::async_trait;
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
     use std::sync::mpsc;
+
+    #[test]
+    fn bind_whisper_path_returns_without_relocking_manager() {
+        let manager = Arc::new(BackendManager::from_settings("whisper-base", false, "", ""));
+        let worker = Arc::clone(&manager);
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            worker.bind_whisper_path(Path::new("first.bin"));
+            tx.send(worker.statuses(None)).ok();
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_millis(500)).is_ok(),
+            "model binding blocked the manager"
+        );
+        let cell = manager.lock().whisper_path.clone().unwrap();
+        manager.set_dictation_live(true);
+        manager.bind_whisper_path(Path::new("first.bin"));
+        manager.bind_whisper_path(Path::new("second.bin"));
+        assert_eq!(
+            cell.lock().unwrap().as_deref(),
+            Some(Path::new("first.bin"))
+        );
+        manager.set_dictation_live(false);
+        manager.bind_whisper_path(Path::new("second.bin"));
+        assert_eq!(
+            cell.lock().unwrap().as_deref(),
+            Some(Path::new("second.bin"))
+        );
+    }
+
+    #[test]
+    fn abandoned_job_cannot_select_the_replacement_adapter() {
+        let manager = Arc::new(BackendManager::from_settings("whisper-base", false, "", ""));
+        let old_job = manager.local_capture_job().unwrap();
+        manager.abandon_stuck_asr();
+        let new_job = manager.local_capture_job().unwrap();
+        assert!(!Arc::ptr_eq(&old_job.asr, &new_job.asr));
+        let result = old_job.execute(
+            &AudioChunk {
+                sample_rate_hz: 16_000,
+                channels: 1,
+                pcm: vec![0; 160],
+            },
+            &smartvoice_asr::AsrRequest::default(),
+            "missing-model",
+            &empty_search(&std::env::temp_dir().join("smartvoice-abandoned-job")),
+            &mut |_, _| panic!("an abandoned job must not download"),
+        );
+        assert!(result.unwrap_err().to_string().contains("识别超时"));
+        assert!(Arc::ptr_eq(&manager.lock().asr, &new_job.asr));
+        assert!(new_job.path.unwrap().lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn expired_cleanup_cannot_end_a_new_session_on_the_same_adapter() {
+        let manager = Arc::new(BackendManager::from_parts(
+            Arc::new(MockAsr::new("unused")),
+            Arc::new(MockLlm::new()),
+            BackendConfig::default(),
+        ));
+        let old = manager.capture_cleanup();
+        manager.abandon_stuck_asr();
+        manager.set_dictation_live(true);
+        old.finish_backend();
+        assert!(manager.lock().dictation_live);
+        assert!(old
+            .execute(
+                &audio(),
+                &legacy(),
+                "whisper-base",
+                &empty_search(&scratch()),
+                &mut |_, _| {}
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn remote_job_cannot_enter_a_local_backend() {
+        let manager = BackendManager::from_parts(
+            Arc::new(MockAsr::new("new session")),
+            Arc::new(MockLlm::new()),
+            BackendConfig::default(),
+        );
+        assert!(manager
+            .dictate_for(
+                manager.config_epoch(),
+                &audio(),
+                &legacy(),
+                "whisper-base",
+                &empty_search(&scratch()),
+                &mut |_, _| {},
+                "old"
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn ready_remote_with_pending_audio_still_requests_background_recovery() {
+        let manager = BackendManager::from_settings("whisper-base", false, "", "");
+        let root = scratch();
+        {
+            let mut guard = manager.lock();
+            guard.asr_kind = BackendKind::LanServer;
+            guard.asr_machine.enter_ready();
+            guard.pending = PendingQueue::new(&root, 20);
+            guard.pending.push(&audio(), "history", ErrorCode::Timeout);
+        }
+        assert!(manager.wants_health_poll());
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     struct MockAsr {
         id: crate::types::BackendId,

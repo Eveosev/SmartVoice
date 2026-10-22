@@ -77,6 +77,7 @@ pub struct WhisperInProc {
     /// Default true until settings apply the catalog table.
     final_gpu: AtomicBool,
     draft_gpu: AtomicBool,
+    retired: AtomicBool,
 }
 
 /// Contexts abandoned mid-`whisper_full`. Never dropped: `whisper_free` during
@@ -103,6 +104,7 @@ impl WhisperInProc {
             draft: Mutex::new(None),
             final_gpu: AtomicBool::new(true),
             draft_gpu: AtomicBool::new(true),
+            retired: AtomicBool::new(false),
         }
     }
 
@@ -218,6 +220,9 @@ impl AsrBackend for WhisperInProc {
     }
 
     async fn transcribe(&self, req: AsrRequest) -> Result<AsrResult, BackendError> {
+        if self.retired.load(Ordering::SeqCst) {
+            return Err(AsrError::Inference("识别超时，请再试一次".into()).into());
+        }
         let Some(path) = self.path_snapshot() else {
             return Err(AsrError::ModelMissing(self.model_id.clone()).into());
         };
@@ -290,6 +295,23 @@ impl AsrBackend for WhisperInProc {
 
     fn clear_final_budget(&self) {
         self.runtime().clear_cancel();
+    }
+
+    fn retire(&self) {
+        self.retired.store(true, Ordering::SeqCst);
+        let runtime = self.runtime();
+        runtime.request_cancel();
+        park_abandoned(runtime);
+        if let Some((_, draft)) = self
+            .draft
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .take()
+        {
+            draft.request_cancel();
+            park_abandoned(draft);
+        }
+        smartvoice_asr::abandon_gpu_permit();
     }
 
     fn final_threads(&self) -> i32 {

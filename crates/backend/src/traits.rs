@@ -91,6 +91,10 @@ pub trait AsrBackend: Send + Sync {
     /// the GPU permit so the next press does not wait on it. The stuck call is
     /// left running; its context is not freed.
     fn abandon_stuck(&self) {}
+    /// Retire a captured adapter after the manager has installed its replacement.
+    fn retire(&self) {
+        self.abandon_stuck();
+    }
     /// Final-pass context. `false` stays on CPU and does not take the GPU permit.
     fn set_compute_gpu(&self, gpu: bool) {
         let _ = gpu;
