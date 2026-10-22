@@ -234,14 +234,16 @@ struct FrameMark {
 /// Energy alone treats a cough as speech: a cough is loud, but it is a short
 /// broadband transient. A frame counts only when it is also tonal (low spectral
 /// flatness) and its zero-crossing rate sits in the voiced range. `saw_speech`
-/// becomes true once those frames accumulate to `min_speech_ms` (default 280).
+/// becomes true only when one continuous run of those frames reaches
+/// `min_speech_ms` (default 280). A gap resets the run. Adding the pieces of a
+/// cough together is not speech.
 ///
 /// The floor is the low percentile of frame RMS over the take, skipping the
 /// first 100 ms. Digital silence (-100 dBFS) is not a floor; the fallback is
 /// -55. A stationary hum therefore sits on its own level and does not count.
 /// A tone that starts after real silence still clears -55. [`EnergyGate::reevaluate`]
-/// recounts `voiced_ms` against the settled floor so frames scored against the
-/// temporary -55 default are dropped when they were the room all along.
+/// recounts the longest run against the settled floor so frames scored against
+/// the temporary -55 default are dropped when they were the room all along.
 #[derive(Debug, Clone)]
 pub struct EnergyGate {
     margin_db: f32,
@@ -253,7 +255,11 @@ pub struct EnergyGate {
     ambient_floor: Option<f32>,
     floor_traced: bool,
     speech_run_ms: u32,
+    /// Longest continuous speech-like run. A pause resets [`Self::speech_run_ms`]
+    /// but this peak is what `saw_speech` uses.
+    peak_run_ms: u32,
     /// Speech-like frames over the whole take. A pause does not reset this.
+    /// Totals are logged only; they do not open the final pass.
     voiced_ms: u32,
     silence_run_ms: u32,
     in_speech: bool,
@@ -286,6 +292,7 @@ impl EnergyGate {
             ambient_floor: None,
             floor_traced: false,
             speech_run_ms: 0,
+            peak_run_ms: 0,
             voiced_ms: 0,
             silence_run_ms: 0,
             in_speech: false,
@@ -306,6 +313,11 @@ impl EnergyGate {
         self.voiced_ms
     }
 
+    /// Longest continuous voiced run, in milliseconds.
+    pub fn peak_run_ms(&self) -> u32 {
+        self.peak_run_ms
+    }
+
     /// Floor in dBFS. -55 until the session percentile has settled, and never -100.
     pub fn noise_floor_db(&self) -> f32 {
         self.noise_floor()
@@ -318,6 +330,7 @@ impl EnergyGate {
         self.ambient_floor = Some(floor);
         let mut voiced = 0u32;
         let mut run = 0u32;
+        let mut peak = 0u32;
         for frame in &self.frames {
             if frame.skipped {
                 continue;
@@ -325,17 +338,20 @@ impl EnergyGate {
             if frame.db > floor + self.margin_db && frame.speech_like {
                 voiced = voiced.saturating_add(frame.frame_ms);
                 run = run.saturating_add(frame.frame_ms);
+                if run > peak {
+                    peak = run;
+                }
             } else {
                 run = 0;
             }
         }
         self.voiced_ms = voiced;
         self.speech_run_ms = run;
-        self.ever_speech = voiced >= self.min_speech_ms;
+        self.peak_run_ms = peak;
+        self.ever_speech = peak >= self.min_speech_ms;
         self.in_speech = run >= self.min_speech_ms;
         trace_gate(&format!(
-            "floor_db={floor:.1} voiced_ms={} reevaluate=1",
-            self.voiced_ms
+            "floor_db={floor:.1} voiced_ms={voiced} run_ms={peak} reevaluate=1"
         ));
     }
 }
@@ -370,14 +386,20 @@ impl VoiceDetector for EnergyGate {
         let voiced = energy && speech_like;
         if voiced {
             self.voiced_ms = self.voiced_ms.saturating_add(frame_ms);
-            if self.voiced_ms >= self.min_speech_ms && !self.ever_speech {
-                self.ever_speech = true;
-                trace_gate(&format!("saw_speech voiced_ms={}", self.voiced_ms));
-            }
             self.silence_run_ms = 0;
             self.ended_short = false;
             self.ended_long = false;
             self.speech_run_ms = self.speech_run_ms.saturating_add(frame_ms);
+            if self.speech_run_ms > self.peak_run_ms {
+                self.peak_run_ms = self.speech_run_ms;
+            }
+            if !self.ever_speech && self.peak_run_ms >= self.min_speech_ms {
+                self.ever_speech = true;
+                trace_gate(&format!(
+                    "saw_speech run_ms={} voiced_ms={}",
+                    self.peak_run_ms, self.voiced_ms
+                ));
+            }
             if !self.in_speech && self.speech_run_ms >= self.min_speech_ms {
                 self.in_speech = true;
                 self.ever_speech = true;
@@ -786,7 +808,7 @@ mod tests {
     }
 
     #[test]
-    fn voiced_frames_accumulate_across_a_gap() {
+    fn a_gap_resets_the_voiced_run() {
         let mut gate = EnergyGate::default();
         // The first 200 ms is the room. The tone has to rise above that floor.
         let mut lead = noise(3_200, 0.002, 5);
@@ -796,8 +818,8 @@ mod tests {
         }
         assert!(
             !gate.saw_speech(),
-            "200ms of tone is under 280ms, voiced_ms={}",
-            gate.voiced_ms()
+            "200ms of tone is under 280ms, run_ms={}",
+            gate.peak_run_ms()
         );
         for frame in frames(&vec![0i16; 1_600], 0) {
             let _ = gate.push(&frame);
@@ -805,11 +827,53 @@ mod tests {
         for frame in frames(&sine(2_080, 0.35, 180.0), 0) {
             let _ = gate.push(&frame);
         }
+        gate.reevaluate();
         assert!(
-            gate.saw_speech(),
-            "200ms + 130ms of tone should pass 280ms, voiced_ms={}",
+            gate.voiced_ms() >= 280,
+            "the pieces still add up, voiced_ms={}",
             gate.voiced_ms()
         );
+        assert!(
+            !gate.saw_speech(),
+            "200ms + 130ms split by silence is not one run, run_ms={}",
+            gate.peak_run_ms()
+        );
+        assert!(gate.peak_run_ms() < 280, "run_ms={}", gate.peak_run_ms());
+    }
+
+    #[test]
+    fn a_continuous_voiced_run_is_speech() {
+        let mut gate = EnergyGate::default();
+        let mut lead = noise(3_200, 0.002, 5);
+        lead.extend(sine(6_400, 0.35, 180.0));
+        for frame in frames(&lead, 0) {
+            let _ = gate.push(&frame);
+        }
+        gate.reevaluate();
+        assert!(
+            gate.saw_speech(),
+            "400ms of tone is one run, run_ms={}",
+            gate.peak_run_ms()
+        );
+        assert!(gate.peak_run_ms() >= 280, "run_ms={}", gate.peak_run_ms());
+    }
+
+    #[test]
+    fn a_short_tonal_burst_is_not_speech() {
+        let mut gate = EnergyGate::default();
+        let mut lead = noise(3_200, 0.002, 5);
+        lead.extend(sine(2_560, 0.35, 180.0));
+        for frame in frames(&lead, 0) {
+            let _ = gate.push(&frame);
+        }
+        gate.reevaluate();
+        assert!(
+            !gate.saw_speech(),
+            "160ms of tone is a cough-length burst, run_ms={} voiced_ms={}",
+            gate.peak_run_ms(),
+            gate.voiced_ms()
+        );
+        assert!(gate.peak_run_ms() < 280, "run_ms={}", gate.peak_run_ms());
     }
 
     #[test]

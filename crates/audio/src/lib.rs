@@ -227,6 +227,8 @@ pub struct SpeechSnapshot {
     pub saw_speech: bool,
     /// Frames that passed the tonal / zero-crossing check, accumulated.
     pub voiced_ms: u32,
+    /// Longest continuous voiced run. This, not `voiced_ms`, decides speech.
+    pub peak_run_ms: u32,
     /// Session floor in dBFS, rounded. -55 for digital silence, never -100.
     pub noise_floor_db: i32,
 }
@@ -324,6 +326,7 @@ impl AudioCapture {
                 duration_ms: 0,
                 saw_speech: false,
                 voiced_ms: 0,
+                peak_run_ms: 0,
                 noise_floor_db: -55,
             };
         };
@@ -333,6 +336,7 @@ impl AudioCapture {
             duration_ms: pipe.ring.len_ms(),
             saw_speech: pipe.gate.saw_speech(),
             voiced_ms: pipe.gate.voiced_ms(),
+            peak_run_ms: pipe.gate.peak_run_ms(),
             noise_floor_db: pipe.gate.noise_floor_db().round() as i32,
         }
     }

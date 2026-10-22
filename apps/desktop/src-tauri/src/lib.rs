@@ -260,8 +260,25 @@ fn spawn_final_watch(app: &AppHandle) -> Arc<AtomicBool> {
             if finished_flag.swap(true, Ordering::SeqCst) {
                 return;
             }
-            if let Ok(engine) = watch_app.state::<AppState>().engine.try_lock() {
-                engine.request_asr_cancel();
+            // The engine lock is not held across whisper_full. Retry briefly in
+            // case release is still classifying the take, then reset everything
+            // the stuck call was sitting on: phase, permit, and a fresh runtime.
+            let state = watch_app.state::<AppState>();
+            let mut abandoned = false;
+            for _ in 0..40 {
+                if let Ok(mut engine) = state.engine.try_lock() {
+                    engine.abandon_stuck_final();
+                    abandoned = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            if !abandoned {
+                let t = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|elapsed| elapsed.as_millis())
+                    .unwrap_or(0);
+                eprintln!("smartvoice: t={t} step=final-abandon engine-lock-busy");
             }
             emit_state(
                 &watch_app,
@@ -418,6 +435,7 @@ fn finish_locked(app: &AppHandle) -> Result<DictationOutcome, String> {
             Err(err) => fail_idle(app, hotkey_ok, &finished, err.to_string()),
         };
     }
+    let epoch = engine.begin_final();
     engine.arm_final_budget();
     drop(engine);
     let app_clone = app.clone();
@@ -437,10 +455,31 @@ fn finish_locked(app: &AppHandle) -> Result<DictationOutcome, String> {
         Ok(engine) => engine,
         Err(err) => return fail_idle(app, hotkey_ok, &finished, err.to_string()),
     };
+    if finished.swap(true, Ordering::SeqCst) {
+        drop(engine);
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis())
+            .unwrap_or(0);
+        eprintln!("smartvoice: t={t} step=final-late-return epoch={epoch} ignored=1");
+        return Ok(DictationOutcome {
+            record: HistoryRecord {
+                id: String::new(),
+                mode: "voice_transcript".into(),
+                transcript: String::new(),
+                refined_text: String::new(),
+                duration_ms: 0,
+                audio_path: None,
+                model: None,
+                created_at: 0,
+            },
+            injected: false,
+            notice: Some(RECOGNITION_TIMEOUT_NOTICE.to_string()),
+        });
+    }
     engine.clear_final_budget();
-    let result = engine.finish_job(job, run);
+    let result = engine.finish_job_epoch(epoch, job, run);
     drop(engine);
-    finished.store(true, Ordering::SeqCst);
     match result {
         Ok(out) => Ok(publish_outcome(app, out, hotkey_ok)),
         Err(err) => fail_idle(app, hotkey_ok, &finished, err.to_string()),

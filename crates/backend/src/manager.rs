@@ -732,6 +732,13 @@ impl BackendManager {
         asr.cancel_inference();
     }
 
+    /// Replace a whisper context that is stuck inside `whisper_full`.
+    /// The manager lock is not held across the swap.
+    pub fn abandon_stuck_asr(&self) {
+        let asr = self.lock().asr.clone();
+        asr.abandon_stuck();
+    }
+
     pub fn arm_final_budget(&self, budget: std::time::Duration) {
         let asr = self.lock().asr.clone();
         asr.arm_final_budget(budget);

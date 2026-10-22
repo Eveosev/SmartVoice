@@ -177,32 +177,117 @@ struct States {
 /// One Metal device is shared by every whisper context in the process.
 /// `whisper_full` and `whisper_free` both touch it. Overlapping those is the
 /// hang: the final's graph never returns, so the abort flag is never polled.
-fn gpu_permit() -> std::sync::MutexGuard<'static, ()> {
-    gpu_lock().lock().unwrap_or_else(|err| err.into_inner())
+///
+/// The holder is a generation, not a `Mutex`: a stuck graph cannot be unlocked
+/// from the watchdog thread. [`abandon_gpu_permit`] clears the holder so the
+/// next pass does not wait. The stuck thread keeps running; its guard's `Drop`
+/// only clears the holder when the generation still matches.
+static GPU_HOLDER: AtomicU64 = AtomicU64::new(0);
+static GPU_NEXT: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug)]
+struct GpuGuard {
+    generation: u64,
+    acquired: Instant,
 }
 
-fn gpu_lock() -> &'static Mutex<()> {
-    static GPU: Mutex<()> = Mutex::new(());
-    &GPU
+impl Drop for GpuGuard {
+    fn drop(&mut self) {
+        let released = GPU_HOLDER
+            .compare_exchange(self.generation, 0, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok();
+        let held_ms = u64::try_from(self.acquired.elapsed().as_millis()).unwrap_or(u64::MAX);
+        gpu_trace(&format!(
+            "step=gpu-release gen={} held_ms={held_ms} owner={}",
+            self.generation,
+            u8::from(released)
+        ));
+    }
+}
+
+fn next_gpu_generation() -> u64 {
+    loop {
+        let generation = GPU_NEXT.fetch_add(1, Ordering::SeqCst);
+        if generation != 0 {
+            return generation;
+        }
+    }
+}
+
+fn gpu_permit() -> GpuGuard {
+    match acquire_gpu(None) {
+        Ok(guard) => guard,
+        Err(_) => unreachable!("blocking gpu permit has no deadline"),
+    }
 }
 
 /// Wait for [`gpu_permit`], but return `识别超时` when the caller's deadline
 /// (or cancel flag) trips first. Metal does not poll the abort callback inside
 /// a command buffer; this wait is the part that can still return.
-fn gpu_permit_for(gate: &CancelGate) -> Result<std::sync::MutexGuard<'static, ()>, AsrError> {
+fn gpu_permit_for(gate: &CancelGate) -> Result<GpuGuard, AsrError> {
+    acquire_gpu(Some(gate))
+}
+
+fn acquire_gpu(gate: Option<&CancelGate>) -> Result<GpuGuard, AsrError> {
     let started = Instant::now();
+    let mut logged_wait = false;
+    let generation = next_gpu_generation();
     loop {
-        match gpu_lock().try_lock() {
-            Ok(guard) => return Ok(guard),
-            Err(TryLockError::Poisoned(err)) => return Ok(err.into_inner()),
-            Err(TryLockError::WouldBlock) => {
-                if gate.should_abort() || started.elapsed() >= Duration::from_secs(20) {
-                    return Err(AsrError::Inference("识别超时".into()));
+        match GPU_HOLDER.compare_exchange(0, generation, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => {
+                gpu_trace(&format!("step=gpu-acquired gen={generation}"));
+                return Ok(GpuGuard {
+                    generation,
+                    acquired: Instant::now(),
+                });
+            }
+            Err(holder) => {
+                if !logged_wait {
+                    logged_wait = true;
+                    gpu_trace(&format!("step=gpu-wait gen={generation} holder={holder}"));
+                }
+                if let Some(gate) = gate {
+                    if gate.should_abort() || started.elapsed() >= Duration::from_secs(20) {
+                        return Err(AsrError::Inference("识别超时".into()));
+                    }
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
     }
+}
+
+/// Let the next pass take the GPU even if a Metal graph never returns.
+/// The stuck call keeps running. Its guard will not clear a newer holder.
+pub fn abandon_gpu_permit() {
+    let holder = GPU_HOLDER.swap(0, Ordering::SeqCst);
+    eprintln!(
+        "smartvoice: t={} step=gpu-abandon holder={holder}",
+        unix_ms()
+    );
+}
+
+fn gpu_trace(msg: &str) {
+    if !gpu_log_enabled() {
+        return;
+    }
+    eprintln!("smartvoice: t={} {msg}", unix_ms());
+}
+
+fn gpu_log_enabled() -> bool {
+    if std::env::var("SMARTVOICE_STREAM_LOG").ok().as_deref() == Some("1") {
+        return true;
+    }
+    std::env::var("RUST_LOG").ok().is_some_and(|raw| {
+        raw.split(',').any(|part| {
+            let level = part
+                .rsplit_once('=')
+                .map(|(_, level)| level)
+                .unwrap_or(part)
+                .trim();
+            level.eq_ignore_ascii_case("debug") || level.eq_ignore_ascii_case("trace")
+        })
+    })
 }
 
 impl Drop for States {
@@ -538,7 +623,18 @@ fn decode(
         .map_err(|err| AsrError::Inference(err.to_string()))?;
     let gate_ref = unsafe { &*gate };
     let _gpu = gpu_permit_for(gate_ref)?;
+    let samples = float.len();
+    gpu_trace(&format!(
+        "step=whisper-full-start draft={} samples={samples}",
+        u8::from(draft)
+    ));
+    let full_started = Instant::now();
     let full_result = state.full(params, &float);
+    let full_ms = u64::try_from(full_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    gpu_trace(&format!(
+        "step=whisper-full-end draft={} elapsed_ms={full_ms}",
+        u8::from(draft)
+    ));
     drop(_gpu);
     // The callback is not polled inside a Metal command buffer. When the
     // graph does return, the clock is the deadline even if the flag was never set.
@@ -760,8 +856,14 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    fn serialize_gpu_tests() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
     #[test]
     fn gpu_permit_is_exclusive_across_contexts() {
+        let _serial = serialize_gpu_tests();
         let entered = std::sync::Arc::new(AtomicBool::new(false));
         let flag = std::sync::Arc::clone(&entered);
         let _hold = gpu_permit();
@@ -781,6 +883,7 @@ mod tests {
 
     #[test]
     fn waiting_for_the_gpu_permit_honors_the_deadline() {
+        let _serial = serialize_gpu_tests();
         let backend = WhisperCppBackend::unconfigured();
         // Arm after this thread owns the permit. Arming first would let a
         // neighbour test's 80 ms hold burn the budget before we start waiting.
@@ -801,5 +904,51 @@ mod tests {
             elapsed >= Duration::from_millis(40),
             "returned before the deadline, elapsed={elapsed:?}"
         );
+    }
+
+    #[test]
+    fn abandoning_the_gpu_permit_unblocks_the_next_acquire() {
+        let _serial = serialize_gpu_tests();
+        let hold = gpu_permit();
+        let entered = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&entered);
+        let worker = std::thread::spawn(move || {
+            let permit = gpu_permit();
+            flag.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(40));
+            permit
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(
+            !entered.load(Ordering::SeqCst),
+            "the next acquire ran while the first guard still owned the gpu"
+        );
+        let started = Instant::now();
+        abandon_gpu_permit();
+        let next = worker.join().expect("gpu waiter");
+        assert!(
+            entered.load(Ordering::SeqCst),
+            "abandon did not let the next acquire in"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "the next acquire waited on the stuck holder, elapsed={:?}",
+            started.elapsed()
+        );
+        let blocked = std::sync::Arc::new(AtomicBool::new(false));
+        let blocked_flag = std::sync::Arc::clone(&blocked);
+        let waiter = std::thread::spawn(move || {
+            let _permit = gpu_permit();
+            blocked_flag.store(true, Ordering::SeqCst);
+        });
+        std::thread::sleep(Duration::from_millis(40));
+        drop(hold);
+        assert!(
+            !blocked.load(Ordering::SeqCst),
+            "the abandoned guard's drop cleared the newer holder"
+        );
+        drop(next);
+        waiter.join().expect("third acquire");
+        assert!(blocked.load(Ordering::SeqCst));
     }
 }

@@ -87,6 +87,10 @@ pub trait AsrBackend: Send + Sync {
     fn preload_draft(&self, path: &std::path::Path) {
         let _ = path;
     }
+    /// The in-flight decode never returned. Install a fresh context and release
+    /// the GPU permit so the next press does not wait on it. The stuck call is
+    /// left running; its context is not freed.
+    fn abandon_stuck(&self) {}
     /// The draft loads its own whisper context and keeps it for the process
     /// lifetime. `share_resident` is ignored: the final pass must not wait on
     /// the draft's context, and release must not free it.

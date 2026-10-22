@@ -45,6 +45,8 @@ const HALLUCINATION_PHRASES: &[&str] = &[
     "请不吝点赞订阅",
     "字幕",
     "咳嗽",
+    "咳咳",
+    "咳",
     "音乐",
     "掌声",
     "空白",
@@ -80,6 +82,19 @@ pub fn is_hallucination_phrase(text: &str) -> bool {
         .filter(|part| !part.is_empty())
         .collect();
     parts.len() > 1 && parts.iter().copied().all(phrase_is_hallucination)
+}
+
+/// Final-pass text that must not be pasted or stored.
+///
+/// Empty, a known hallucination (including 咳 / 咳咳), or a single peeled
+/// character. Live previews stay on [`is_hallucination_phrase`]: a partial
+/// 「好」 must not throw away a real take.
+pub fn is_no_speech_final(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || is_hallucination_phrase(trimmed) {
+        return true;
+    }
+    peel_hallucination(trimmed).chars().count() <= 1
 }
 
 fn is_credit_line(text: &str) -> bool {
@@ -312,6 +327,9 @@ mod tests {
         assert!(is_hallucination_phrase("  谢谢观看。 "));
         assert!(is_hallucination_phrase("(咳嗽)"));
         assert!(is_hallucination_phrase("（咳嗽）"));
+        assert!(is_hallucination_phrase("咳"));
+        assert!(is_hallucination_phrase("咳咳"));
+        assert!(is_hallucination_phrase("咳。"));
         assert!(is_hallucination_phrase("[Music]"));
         assert!(is_hallucination_phrase("谢谢观看，咳嗽"));
         assert!(is_hallucination_phrase("(字幕:J Chong)"));
@@ -325,6 +343,13 @@ mod tests {
         assert!(!is_hallucination_phrase("明天开会"));
         assert!(!is_hallucination_phrase("谢谢观看，明天开会"));
         assert!(!is_hallucination_phrase("这个字幕有问题"));
+        assert!(is_no_speech_final(""));
+        assert!(is_no_speech_final("咳"));
+        assert!(is_no_speech_final("啊"));
+        assert!(is_no_speech_final("(字幕:J Chong)"));
+        assert!(!is_no_speech_final("你好"));
+        assert!(!is_no_speech_final("这个字幕有问题"));
+        assert!(!is_hallucination_phrase("啊"));
     }
 
     #[test]
