@@ -439,9 +439,7 @@ impl Engine {
                 if already || phase == OmniPhase::Stopped {
                     self.launch_omni(id)?;
                 } else if phase == OmniPhase::Failed {
-                    return Err(CoreError::Message(
-                        self.backends.omni_snapshot().message_zh,
-                    ));
+                    return Err(CoreError::Message(self.backends.omni_snapshot().message_zh));
                 }
             }
             "asr" => {
@@ -510,9 +508,7 @@ impl Engine {
                 if already || phase == OmniPhase::Stopped {
                     self.launch_omni(id)?;
                 } else if phase == OmniPhase::Failed {
-                    return Err(CoreError::Message(
-                        self.backends.omni_snapshot().message_zh,
-                    ));
+                    return Err(CoreError::Message(self.backends.omni_snapshot().message_zh));
                 }
             }
             "asr" => {
@@ -574,7 +570,9 @@ impl Engine {
             })
         };
         match service {
-            "asr" if is_omni_asr(spec) => self.omni_is_active() && self.settings.local_omni_model == spec.id,
+            "asr" if is_omni_asr(spec) => {
+                self.omni_is_active() && self.settings.local_omni_model == spec.id
+            }
             "asr" => {
                 self.settings.asr_enabled
                     && self.settings.model_id == spec.id

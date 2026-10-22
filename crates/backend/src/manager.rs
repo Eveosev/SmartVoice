@@ -13,10 +13,10 @@ use smartvoice_llm::{LlmError, PolishRequest, PolishResponse};
 use crate::error::{
     connect_info, describe, info_for_asr, BackendError, BackendErrorInfo, ErrorCode,
 };
-use crate::omni::{OmniSnapshot, OmniStart, OmniSupervisor};
 use crate::fallback::{decide, note_unreachable, validate_asr_choice};
 use crate::health::ProgressThrottle;
 use crate::ollama::OllamaLlm;
+use crate::omni::{OmniSnapshot, OmniStart, OmniSupervisor};
 use crate::openai_http::{cached_health, ClientConfig, OpenAiCompatClient, ProbeCache};
 use crate::pending::PendingQueue;
 use crate::runtime::block_on;
@@ -482,11 +482,13 @@ impl BackendManager {
     }
 
     pub fn start_omni(&self, req: OmniStart) -> Result<(), BackendError> {
-        self.omni.start(req).map_err(|message| BackendError::Failed {
-            code: ErrorCode::SidecarSpawn,
-            message_zh: message.clone(),
-            detail: message,
-        })
+        self.omni
+            .start(req)
+            .map_err(|message| BackendError::Failed {
+                code: ErrorCode::SidecarSpawn,
+                message_zh: message.clone(),
+                detail: message,
+            })
     }
 
     pub fn stop_omni(&self) {
@@ -652,11 +654,12 @@ impl BackendManager {
                 )));
             }
             (Role::Asr, BackendKind::MlxSidecar) => {
-                return Err(BackendError::failed(describe(
-                    ErrorCode::SwitchFailed,
-                    "",
-                    "请在模型与后端页启动本机 sglang-omni",
-                )));
+                return Err(BackendError::failed(BackendErrorInfo {
+                    code: ErrorCode::SwitchFailed,
+                    message_zh: "请在模型与后端页启动本机 sglang-omni".into(),
+                    detail: "local omni starts from the model page".into(),
+                    actions: vec![crate::error::UserAction::OpenSettings],
+                }));
             }
             _ => {
                 return Err(BackendError::failed(describe(
@@ -2378,11 +2381,8 @@ mod tests {
                 &search,
             )
             .unwrap_err();
-        if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-            assert_eq!(err.code(), Some(ErrorCode::SwitchFailed));
-        } else {
-            assert_eq!(err.code(), Some(ErrorCode::UnsupportedPlatform));
-        }
+        assert_eq!(err.code(), Some(ErrorCode::SwitchFailed));
+        assert_eq!(err.to_string(), "请在模型与后端页启动本机 sglang-omni");
         assert_eq!(mgr.asr_model(), "whisper-base");
 
         let err = mgr
@@ -2517,7 +2517,9 @@ mod tests {
             llm_temperature: 0.2,
             fallback_backend: None,
         };
-        manager.apply_profile(&profile, &empty_search(&root)).unwrap();
+        manager
+            .apply_profile(&profile, &empty_search(&root))
+            .unwrap();
         assert_eq!(manager.asr_kind(), BackendKind::MlxSidecar);
         assert_eq!(manager.batch_model_id("qwen3-asr-0.6b"), "whisper-base");
         assert!(!manager.omni_native_ready());

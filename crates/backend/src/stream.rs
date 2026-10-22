@@ -353,10 +353,12 @@ mod tests {
             negotiate_local_omni(true, BackendKind::LanServer, true, false, true).0,
             StreamMode::Batch
         );
-        assert!(negotiate_local_omni(true, BackendKind::LanServer, true, false, true)
-            .1
-            .unwrap()
-            .contains("边说边出字"));
+        assert!(
+            negotiate_local_omni(true, BackendKind::LanServer, true, false, true)
+                .1
+                .unwrap()
+                .contains("边说边出字")
+        );
         assert_eq!(
             negotiate_local_omni(true, BackendKind::WhisperInproc, false, false, true).0,
             StreamMode::Rolling

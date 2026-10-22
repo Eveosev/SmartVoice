@@ -9,8 +9,6 @@
 //! Model directories are only read. Nothing here moves, renames, or copies
 //! weight files.
 
-use std::collections::VecDeque;
-use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -31,8 +29,6 @@ use smartvoice_asr::{describe_model, find_model, model_dir_name, model_service, 
 pub const READY_TIMEOUT: Duration = Duration::from_secs(90);
 pub const HEALTH_INTERVAL: Duration = Duration::from_millis(250);
 pub const HEALTH_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
-
-const DEFAULT_OMNI_ID: &str = "qwen3-asr-0.6b";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -106,13 +102,8 @@ pub struct OmniStart {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SupervisedEvent {
-    Ready {
-        port: u16,
-        model_name: String,
-    },
-    Failed {
-        reason: String,
-    },
+    Ready { port: u16, model_name: String },
+    Failed { reason: String },
     Stopped,
 }
 
@@ -128,12 +119,16 @@ pub struct RunOutcome {
     pub model_name: String,
     pub message_zh: String,
     pub detail: String,
+    /// Counted for tests. Production reads the phase, not this counter.
+    #[allow(dead_code)]
     pub restarts: u32,
     pub io: Option<Box<dyn OmniIo>>,
 }
 
 pub trait OmniIo: Send {
     fn poll_line(&mut self) -> Option<String>;
+    /// Tests ask the child to exit. Production stop goes through [`KillChild`].
+    #[allow(dead_code)]
     fn request_shutdown(&mut self);
     /// `Some` once the process has exited. The inner value is the status code.
     fn try_exited(&mut self) -> Option<Option<i32>>;
@@ -177,11 +172,13 @@ impl Clock for RealClock {
     }
 }
 
+#[cfg(test)]
 struct VirtualClock {
     at: Instant,
     ms: u64,
 }
 
+#[cfg(test)]
 impl VirtualClock {
     fn new() -> Self {
         Self {
@@ -191,6 +188,7 @@ impl VirtualClock {
     }
 }
 
+#[cfg(test)]
 impl Clock for VirtualClock {
     fn now(&mut self) -> Instant {
         self.at
@@ -321,21 +319,25 @@ fn which_in_path(names: &[&str]) -> Option<PathBuf> {
     None
 }
 
+struct ReadyWait {
+    timeout: Duration,
+    interval: Duration,
+    warmup: bool,
+}
+
 fn allow_restart(crashes: &mut Vec<u64>, now_ms: u64) -> bool {
     crashes.retain(|stamp| now_ms.saturating_sub(*stamp) <= CRASH_WINDOW_MS);
     crashes.push(now_ms);
     crashes.len() < CRASH_LOOP_LIMIT
 }
 
-pub fn run_supervised<S, H, W, C, X>(
+fn run_supervised<S, H, W, C, X>(
     mut spawn: S,
     mut health: H,
     mut warmup: W,
     mut clock: C,
     mut cancelled: X,
-    ready_for: Duration,
-    interval: Duration,
-    want_warmup: bool,
+    wait: ReadyWait,
 ) -> RunOutcome
 where
     S: FnMut() -> Result<Box<dyn OmniIo>, String>,
@@ -365,7 +367,7 @@ where
             }
         };
         let started = clock.now();
-        let deadline = started + ready_for;
+        let deadline = started + wait.timeout;
         let mut endpoint = String::new();
         let mut model_name = String::new();
         loop {
@@ -375,7 +377,10 @@ where
             }
             if let Some(line) = io.poll_line() {
                 match parse_supervised_line(&line) {
-                    Some(SupervisedEvent::Ready { port, model_name: name }) if port > 0 => {
+                    Some(SupervisedEvent::Ready {
+                        port,
+                        model_name: name,
+                    }) if port > 0 => {
                         endpoint = endpoint_url(port);
                         model_name = name;
                     }
@@ -409,7 +414,7 @@ where
             if !endpoint.is_empty() {
                 match health(&endpoint, &model_name) {
                     HealthAnswer::Ready => {
-                        if want_warmup {
+                        if wait.warmup {
                             if let Err(err) = warmup(&endpoint, &model_name) {
                                 io.kill();
                                 let message =
@@ -446,11 +451,19 @@ where
                 }
                 let message = describe(ErrorCode::SidecarCrashLoop, "", "crash loop").message_zh;
                 let message = format!("{message}。听写继续用本地 whisper。");
-                return outcome(OmniPhase::Failed, "", &model_name, &message, "", restarts, None);
+                return outcome(
+                    OmniPhase::Failed,
+                    "",
+                    &model_name,
+                    &message,
+                    "",
+                    restarts,
+                    None,
+                );
             }
             if clock.now() >= deadline {
                 io.kill();
-                let waited = ready_for.as_secs();
+                let waited = wait.timeout.as_secs();
                 let message = format!("模型加载超时（已等 {waited} 秒）。听写继续用本地 whisper。");
                 return outcome(
                     OmniPhase::Failed,
@@ -462,7 +475,7 @@ where
                     None,
                 );
             }
-            clock.sleep(interval);
+            clock.sleep(wait.interval);
         }
     }
 }
@@ -669,9 +682,11 @@ impl OmniSupervisor {
             http_warmup,
             RealClock::new(),
             || sup.generation() != gen,
-            READY_TIMEOUT,
-            HEALTH_INTERVAL,
-            warmup,
+            ReadyWait {
+                timeout: READY_TIMEOUT,
+                interval: HEALTH_INTERVAL,
+                warmup,
+            },
         );
         if self.generation() != gen {
             drop(outcome.io);
@@ -852,7 +867,11 @@ impl OmniIo for ProcIo {
         if self.exited.is_some() {
             return self.exited;
         }
-        let mut slot = self.shared.child.lock().unwrap_or_else(|err| err.into_inner());
+        let mut slot = self
+            .shared
+            .child
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         if let Some(child) = slot.as_mut() {
             match child.try_wait() {
                 Ok(Some(status)) => {
@@ -949,31 +968,31 @@ fn set_nonblocking(file: &std::process::ChildStdout) {
 #[cfg(not(unix))]
 fn set_nonblocking(_file: &std::process::ChildStdout) {}
 
+#[cfg(test)]
 struct ScriptIo {
-    lines: VecDeque<String>,
+    lines: std::collections::VecDeque<String>,
     exit_when_idle: bool,
     exited: bool,
-    shutdowns: u32,
 }
 
+#[cfg(test)]
 impl ScriptIo {
     fn new(lines: Vec<&str>, exit_when_idle: bool) -> Self {
         Self {
             lines: lines.into_iter().map(str::to_string).collect(),
             exit_when_idle,
             exited: false,
-            shutdowns: 0,
         }
     }
 }
 
+#[cfg(test)]
 impl OmniIo for ScriptIo {
     fn poll_line(&mut self) -> Option<String> {
         self.lines.pop_front()
     }
 
     fn request_shutdown(&mut self) {
-        self.shutdowns += 1;
         self.lines.push_back(r#"{"event":"stopped"}"#.into());
     }
 
@@ -998,13 +1017,10 @@ impl OmniIo for ScriptIo {
     }
 }
 
-pub fn default_omni_model_id() -> &'static str {
-    DEFAULT_OMNI_ID
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::sync::atomic::AtomicUsize;
 
     fn virtual_run<S, H, W>(
@@ -1025,9 +1041,11 @@ mod tests {
             warmup,
             VirtualClock::new(),
             || false,
-            ready_for,
-            Duration::from_millis(100),
-            want_warmup,
+            ReadyWait {
+                timeout: ready_for,
+                interval: Duration::from_millis(100),
+                warmup: want_warmup,
+            },
         )
     }
 
@@ -1045,8 +1063,8 @@ mod tests {
             }
         );
         assert_eq!(endpoint_url(53817), "http://127.0.0.1:53817/v1");
-        let failed = parse_supervised_line(r#"{"event":"failed","reason":"model load failed"}"#)
-            .unwrap();
+        let failed =
+            parse_supervised_line(r#"{"event":"failed","reason":"model load failed"}"#).unwrap();
         assert_eq!(
             failed,
             SupervisedEvent::Failed {
@@ -1065,19 +1083,25 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "sv-omni-args-{}-{}",
             std::process::id(),
-            DEFAULT_OMNI_ID
+            "qwen3-asr-0.6b"
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let marker = dir.join("config.json");
         fs::write(&marker, b"{}").unwrap();
         let args = supervised_args(&dir, "Qwen3-ASR-0.6B-hf");
-        assert!(args.windows(2).any(|pair| pair == ["--model-directory", dir.display().to_string()]));
+        assert!(args
+            .windows(2)
+            .any(|pair| pair[0] == "--model-directory" && pair[1] == dir.display().to_string()));
         assert!(args.iter().any(|arg| arg == "--supervised"));
-        assert!(args.windows(2).any(|pair| pair == ["--model-kind", "qwen3_asr"]));
+        assert!(args
+            .windows(2)
+            .any(|pair| pair == ["--model-kind", "qwen3_asr"]));
         assert!(args.windows(2).any(|pair| pair == ["--host", "127.0.0.1"]));
         assert!(args.windows(2).any(|pair| pair == ["--port", "0"]));
-        assert!(args.iter().all(|arg| arg != "mv" && !arg.contains("rename")));
+        assert!(args
+            .iter()
+            .all(|arg| arg != "mv" && !arg.contains("rename")));
         assert_eq!(fs::read(&marker).unwrap(), b"{}");
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1279,9 +1303,11 @@ mod tests {
             |_e, _m| Ok(()),
             RealClock::new(),
             || false,
-            Duration::from_secs(3),
-            Duration::from_millis(20),
-            false,
+            ReadyWait {
+                timeout: Duration::from_secs(3),
+                interval: Duration::from_millis(20),
+                warmup: false,
+            },
         );
         assert_eq!(outcome.phase, OmniPhase::Ready, "{}", outcome.message_zh);
         assert_eq!(outcome.endpoint, "http://127.0.0.1:9/v1");

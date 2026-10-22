@@ -1959,8 +1959,7 @@ impl Engine {
         let search = self.model_search();
         let whisper_ready = ggml_present(&self.settings.model_id, &search)
             || ggml_present(&self.settings.fallback_model, &search);
-        let omni_requested =
-            self.settings.local_omni_enabled && kind == BackendKind::MlxSidecar;
+        let omni_requested = self.settings.local_omni_enabled && kind == BackendKind::MlxSidecar;
         let (mode, notice) = negotiate_local_omni(
             self.settings.streaming_asr,
             kind,
@@ -3163,10 +3162,7 @@ mod tests {
         let info = engine.host_info();
         assert!(!info.chip.is_empty());
         let missing = engine.start_model("qwen3-asr-0.6b").unwrap_err();
-        assert!(
-            missing.to_string().contains("没找到模型目录"),
-            "{missing}"
-        );
+        assert!(missing.to_string().contains("没找到模型目录"), "{missing}");
         assert!(missing.to_string().contains("不会移动"));
     }
 
@@ -3186,7 +3182,10 @@ mod tests {
         settings.asr_warmup = false;
         engine.save_settings(settings).unwrap();
         let err = engine.start_model("qwen3-asr-0.6b").unwrap_err();
-        assert!(err.to_string().contains("没有找到") || err.to_string().contains("无法启动"), "{err}");
+        assert!(
+            err.to_string().contains("没有找到") || err.to_string().contains("无法启动"),
+            "{err}"
+        );
         assert_eq!(std::fs::read(&loose).unwrap(), b"stay");
         assert!(folder.join("config.json").is_file());
         let chunk = AudioChunk {
