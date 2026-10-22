@@ -1,6 +1,7 @@
 //! Routes dictate calls to the active ASR and polish adapters and publishes status.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -225,6 +226,8 @@ impl Inner {
 
 pub struct BackendManager {
     inner: Mutex<Inner>,
+    /// Last device handed to the final context. Read while a decode is stuck.
+    final_gpu: AtomicBool,
 }
 
 impl BackendManager {
@@ -280,6 +283,7 @@ impl BackendManager {
                 dictation_live: false,
                 pending_model: None,
             }),
+            final_gpu: AtomicBool::new(true),
         }
     }
 
@@ -330,6 +334,7 @@ impl BackendManager {
                 dictation_live: false,
                 pending_model: None,
             }),
+            final_gpu: AtomicBool::new(true),
         }
     }
 
@@ -741,8 +746,19 @@ impl BackendManager {
 
     /// Final whisper context device. Does not hold the manager lock across unload.
     pub fn set_final_device(&self, gpu: bool) {
+        self.final_gpu.store(gpu, Ordering::SeqCst);
         let asr = self.lock().asr.clone();
         asr.set_compute_gpu(gpu);
+    }
+
+    /// `cpu` or `gpu` from the last [`Self::set_final_device`]. Default is GPU
+    /// until configure runs, matching a fresh whisper context.
+    pub fn final_device_label(&self) -> &'static str {
+        if self.final_gpu.load(Ordering::SeqCst) {
+            "gpu"
+        } else {
+            "cpu"
+        }
     }
 
     /// Draft whisper context device. Does not hold the manager lock across unload.

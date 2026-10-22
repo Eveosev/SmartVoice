@@ -221,6 +221,8 @@ fn run_feeder(
         std::thread::sleep(Duration::from_millis(20));
     }
 
+    let exit_running = launch.view.is_running();
+    let exit_stop = stop.load(Ordering::SeqCst);
     launch.stream.shutdown();
     abandoned.store(launch.stream.abandoned(), Ordering::SeqCst);
     let stats = launch.stream.stats();
@@ -228,13 +230,15 @@ fn run_feeder(
     *stats_slot.lock().unwrap_or_else(|err| err.into_inner()) = stats;
     if stream_log_enabled() {
         eprintln!(
-            "smartvoice: rolling steps={} dropped={} mean_step_ms={} last_step_ms={} window_ms={} rtf={:.3}",
+            "smartvoice: rolling steps={} dropped={} mean_step_ms={} last_step_ms={} window_ms={} rtf={:.3} exit_running={} exit_stop={}",
             stats.steps,
             stats.dropped,
             stats.mean_step_ms,
             stats.last_step_ms,
             stats.window_ms,
-            stats.rtf
+            stats.rtf,
+            u8::from(exit_running),
+            u8::from(exit_stop)
         );
     }
 }

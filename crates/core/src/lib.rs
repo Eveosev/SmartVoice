@@ -4,8 +4,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, TryLockError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod align;
 mod catalog;
@@ -102,6 +103,305 @@ impl Default for DictationPhase {
     }
 }
 
+/// Phase, live flag, and final epoch. Not the engine mutex.
+///
+/// The watchdog and the hotkey pump read and reset these while a final pass
+/// is stuck inside `whisper_full`. That pass must not be required to drop the
+/// engine mutex first.
+pub struct SessionControl {
+    phase: Mutex<DictationPhase>,
+    live: AtomicBool,
+    epoch: AtomicU64,
+}
+
+impl SessionControl {
+    fn shared() -> Arc<Self> {
+        Arc::new(Self {
+            phase: Mutex::new(DictationPhase::Idle),
+            live: AtomicBool::new(false),
+            epoch: AtomicU64::new(0),
+        })
+    }
+
+    pub fn phase(&self) -> DictationPhase {
+        self.phase
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
+    }
+
+    pub fn set_phase(&self, phase: DictationPhase) {
+        *self.phase.lock().unwrap_or_else(|err| err.into_inner()) = phase;
+    }
+
+    pub fn is_live(&self) -> bool {
+        self.live.load(Ordering::SeqCst)
+    }
+
+    pub fn set_live(&self, live: bool) {
+        self.live.store(live, Ordering::SeqCst);
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::SeqCst)
+    }
+
+    pub fn bump_epoch(&self) -> u64 {
+        loop {
+            let current = self.epoch.load(Ordering::SeqCst);
+            let mut next = current.wrapping_add(1);
+            if next == 0 {
+                next = 1;
+            }
+            if self
+                .epoch
+                .compare_exchange(current, next, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                return next;
+            }
+        }
+    }
+
+    /// Idle → Recording, under the phase mutex so a watchdog reset cannot
+    /// interleave and leave `live` set on a phase it just cleared.
+    pub fn claim_recording_if_idle(&self) -> Result<(), CoreError> {
+        let mut phase = self.phase.lock().unwrap_or_else(|err| err.into_inner());
+        if !matches!(*phase, DictationPhase::Idle) {
+            return Err(CoreError::AlreadyRecording);
+        }
+        *phase = DictationPhase::Recording;
+        self.live.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// What the overlay shows after a timeout. Built without the engine mutex.
+pub struct AbandonedSession {
+    pub epoch: u64,
+    pub phase: DictationPhase,
+    pub error: &'static str,
+}
+
+/// Reset phase, `session_live`, and the epoch. Does not touch the engine mutex,
+/// the microphone, or the whisper context.
+pub fn reset_abandoned_session(control: &SessionControl) -> AbandonedSession {
+    let epoch = control.bump_epoch();
+    eprintln!("smartvoice: t={} step=reset-epoch epoch={epoch}", wall_ms());
+    let mut phase = control.phase.lock().unwrap_or_else(|err| err.into_inner());
+    control.set_live(false);
+    eprintln!("smartvoice: t={} step=reset-session live=0", wall_ms());
+    *phase = DictationPhase::Idle;
+    eprintln!("smartvoice: t={} step=reset-phase phase=Idle", wall_ms());
+    drop(phase);
+    AbandonedSession {
+        epoch,
+        phase: DictationPhase::Idle,
+        error: RECOGNITION_TIMEOUT_NOTICE,
+    }
+}
+
+struct LockHolder {
+    name: &'static str,
+}
+
+/// Engine mutex plus the name of the thread that currently holds it.
+pub struct EngineLock {
+    inner: Mutex<Engine>,
+    holder: Mutex<Option<LockHolder>>,
+}
+
+pub struct EngineGuard<'a> {
+    guard: MutexGuard<'a, Engine>,
+    holder: &'a Mutex<Option<LockHolder>>,
+    name: &'static str,
+    acquired: Instant,
+    trace: bool,
+}
+
+impl Drop for EngineGuard<'_> {
+    fn drop(&mut self) {
+        if self.trace {
+            let held_ms = self.acquired.elapsed().as_millis();
+            eprintln!(
+                "smartvoice: t={} step=engine-lock-release holder={} held_ms={held_ms}",
+                wall_ms(),
+                self.name
+            );
+        }
+        if let Ok(mut slot) = self.holder.lock() {
+            if slot.as_ref().is_some_and(|held| held.name == self.name) {
+                *slot = None;
+            }
+        }
+    }
+}
+
+impl std::ops::Deref for EngineGuard<'_> {
+    type Target = Engine;
+    fn deref(&self) -> &Engine {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for EngineGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Engine {
+        &mut self.guard
+    }
+}
+
+impl EngineLock {
+    pub fn new(engine: Engine) -> Self {
+        Self {
+            inner: Mutex::new(engine),
+            holder: Mutex::new(None),
+        }
+    }
+
+    pub fn holder_name(&self) -> &'static str {
+        self.holder
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .as_ref()
+            .map(|held| held.name)
+            .unwrap_or("none")
+    }
+
+    /// Sets the holder name and does not log. UI and the level pump use this.
+    /// Poison is recovered. `None` means another thread holds the mutex.
+    pub fn try_lock(&self, name: &'static str) -> Option<EngineGuard<'_>> {
+        match self.inner.try_lock() {
+            Ok(guard) => Some(self.adopt(name, guard, false, Duration::ZERO)),
+            Err(TryLockError::Poisoned(err)) => {
+                Some(self.adopt(name, err.into_inner(), false, Duration::ZERO))
+            }
+            Err(TryLockError::WouldBlock) => None,
+        }
+    }
+
+    /// Block until the mutex is free. Logs the wait and the holder while blocked.
+    pub fn lock_traced(&self, name: &'static str) -> EngineGuard<'_> {
+        let started = Instant::now();
+        let mut next_log = Duration::from_millis(30);
+        loop {
+            match self.inner.try_lock() {
+                Ok(guard) => return self.adopt(name, guard, true, started.elapsed()),
+                Err(TryLockError::Poisoned(err)) => {
+                    return self.adopt(name, err.into_inner(), true, started.elapsed());
+                }
+                Err(TryLockError::WouldBlock) => {
+                    if started.elapsed() >= next_log {
+                        self.log_busy(name, started.elapsed());
+                        next_log = started.elapsed() + Duration::from_secs(1);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+    }
+
+    /// Give up after `budget`. Logs once when the wait crosses 30ms or the budget.
+    pub fn try_lock_for(&self, name: &'static str, budget: Duration) -> Option<EngineGuard<'_>> {
+        let started = Instant::now();
+        let mut logged = false;
+        loop {
+            match self.inner.try_lock() {
+                Ok(guard) => return Some(self.adopt(name, guard, true, started.elapsed())),
+                Err(TryLockError::Poisoned(err)) => {
+                    return Some(self.adopt(name, err.into_inner(), true, started.elapsed()));
+                }
+                Err(TryLockError::WouldBlock) => {
+                    let waited = started.elapsed();
+                    if waited >= budget {
+                        if !logged {
+                            self.log_busy(name, waited);
+                        }
+                        return None;
+                    }
+                    if !logged && waited >= Duration::from_millis(30) {
+                        self.log_busy(name, waited);
+                        logged = true;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+    }
+
+    fn log_busy(&self, waiter: &str, waited: Duration) {
+        eprintln!(
+            "smartvoice: t={} step=engine-lock-busy waiter={waiter} holder={} wait_ms={}",
+            wall_ms(),
+            self.holder_name(),
+            waited.as_millis()
+        );
+    }
+
+    fn adopt<'a>(
+        &'a self,
+        name: &'static str,
+        guard: MutexGuard<'a, Engine>,
+        trace: bool,
+        waited: Duration,
+    ) -> EngineGuard<'a> {
+        *self.holder.lock().unwrap_or_else(|err| err.into_inner()) = Some(LockHolder { name });
+        if trace {
+            eprintln!(
+                "smartvoice: t={} step=engine-lock-acquire holder={name} wait_ms={}",
+                wall_ms(),
+                waited.as_millis()
+            );
+        }
+        EngineGuard {
+            guard,
+            holder: &self.holder,
+            name,
+            acquired: Instant::now(),
+            trace,
+        }
+    }
+}
+
+/// Open the microphone without the engine mutex.
+///
+/// A stuck final that still holds the engine mutex must not keep the next
+/// press from recording. `NoInputDevice` keeps the claim so headless runs can
+/// still move the hotkey state machine.
+pub fn begin_without_engine_lock(
+    control: &SessionControl,
+    capture: &Mutex<smartvoice_audio::AudioCapture>,
+    settings: &AppSettings,
+) -> Result<(), CoreError> {
+    control.claim_recording_if_idle()?;
+    let mut mic = capture.lock().unwrap_or_else(|err| err.into_inner());
+    if mic.is_running() {
+        return Ok(());
+    }
+    mic.set_vad(settings.vad_margin_db, settings.stream_min_speech_ms);
+    match mic.start_on(settings.mic_device_id.as_deref()) {
+        Ok(()) => {
+            eprintln!(
+                "smartvoice: t={} step=begin-dictation result=ok phase=Recording deferred=1",
+                wall_ms()
+            );
+            Ok(())
+        }
+        Err(smartvoice_audio::AudioError::NoInputDevice) => {
+            eprintln!(
+                "smartvoice: t={} step=begin-dictation result=ok phase=Recording mic=absent deferred=1",
+                wall_ms()
+            );
+            Ok(())
+        }
+        Err(err) => {
+            drop(mic);
+            control.set_phase(DictationPhase::Idle);
+            control.set_live(false);
+            Err(err.into())
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DictationOutcome {
     pub record: HistoryRecord,
@@ -168,6 +468,12 @@ pub struct WhisperRun {
 impl WhisperJob {
     pub fn execute(&self, mut on_download: impl FnMut(u64, Option<u64>)) -> WhisperRun {
         let started = std::time::Instant::now();
+        eprintln!(
+            "smartvoice: t={} step=final-device device={} model={}",
+            wall_ms(),
+            self.backends.final_device_label(),
+            self.model_id
+        );
         let report = self
             .backends
             .dictate(
@@ -235,13 +541,13 @@ pub struct Engine {
     pub settings: AppSettings,
     pub paths: Paths,
     kb: KbStore,
-    capture: AudioCapture,
+    capture: Arc<Mutex<AudioCapture>>,
     injector: Box<dyn Injector>,
-    phase: DictationPhase,
+    /// Shared with the hotkey pump and the watchdog. Not guarded by [`EngineLock`].
+    control: Arc<SessionControl>,
     scripted: Option<ScriptedBackend>,
     session_ctx: ContextSnapshot,
     session_hotwords: HotwordSet,
-    session_live: bool,
     /// Model id frozen at press time. Finish must not follow a mid-session edit.
     session_model_id: String,
     /// End-of-turn polish decision frozen with the backend.
@@ -249,9 +555,6 @@ pub struct Engine {
     session_notice: Option<&'static str>,
     session: Option<StreamSession>,
     rolling: Option<rolling::RollingHandle>,
-    /// Bumped when a final starts and again when the watchdog abandons it.
-    /// A late `whisper_full` must not commit into a newer epoch.
-    final_epoch: u64,
     /// Settings changed while a press was live. Applied after the press ends.
     profile_dirty: bool,
     /// Last request passed to ASR. Read by tests; also useful when tracing a session.
@@ -305,19 +608,17 @@ impl Engine {
             settings,
             paths,
             kb,
-            capture: AudioCapture::new(),
+            capture: Arc::new(Mutex::new(AudioCapture::new())),
             injector: default_injector(),
-            phase: DictationPhase::Idle,
+            control: SessionControl::shared(),
             scripted,
             session_ctx: ContextSnapshot::default(),
             session_hotwords: HotwordSet::default(),
-            session_live: false,
             session_model_id: String::new(),
             session_polish: false,
             session_notice: None,
             session: None,
             rolling: None,
-            final_epoch: 0,
             profile_dirty: false,
             last_asr: None,
             backends,
@@ -344,12 +645,40 @@ impl Engine {
     }
 
     pub fn phase(&self) -> DictationPhase {
-        self.phase.clone()
+        self.control.phase()
+    }
+
+    pub fn set_phase(&self, phase: DictationPhase) {
+        self.control.set_phase(phase);
+    }
+
+    pub fn session_live(&self) -> bool {
+        self.control.is_live()
+    }
+
+    pub fn set_session_live(&self, live: bool) {
+        self.control.set_live(live);
+    }
+
+    pub fn final_epoch(&self) -> u64 {
+        self.control.epoch()
+    }
+
+    pub fn session_control(&self) -> Arc<SessionControl> {
+        Arc::clone(&self.control)
+    }
+
+    pub fn capture_handle(&self) -> Arc<Mutex<AudioCapture>> {
+        Arc::clone(&self.capture)
+    }
+
+    fn capture_mut(&self) -> MutexGuard<'_, AudioCapture> {
+        self.capture.lock().unwrap_or_else(|err| err.into_inner())
     }
 
     /// Latest microphone level while a capture is running, else `0.0`.
     pub fn audio_level(&self) -> f32 {
-        self.capture.level()
+        self.capture_mut().level()
     }
 
     /// Partial / tentative / revision events queued by the rolling feeder.
@@ -378,7 +707,7 @@ impl Engine {
         let previous = self.settings.clone();
         let was_dirty = self.profile_dirty;
         self.settings = settings;
-        if self.session_live {
+        if self.session_live() {
             self.profile_dirty = true;
             if let Err(err) = self.settings.save(&self.paths.settings_path) {
                 self.settings = previous;
@@ -622,10 +951,10 @@ impl Engine {
         &mut self,
         on_progress: impl FnMut(u64, Option<u64>),
     ) -> Result<PathBuf, CoreError> {
-        self.phase = DictationPhase::Downloading {
+        self.set_phase(DictationPhase::Downloading {
             received: 0,
             total: None,
-        };
+        });
         let search = self.model_search();
         let mut on_progress = on_progress;
         let result = self
@@ -634,12 +963,19 @@ impl Engine {
         if result.is_ok() {
             self.backends.note_asr_success();
         }
-        self.phase = DictationPhase::Idle;
+        self.set_phase(DictationPhase::Idle);
         result.map_err(Into::into)
     }
 
     pub fn begin_dictation(&mut self) -> Result<(), CoreError> {
-        if !matches!(self.phase, DictationPhase::Idle) {
+        let phase = self.phase();
+        let mic_up = self.capture_mut().is_running();
+        // A hotkey that could not take the engine mutex already claimed Recording
+        // and may already have opened the device. Finish the session setup.
+        if matches!(phase, DictationPhase::Recording) && mic_up && self.session.is_some() {
+            return Err(CoreError::AlreadyRecording);
+        }
+        if !matches!(phase, DictationPhase::Idle | DictationPhase::Recording) {
             return Err(CoreError::AlreadyRecording);
         }
         smartvoice_asr::reset_decode_timing();
@@ -647,25 +983,27 @@ impl Engine {
         stream_trace("step=begin-dictation");
         // Overlap model load with the press. The call returns as soon as the thread starts.
         self.kick_asr_warmup();
-        self.capture.set_vad(
-            self.settings.vad_margin_db,
-            self.settings.stream_min_speech_ms,
-        );
-        self.capture
-            .start_on(self.settings.mic_device_id.as_deref())?;
+        if !self.capture_mut().is_running() {
+            self.capture_mut().set_vad(
+                self.settings.vad_margin_db,
+                self.settings.stream_min_speech_ms,
+            );
+            self.capture_mut()
+                .start_on(self.settings.mic_device_id.as_deref())?;
+        }
         stream_trace("step=capture-start");
         // Hotword selection stays on the dictation worker, never on the hotkey tap thread.
         self.session_ctx = self.current_context();
         self.session_hotwords = match self.kb.select_hotwords(&self.session_ctx) {
             Ok(hotwords) => hotwords,
             Err(err) => {
-                let _ = self.capture.stop();
+                let _ = self.capture_mut().stop();
                 return Err(err.into());
             }
         };
         self.arm_session();
         self.start_rolling();
-        self.phase = DictationPhase::Recording;
+        self.set_phase(DictationPhase::Recording);
         Ok(())
     }
 
@@ -686,15 +1024,15 @@ impl Engine {
     /// passed the energy gate reaches the final, and that final does not wait
     /// on the draft slot.
     pub fn begin_release(&mut self) -> Result<ReleaseStep, CoreError> {
-        if !matches!(self.phase, DictationPhase::Recording) {
-            if self.capture.is_running() {
-                let _ = self.capture.stop();
+        if !matches!(self.phase(), DictationPhase::Recording) {
+            if self.capture_mut().is_running() {
+                let _ = self.capture_mut().stop();
             }
             return Err(CoreError::NotRecording);
         }
         let release_at = std::time::Instant::now();
-        self.capture.release_input();
-        let snap = self.capture.speech_snapshot();
+        self.capture_mut().release_input();
+        let snap = self.capture_mut().speech_snapshot();
         let preview = self
             .rolling
             .as_ref()
@@ -759,7 +1097,7 @@ impl Engine {
             handle.detach();
         }
         let drafts_dropped = report.as_ref().map(|item| item.stats.dropped).unwrap_or(0);
-        let stopped = self.capture.stop_detailed()?;
+        let stopped = self.capture_mut().stop_detailed()?;
         let wait_ms = elapsed_ms(pending.release_at);
         Self::log_final_start(wait_ms, stopped.duration_ms, drafts_dropped);
         stream_trace(&format!(
@@ -778,7 +1116,7 @@ impl Engine {
             log_session_summary(elapsed_ms(pending.release_at), 0);
             return Ok(Drafted::Done(self.no_speech_outcome(stopped.duration_ms)));
         }
-        self.phase = DictationPhase::Transcribing;
+        self.set_phase(DictationPhase::Transcribing);
         let (_ctx, hotwords) = self.hotwords_for_turn()?;
         let request = AsrRequest {
             language_hint: resolve_language_hint(self.settings.language.as_deref()),
@@ -814,11 +1152,7 @@ impl Engine {
 
     /// Epoch of the final that is about to run. The watchdog bumps it again.
     pub fn begin_final(&mut self) -> u64 {
-        self.final_epoch = self.final_epoch.wrapping_add(1);
-        if self.final_epoch == 0 {
-            self.final_epoch = 1;
-        }
-        self.final_epoch
+        self.control.bump_epoch()
     }
 
     /// The final never returned. Reset the session so the next press starts.
@@ -826,35 +1160,53 @@ impl Engine {
     /// A stuck Metal graph cannot be cancelled. This parks that context, clears
     /// the GPU permit, and installs a fresh whisper runtime. The stuck call is
     /// left running; a later return with the old epoch is ignored.
+    ///
+    /// Phase, live, and epoch flip in [`reset_abandoned_session`] and do not
+    /// need this mutex. [`Self::finish_abandon`] is the part that does.
     pub fn abandon_stuck_final(&mut self) {
-        self.final_epoch = self.final_epoch.wrapping_add(1);
-        if self.final_epoch == 0 {
-            self.final_epoch = 1;
-        }
-        let epoch = self.final_epoch;
-        eprintln!("smartvoice: t={} step=reset-epoch epoch={epoch}", wall_ms());
+        let abandoned = reset_abandoned_session(&self.control);
+        self.finish_abandon(abandoned.epoch);
+    }
+
+    /// Park the stuck runtime once the engine mutex is free.
+    ///
+    /// A press that already claimed `Recording` keeps its microphone. The
+    /// swapped whisper runtime is still installed so the next final does not
+    /// enter the context that is stuck inside `whisper_full`.
+    pub fn finish_abandon(&mut self, epoch: u64) {
         self.detach_rolling();
         eprintln!("smartvoice: t={} step=reset-draft", wall_ms());
-        let mic_was_running = self.capture.is_running();
-        if mic_was_running {
-            self.capture.release_input();
-            let _ = self.capture.stop();
+        let recording = matches!(self.phase(), DictationPhase::Recording);
+        if recording {
+            eprintln!(
+                "smartvoice: t={} step=reset-mic stopped=0 reason=recording",
+                wall_ms()
+            );
+        } else {
+            let mic_was_running = self.capture_mut().is_running();
+            if mic_was_running {
+                self.capture_mut().release_input();
+                let _ = self.capture_mut().stop();
+            }
+            eprintln!(
+                "smartvoice: t={} step=reset-mic stopped={}",
+                wall_ms(),
+                u8::from(mic_was_running)
+            );
+            self.session = None;
+            self.session_notice = None;
         }
-        eprintln!(
-            "smartvoice: t={} step=reset-mic stopped={}",
-            wall_ms(),
-            u8::from(mic_was_running)
-        );
-        self.session_live = false;
-        self.session = None;
-        self.session_notice = None;
-        eprintln!("smartvoice: t={} step=reset-session live=0", wall_ms());
-        self.phase = DictationPhase::Idle;
-        eprintln!("smartvoice: t={} step=reset-phase phase=Idle", wall_ms());
         // Swap the runtime before `release_session`, which takes the slot lock
         // the stuck `whisper_full` is still holding.
         self.backends.abandon_stuck_asr();
         eprintln!("smartvoice: t={} step=reset-backend fresh=1", wall_ms());
+        if recording {
+            eprintln!(
+                "smartvoice: t={} step=final-abandon epoch={epoch} phase=Recording kept=1",
+                wall_ms()
+            );
+            return;
+        }
         self.backends.set_dictation_live(false);
         eprintln!(
             "smartvoice: t={} step=reset-dictation-live live=0",
@@ -945,12 +1297,12 @@ impl Engine {
         job: WhisperJob,
         run: WhisperRun,
     ) -> Result<DictationOutcome, CoreError> {
-        if epoch != self.final_epoch {
+        if epoch != self.final_epoch() {
             eprintln!(
                 "smartvoice: t={} step=final-late-return epoch={epoch} current={} phase={:?}",
                 wall_ms(),
-                self.final_epoch,
-                self.phase
+                self.final_epoch(),
+                self.phase()
             );
             return Ok(timeout_record(job.audio_ms()));
         }
@@ -1179,7 +1531,7 @@ impl Engine {
     }
 
     fn stop_capture_ms(&mut self) -> u64 {
-        self.capture
+        self.capture_mut()
             .stop_detailed()
             .map(|stopped| stopped.duration_ms)
             .unwrap_or(0)
@@ -1355,7 +1707,7 @@ impl Engine {
         let mut session = StreamSession::new(mode);
         let _ = session.start();
         self.session = Some(session);
-        self.session_live = true;
+        self.set_session_live(true);
         self.backends.set_dictation_live(true);
     }
 
@@ -1412,8 +1764,9 @@ impl Engine {
         )
         .unwrap_or_default();
         let confirm = u8::try_from(self.settings.stream_revision_confirm).unwrap_or(u8::MAX);
+        let view = self.capture_mut().view();
         self.rolling = Some(rolling::spawn_rolling(rolling::RollingLaunch {
-            view: self.capture.view(),
+            view,
             stream,
             prompt,
             confirm,
@@ -1424,11 +1777,11 @@ impl Engine {
     }
 
     fn finish_session(&mut self) {
-        self.session_live = false;
+        self.set_session_live(false);
         self.backends.set_dictation_live(false);
         self.session = None;
         self.session_notice = None;
-        self.phase = DictationPhase::Idle;
+        self.set_phase(DictationPhase::Idle);
         self.flush_deferred_profile();
         self.kick_asr_warmup();
     }
@@ -1490,7 +1843,7 @@ impl Engine {
     }
 
     fn model_id_for_turn(&self) -> String {
-        if self.session_live {
+        if self.session_live() {
             self.session_model_id.clone()
         } else {
             self.settings.model_id.clone()
@@ -1502,7 +1855,7 @@ impl Engine {
     }
 
     fn polish_this_turn(&self) -> bool {
-        if self.session_live {
+        if self.session_live() {
             self.session_polish
         } else {
             self.wants_end_polish()
@@ -1511,7 +1864,7 @@ impl Engine {
 
     /// Batch fallback notice fills an empty slot. An unreachable-backend warning stays.
     fn attach_stream_notice(&self, mut outcome: DictationOutcome) -> DictationOutcome {
-        if self.session_live && outcome.notice.is_none() {
+        if self.session_live() && outcome.notice.is_none() {
             if let Some(text) = self.session_notice {
                 outcome.notice = Some(text.to_string());
             }
@@ -1590,7 +1943,7 @@ impl Engine {
     }
 
     fn hotwords_for_turn(&mut self) -> Result<(ContextSnapshot, HotwordSet), CoreError> {
-        if self.session_live {
+        if self.session_live() {
             Ok((self.session_ctx.clone(), self.session_hotwords.clone()))
         } else {
             let ctx = self.current_context();
@@ -1608,7 +1961,7 @@ impl Engine {
     }
 
     fn polish_or_keep(&self, rewritten: &str, outcome: &RetrievalOutcome) -> String {
-        if !self.session_live {
+        if !self.session_live() {
             self.backends.sync_llm(
                 self.settings.llm_enabled,
                 &self.settings.llm_base_url,
@@ -1695,7 +2048,7 @@ impl Engine {
     }
 
     pub fn backend_prepare(&self, role: Role) -> Result<(), CoreError> {
-        if self.session_live {
+        if self.session_live() {
             return Ok(());
         }
         self.backends
@@ -1704,7 +2057,7 @@ impl Engine {
     }
 
     pub fn backend_unload(&self, role: Role) -> Result<(), CoreError> {
-        if self.session_live {
+        if self.session_live() {
             return Ok(());
         }
         self.backends.unload(role).map_err(Into::into)
@@ -1725,7 +2078,7 @@ impl Engine {
         model: String,
         endpoint: Option<String>,
     ) -> Result<BackendStatus, CoreError> {
-        if self.session_live {
+        if self.session_live() {
             match role {
                 Role::Asr => {
                     self.settings.model_id = model;
@@ -2386,7 +2739,7 @@ mod tests {
         assert!(out.notice.is_none());
         engine.finish_session();
         assert_eq!(engine.backends.asr_model(), "whisper-tiny");
-        assert!(!engine.session_live);
+        assert!(!engine.session_live());
     }
 
     #[test]
@@ -2454,17 +2807,18 @@ mod tests {
         decode: impl FnMut(&[i16], u64, u64, &str, &AtomicBool) -> String + Send + 'static,
     ) {
         engine.settings.asr_warmup = false;
-        engine.phase = DictationPhase::Recording;
-        engine.session_live = true;
-        engine.capture.set_running_for_test(true);
-        engine.capture.inject_16k_for_test(pcm);
+        engine.set_phase(DictationPhase::Recording);
+        engine.set_session_live(true);
+        engine.capture_mut().set_running_for_test(true);
+        engine.capture_mut().inject_16k_for_test(pcm);
         let stream = smartvoice_backend::RollingStream::with_decoder(
             smartvoice_backend::StreamConfig::default(),
             "script",
             decode,
         );
+        let view = engine.capture_mut().view();
         engine.rolling = Some(rolling::spawn_rolling(rolling::RollingLaunch {
-            view: engine.capture.view(),
+            view,
             stream: Box::new(stream),
             prompt: String::new(),
             confirm: 2,
@@ -2716,7 +3070,7 @@ mod tests {
     fn trace_case(label: &str, pcm: &[i16]) -> (DictationOutcome, u128) {
         let mut engine = scripted(unique_paths(), "SHOULD_NOT_PASTE");
         arm_take(&mut engine, pcm, |_pcm, _s, _e, _p, _cancel| String::new());
-        let snap = engine.capture.speech_snapshot();
+        let snap = engine.capture_mut().speech_snapshot();
         eprintln!(
             "smartvoice: trace t={} case={label} step=snapshot press_ms={} saw_speech={} voiced_ms={} noise_floor={}",
             unix_ms(),
@@ -2760,7 +3114,7 @@ mod tests {
         arm_take(&mut engine, &pcm, |_pcm, _s, _e, _p, _cancel| {
             "(字幕:J Chong)".into()
         });
-        let snap = engine.capture.speech_snapshot();
+        let snap = engine.capture_mut().speech_snapshot();
         eprintln!(
             "smartvoice: trace t={} case=click-hum step=snapshot press_ms={} saw_speech={} voiced_ms={} noise_floor={}",
             unix_ms(),
@@ -2821,13 +3175,13 @@ mod tests {
             "the stuck final never started"
         );
 
-        engine.phase = DictationPhase::Transcribing;
-        engine.session_live = true;
+        engine.set_phase(DictationPhase::Transcribing);
+        engine.set_session_live(true);
         let epoch = engine.begin_final();
         engine.abandon_stuck_final();
         assert_eq!(engine.phase(), DictationPhase::Idle);
-        assert!(!engine.session_live);
-        assert_ne!(engine.final_epoch, epoch);
+        assert!(!engine.session_live());
+        assert_ne!(engine.final_epoch(), epoch);
         assert!(
             !worker.is_finished(),
             "the stuck final returned before the next session started"
@@ -2881,12 +3235,16 @@ mod tests {
         };
         use std::sync::atomic::AtomicUsize;
 
-        let engine = Arc::new(Mutex::new(scripted(unique_paths(), "下一句")));
-        engine
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .settings
-            .asr_warmup = false;
+        let engine = Arc::new(EngineLock::new(scripted(unique_paths(), "下一句")));
+        let (control, capture, settings) = {
+            let mut guard = engine.lock_traced("test-setup");
+            guard.settings.asr_warmup = false;
+            (
+                guard.session_control(),
+                guard.capture_handle(),
+                guard.settings.clone(),
+            )
+        };
         let begins = Arc::new(AtomicUsize::new(0));
         let results = Arc::new(Mutex::new(Vec::<String>::new()));
         let finish_entered = Arc::new(AtomicBool::new(false));
@@ -2895,8 +3253,11 @@ mod tests {
         let block_rx = Arc::new(Mutex::new(Some(block_rx)));
         let (tx, rx) = mpsc::channel();
 
-        let engine_act = Arc::clone(&engine);
+        let control_act = Arc::clone(&control);
         let engine_begin = Arc::clone(&engine);
+        let control_begin = Arc::clone(&control);
+        let capture_begin = Arc::clone(&capture);
+        let settings_begin = settings.clone();
         let begins_begin = Arc::clone(&begins);
         let results_begin = Arc::clone(&results);
         let engine_finish = Arc::clone(&engine);
@@ -2906,11 +3267,9 @@ mod tests {
         let pump = spawn_dictation_pump(
             rx,
             move || {
-                let phase = engine_act
-                    .lock()
-                    .unwrap_or_else(|err| err.into_inner())
-                    .phase();
-                let activity = match phase {
+                // The pump must not take the engine mutex. Phase lives on the
+                // session gate, which the stuck final does not hold.
+                let activity = match control_act.phase() {
                     DictationPhase::Idle => DictationActivity::Idle,
                     DictationPhase::Recording => DictationActivity::Recording,
                     _ => DictationActivity::Busy,
@@ -2919,34 +3278,62 @@ mod tests {
             },
             move || {
                 let n = begins_begin.fetch_add(1, Ordering::SeqCst);
-                let mut guard = engine_begin.lock().unwrap_or_else(|err| err.into_inner());
-                let label = match guard.begin_dictation() {
+                if let Some(mut guard) =
+                    engine_begin.try_lock_for("begin", Duration::from_millis(200))
+                {
+                    let label = match guard.begin_dictation() {
+                        Ok(()) => "ok".to_string(),
+                        Err(err) => err.to_string(),
+                    };
+                    results_begin
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .push(label);
+                    // CI has no microphone, so a press that reached the engine does not
+                    // open a device. Mark the hold anyway; the release is what starts
+                    // the final that must not block the next press.
+                    if n == 0 && !matches!(guard.phase(), DictationPhase::Recording) {
+                        guard.set_phase(DictationPhase::Recording);
+                        guard.set_session_live(true);
+                    }
+                    return;
+                }
+                // The stuck final still holds the engine mutex. Recording starts
+                // through the session gate and the capture mutex.
+                let label = match begin_without_engine_lock(
+                    &control_begin,
+                    &capture_begin,
+                    &settings_begin,
+                ) {
                     Ok(()) => "ok".to_string(),
                     Err(err) => err.to_string(),
                 };
+                // CI has no microphone. A capture error is not "already recording":
+                // the press was accepted. Keep the claim the way the first press does.
+                if !label.contains("already recording")
+                    && !matches!(control_begin.phase(), DictationPhase::Recording)
+                {
+                    control_begin.set_phase(DictationPhase::Recording);
+                    control_begin.set_live(true);
+                }
                 results_begin
                     .lock()
                     .unwrap_or_else(|err| err.into_inner())
                     .push(label);
-                // CI has no microphone, so a press that reached the engine does not
-                // open a device. Mark the hold anyway; the release is what starts
-                // the final that must not block the next press.
-                if n == 0 && !matches!(guard.phase(), DictationPhase::Recording) {
-                    guard.phase = DictationPhase::Recording;
-                    guard.session_live = true;
-                }
             },
             move || {
-                {
-                    let mut guard = engine_finish.lock().unwrap_or_else(|err| err.into_inner());
-                    guard.phase = DictationPhase::Transcribing;
-                    guard.session_live = true;
-                    let _epoch = guard.begin_final();
-                }
+                // Hold the engine mutex for the whole stuck final. That is the
+                // Mac failure: `finish-execute-enter` has run, and try_lock
+                // still fails until this guard drops.
+                let mut guard = engine_finish.lock_traced("final-compute");
+                guard.set_phase(DictationPhase::Transcribing);
+                guard.set_session_live(true);
+                let _epoch = guard.begin_final();
                 entered.store(true, Ordering::SeqCst);
                 if let Some(rx) = blocker.lock().unwrap_or_else(|err| err.into_inner()).take() {
                     let _ = rx.recv();
                 }
+                drop(guard);
                 done.store(true, Ordering::SeqCst);
             },
         );
@@ -2965,10 +3352,7 @@ mod tests {
             "the first press never reached begin_dictation"
         );
         assert!(
-            wait_until(|| {
-                engine.lock().unwrap_or_else(|err| err.into_inner()).phase()
-                    == DictationPhase::Recording
-            }),
+            wait_until(|| control.phase() == DictationPhase::Recording),
             "the hold never became Recording"
         );
         tx.send(release).expect("release");
@@ -2976,21 +3360,34 @@ mod tests {
             wait_until(|| finish_entered.load(Ordering::SeqCst)),
             "the final pass never started"
         );
-        {
-            let mut guard = engine.lock().unwrap_or_else(|err| err.into_inner());
-            guard.abandon_stuck_final();
-            assert_eq!(guard.phase(), DictationPhase::Idle);
-            assert!(!guard.session_live);
-        }
+        assert_eq!(
+            engine.holder_name(),
+            "final-compute",
+            "the stuck final released the engine mutex"
+        );
+        assert!(
+            engine.try_lock("watchdog").is_none(),
+            "the watchdog could take the engine mutex the Mac log could not"
+        );
+        let overlay = reset_abandoned_session(&control);
+        assert_eq!(overlay.phase, DictationPhase::Idle);
+        assert_eq!(overlay.error, RECOGNITION_TIMEOUT_NOTICE);
+        assert_eq!(control.phase(), DictationPhase::Idle);
+        assert!(!control.is_live());
         tx.send(press).expect("second press");
         assert!(
-            wait_until(|| begins.load(Ordering::SeqCst) >= 2),
+            wait_until(|| { results.lock().unwrap_or_else(|err| err.into_inner()).len() >= 2 }),
             "the press after the timeout stayed queued behind the stuck final"
         );
         let second = results.lock().unwrap_or_else(|err| err.into_inner())[1].clone();
         assert!(
             !second.contains("already recording"),
             "the next press was rejected: {second}"
+        );
+        assert_eq!(
+            control.phase(),
+            DictationPhase::Recording,
+            "the next press did not start recording"
         );
         assert!(
             !finish_done.load(Ordering::SeqCst),

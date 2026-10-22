@@ -2,14 +2,16 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, RwLock};
 
 use smartvoice_core::{
-    build_catalog, catalog_query_offline, detect_hardware, host_info_for, known_key_names,
-    model_status_for, BackendKind, BackendStatus, CatalogModel, DictationOutcome, DictationPhase,
-    DownloadSnap, Drafted, EndpointView, Engine, FallbackDecideReport, FallbackDecision,
-    HardwareInfo, HostInfo, HotkeyAction, HotkeyEvent, ReleaseStep, Role, Settings, TestReport,
-    APP_NAME, BATCH_FALLBACK_NOTICE, FINAL_PASS_TIMEOUT, RECOGNITION_TIMEOUT_NOTICE, STATUS_EVENT,
+    begin_without_engine_lock, build_catalog, catalog_query_offline, detect_hardware,
+    host_info_for, known_key_names, model_status_for, reset_abandoned_session, BackendKind,
+    BackendStatus, CatalogModel, DictationOutcome, DictationPhase, DownloadSnap, Drafted,
+    EndpointView, Engine, EngineGuard, EngineLock, FallbackDecideReport, FallbackDecision,
+    HardwareInfo, HostInfo, HotkeyAction, HotkeyEvent, ReleaseStep, Role, SessionControl, Settings,
+    TestReport, APP_NAME, BATCH_FALLBACK_NOTICE, FINAL_PASS_TIMEOUT, RECOGNITION_TIMEOUT_NOTICE,
+    STATUS_EVENT,
 };
 use smartvoice_core::{stream_log_enabled, stream_trace};
-use smartvoice_hotkey::{DictationActivity, HotkeyWatcher, KeyBinding};
+use smartvoice_hotkey::{DictationActivity, HotkeyWatcher};
 use smartvoice_kb::{
     select_cards, CardCommandError, CardQuery, CorrectionEvent, DuplicateHit, EntityCard,
     ImportReport, RetrievalLogEntry,
@@ -22,7 +24,12 @@ use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 struct AppState {
-    engine: Arc<Mutex<Engine>>,
+    engine: Arc<EngineLock>,
+    /// Phase, live flag, and epoch. The hotkey pump and the watchdog use this
+    /// instead of `engine`.
+    control: Arc<SessionControl>,
+    /// Microphone. A stuck engine mutex must not block the next press from recording.
+    capture: Arc<Mutex<smartvoice_audio::AudioCapture>>,
     /// Same allocation as `Engine::settings_handle`. Not held across inference.
     settings: Arc<RwLock<Settings>>,
     /// Same allocation as `Engine::cards_handle`.
@@ -36,25 +43,23 @@ struct AppState {
 /// UI commands give up instead of sitting behind warmup or capture start.
 const ENGINE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(8);
 
-fn lock_for<'a>(
-    engine: &'a Mutex<Engine>,
-    name: &str,
-) -> Result<std::sync::MutexGuard<'a, Engine>, String> {
+fn lock_for<'a>(engine: &'a EngineLock, name: &'static str) -> Result<EngineGuard<'a>, String> {
     let waited = std::time::Instant::now();
     loop {
-        match engine.try_lock() {
-            Ok(guard) => {
+        match engine.try_lock(name) {
+            Some(guard) => {
                 let wait_ms = waited.elapsed().as_millis();
                 if wait_ms >= 30 {
                     eprintln!("smartvoice: ui {name} engine lock wait_ms={wait_ms}");
                 }
                 return Ok(guard);
             }
-            Err(std::sync::TryLockError::Poisoned(err)) => return Ok(err.into_inner()),
-            Err(std::sync::TryLockError::WouldBlock) => {
+            None => {
                 if waited.elapsed() >= ENGINE_LOCK_WAIT {
                     eprintln!(
-                        "smartvoice: ui {name} engine lock wait_ms={}",
+                        "smartvoice: t={} step=engine-lock-busy waiter={name} holder={} wait_ms={}",
+                        desktop_ms(),
+                        engine.holder_name(),
                         waited.elapsed().as_millis()
                     );
                     return Err("界面正忙，请再试一次".into());
@@ -65,11 +70,7 @@ fn lock_for<'a>(
     }
 }
 
-async fn with_engine<T, F>(
-    engine: Arc<Mutex<Engine>>,
-    name: &'static str,
-    f: F,
-) -> Result<T, String>
+async fn with_engine<T, F>(engine: Arc<EngineLock>, name: &'static str, f: F) -> Result<T, String>
 where
     T: Send + 'static,
     F: FnOnce(&mut Engine) -> Result<T, String> + Send + 'static,
@@ -145,15 +146,7 @@ fn emit_kb(app: &AppHandle, reason: &str) {
 fn emit_state(app: &AppHandle, extra: Option<UiState>) {
     let state = extra.unwrap_or_else(|| {
         let guard = app.state::<AppState>();
-        let phase = if let Ok(engine) = guard.engine.try_lock() {
-            engine.phase()
-        } else {
-            guard
-                .phase
-                .read()
-                .unwrap_or_else(|err| err.into_inner())
-                .clone()
-        };
+        let phase = guard.control.phase();
         ui(phase, None, None, HotkeyWatcher::probe().is_ok())
     });
     *app.state::<AppState>()
@@ -206,30 +199,62 @@ fn desktop_ms() -> u128 {
 
 fn begin_locked(app: &AppHandle) -> Result<(), String> {
     let state = app.state::<AppState>();
-    let mut engine = match state.engine.lock() {
-        Ok(engine) => engine,
-        Err(err) => {
+    let control = Arc::clone(&state.control);
+    let capture = Arc::clone(&state.capture);
+    let settings = state
+        .settings
+        .read()
+        .unwrap_or_else(|err| err.into_inner())
+        .clone();
+    // The pump must not sit on the engine mutex. 200ms is the budget; a stuck
+    // final that still holds it starts the microphone on the capture mutex.
+    if let Some(mut engine) = state
+        .engine
+        .try_lock_for("begin", std::time::Duration::from_millis(200))
+    {
+        if let Err(err) = engine.begin_dictation() {
             let message = err.to_string();
+            let missing_mic = message.contains("no input device");
+            if missing_mic && !matches!(engine.phase(), DictationPhase::Recording) {
+                engine.set_phase(DictationPhase::Recording);
+                engine.set_session_live(true);
+            }
+            if !missing_mic {
+                eprintln!(
+                    "smartvoice: t={} step=begin-dictation result=err reason={message}",
+                    desktop_ms()
+                );
+                return Err(message);
+            }
             eprintln!(
-                "smartvoice: t={} step=begin-dictation result=err reason=engine-lock {message}",
+                "smartvoice: t={} step=begin-dictation result=ok phase=Recording mic=absent",
                 desktop_ms()
             );
-            return Err(message);
+        } else {
+            eprintln!(
+                "smartvoice: t={} step=begin-dictation result=ok phase=Recording",
+                desktop_ms()
+            );
         }
-    };
-    if let Err(err) = engine.begin_dictation() {
-        let message = err.to_string();
-        eprintln!(
-            "smartvoice: t={} step=begin-dictation result=err reason={message}",
-            desktop_ms()
+        drop(engine);
+        emit_state(
+            app,
+            Some(ui(
+                DictationPhase::Recording,
+                None,
+                None,
+                HotkeyWatcher::probe().is_ok(),
+            )),
         );
-        return Err(message);
+        spawn_level_pump(app);
+        return Ok(());
     }
     eprintln!(
-        "smartvoice: t={} step=begin-dictation result=ok phase=Recording",
-        desktop_ms()
+        "smartvoice: t={} step=engine-lock-busy waiter=begin holder={} wait_ms=200",
+        desktop_ms(),
+        state.engine.holder_name()
     );
-    drop(engine);
+    begin_without_engine_lock(&control, &capture, &settings).map_err(|err| err.to_string())?;
     emit_state(
         app,
         Some(ui(
@@ -240,7 +265,37 @@ fn begin_locked(app: &AppHandle) -> Result<(), String> {
         )),
     );
     spawn_level_pump(app);
+    spawn_begin_retry(app);
     Ok(())
+}
+
+/// Finish session setup once the engine mutex the stuck final is holding frees.
+fn spawn_begin_retry(app: &AppHandle) {
+    let app = app.clone();
+    std::thread::Builder::new()
+        .name("smartvoice-begin-retry".into())
+        .spawn(move || {
+            let state = app.state::<AppState>();
+            let mut engine = state.engine.lock_traced("begin-retry");
+            if !matches!(
+                engine.phase(),
+                DictationPhase::Idle | DictationPhase::Recording
+            ) {
+                return;
+            }
+            if let Err(err) = engine.begin_dictation() {
+                eprintln!(
+                    "smartvoice: t={} step=begin-dictation result=err reason={err} retry=1",
+                    desktop_ms()
+                );
+            } else {
+                eprintln!(
+                    "smartvoice: t={} step=begin-dictation result=ok phase=Recording retry=1",
+                    desktop_ms()
+                );
+            }
+        })
+        .expect("begin retry");
 }
 
 /// `audio://level` at ~30 Hz while the phase stays `recording`.
@@ -258,15 +313,19 @@ fn spawn_level_pump(app: &AppHandle) {
             if state.level_epoch.load(Ordering::Relaxed) != epoch {
                 break;
             }
-            let Ok(engine) = state.engine.try_lock() else {
-                continue;
-            };
-            if !matches!(engine.phase(), DictationPhase::Recording) {
+            if !matches!(state.control.phase(), DictationPhase::Recording) {
                 break;
             }
-            let level = engine.audio_level();
-            let partials = engine.take_partials();
-            drop(engine);
+            let level = state
+                .capture
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .level();
+            let partials = state
+                .engine
+                .try_lock("level")
+                .map(|engine| engine.take_partials())
+                .unwrap_or_default();
             let _ = app.emit("audio://level", level);
             for partial in partials {
                 let _ = app.emit("dictation-partial", partial);
@@ -292,36 +351,38 @@ fn spawn_final_watch(app: &AppHandle) -> Arc<AtomicBool> {
             if already {
                 return;
             }
-            // The engine lock is not held across whisper_full. Retry briefly in
-            // case release is still classifying the take, then reset everything
-            // the stuck call was sitting on: phase, permit, and a fresh runtime.
+            // Phase, live, and epoch do not take the engine mutex. The overlay
+            // matches that reset even when whisper_full still holds the mutex.
             let state = watch_app.state::<AppState>();
-            let mut abandoned = false;
-            for _ in 0..40 {
-                if let Ok(mut engine) = state.engine.try_lock() {
-                    engine.abandon_stuck_final();
-                    abandoned = true;
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(25));
-            }
-            if abandoned {
-                eprintln!("smartvoice: t={} step=watchdog-reset-done", desktop_ms());
-            } else {
-                eprintln!(
-                    "smartvoice: t={} step=final-abandon engine-lock-busy",
-                    desktop_ms()
-                );
-            }
+            let abandoned = reset_abandoned_session(&state.control);
             emit_state(
                 &watch_app,
                 Some(ui(
-                    DictationPhase::Idle,
+                    abandoned.phase,
                     None,
-                    Some(RECOGNITION_TIMEOUT_NOTICE.to_string()),
+                    Some(abandoned.error.to_string()),
                     HotkeyWatcher::probe().is_ok(),
                 )),
             );
+            let mut logged = false;
+            let mut last_log = std::time::Instant::now();
+            loop {
+                if let Some(mut engine) = state.engine.try_lock("watchdog") {
+                    engine.finish_abandon(abandoned.epoch);
+                    eprintln!("smartvoice: t={} step=watchdog-reset-done", desktop_ms());
+                    break;
+                }
+                if !logged || last_log.elapsed() >= std::time::Duration::from_secs(1) {
+                    eprintln!(
+                        "smartvoice: t={} step=engine-lock-busy waiter=watchdog holder={}",
+                        desktop_ms(),
+                        state.engine.holder_name()
+                    );
+                    logged = true;
+                    last_log = std::time::Instant::now();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
         })
         .expect("final budget");
     finished
@@ -351,8 +412,7 @@ fn publish_outcome(app: &AppHandle, out: DictationOutcome, hotkey_ok: bool) -> D
     let applied_cards = app
         .state::<AppState>()
         .engine
-        .try_lock()
-        .ok()
+        .try_lock("reader")
         .and_then(|engine| engine.retrieval_debug(&history_id).ok())
         .unwrap_or_default()
         .into_iter()
@@ -381,22 +441,7 @@ fn publish_outcome(app: &AppHandle, out: DictationOutcome, hotkey_ok: bool) -> D
 fn finish_locked(app: &AppHandle) -> Result<DictationOutcome, String> {
     let hotkey_ok = HotkeyWatcher::probe().is_ok();
     let state = app.state::<AppState>();
-    let mut engine = match state.engine.lock() {
-        Ok(engine) => engine,
-        Err(err) => {
-            let message = err.to_string();
-            emit_state(
-                app,
-                Some(ui(
-                    DictationPhase::Idle,
-                    None,
-                    Some(message.clone()),
-                    hotkey_ok,
-                )),
-            );
-            return Err(message);
-        }
-    };
+    let mut engine = state.engine.lock_traced("finish-release");
     let step = match engine.begin_release() {
         Ok(step) => step,
         Err(err) => {
@@ -429,10 +474,7 @@ fn finish_locked(app: &AppHandle) -> Result<DictationOutcome, String> {
     let finished = spawn_final_watch(app);
     stream_trace("step=final-dispatch");
     let state = app.state::<AppState>();
-    let mut engine = match state.engine.lock() {
-        Ok(engine) => engine,
-        Err(err) => return fail_idle(app, hotkey_ok, &finished, err.to_string()),
-    };
+    let mut engine = state.engine.lock_traced("finish-draft");
     let drafted = match engine.draft_joined(pending) {
         Ok(drafted) => drafted,
         Err(err) => {
@@ -492,10 +534,7 @@ fn finish_locked(app: &AppHandle) -> Result<DictationOutcome, String> {
         desktop_ms()
     );
     let state = app.state::<AppState>();
-    let mut engine = match state.engine.lock() {
-        Ok(engine) => engine,
-        Err(err) => return fail_idle(app, hotkey_ok, &finished, err.to_string()),
-    };
+    let mut engine = state.engine.lock_traced("finish-commit");
     if finished.swap(true, Ordering::SeqCst) {
         drop(engine);
         let t = std::time::SystemTime::now()
@@ -533,7 +572,7 @@ async fn get_settings(state: State<'_, AppState>) -> Result<Settings, String> {
     let snap = Arc::clone(&state.settings);
     let started = std::time::Instant::now();
     let settings = tauri::async_runtime::spawn_blocking(move || {
-        if let Ok(engine) = engine.try_lock() {
+        if let Some(engine) = engine.try_lock("reader") {
             engine.settings_view()
         } else {
             snap.read().unwrap_or_else(|err| err.into_inner()).clone()
@@ -592,19 +631,11 @@ fn list_hotkeys() -> Vec<String> {
 
 #[tauri::command(rename_all = "snake_case")]
 async fn get_phase(state: State<'_, AppState>) -> Result<UiState, String> {
-    let engine = Arc::clone(&state.engine);
+    let control = Arc::clone(&state.control);
     let phase_snap = Arc::clone(&state.phase);
     tauri::async_runtime::spawn_blocking(move || {
-        let phase = if let Ok(engine) = engine.try_lock() {
-            let phase = engine.phase();
-            *phase_snap.write().unwrap_or_else(|err| err.into_inner()) = phase.clone();
-            phase
-        } else {
-            phase_snap
-                .read()
-                .unwrap_or_else(|err| err.into_inner())
-                .clone()
-        };
+        let phase = control.phase();
+        *phase_snap.write().unwrap_or_else(|err| err.into_inner()) = phase.clone();
         Ok(ui(phase, None, None, HotkeyWatcher::probe().is_ok()))
     })
     .await
@@ -617,7 +648,7 @@ async fn model_status(state: State<'_, AppState>) -> Result<smartvoice_asr::Mode
     let settings = Arc::clone(&state.settings);
     let models_dir = state.models_dir.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        if let Ok(engine) = engine.try_lock() {
+        if let Some(engine) = engine.try_lock("reader") {
             return engine.model_status().map_err(|err| err.to_string());
         }
         let settings = settings.read().unwrap_or_else(|err| err.into_inner());
@@ -681,7 +712,7 @@ async fn list_cards(
         limit: limit.unwrap_or(200),
     };
     tauri::async_runtime::spawn_blocking(move || {
-        if let Ok(engine) = engine.try_lock() {
+        if let Some(engine) = engine.try_lock("reader") {
             return engine.list_cards(query).map_err(|err| err.to_string());
         }
         let cards = snap.read().unwrap_or_else(|err| err.into_inner());
@@ -695,9 +726,7 @@ async fn list_cards(
 async fn upsert_card(app: AppHandle, card: EntityCard) -> Result<EntityCard, CardCommandError> {
     let engine = Arc::clone(&app.state::<AppState>().engine);
     let saved = tauri::async_runtime::spawn_blocking(move || {
-        let mut engine = engine.lock().map_err(|err| CardCommandError::Other {
-            message: err.to_string(),
-        })?;
+        let mut engine = engine.lock_traced("upsert-card");
         match engine.upsert_card(card) {
             Ok(saved) => Ok(saved),
             Err(smartvoice_core::CoreError::Kb(err)) => Err(CardCommandError::from(err)),
@@ -957,7 +986,7 @@ async fn host_info(state: State<'_, AppState>) -> Result<HostInfo, String> {
     let models_dir = state.models_dir.clone();
     let started = std::time::Instant::now();
     let info = tauri::async_runtime::spawn_blocking(move || {
-        if let Ok(engine) = engine.try_lock() {
+        if let Some(engine) = engine.try_lock("reader") {
             return engine.host_info();
         }
         let settings = settings.read().unwrap_or_else(|err| err.into_inner());
@@ -976,7 +1005,7 @@ async fn model_catalog(state: State<'_, AppState>) -> Result<Vec<CatalogModel>, 
     let models_dir = state.models_dir.clone();
     let started = std::time::Instant::now();
     let rows = tauri::async_runtime::spawn_blocking(move || {
-        if let Ok(engine) = engine.try_lock() {
+        if let Some(engine) = engine.try_lock("reader") {
             return engine.model_catalog();
         }
         let settings = settings.read().unwrap_or_else(|err| err.into_inner());
@@ -1092,7 +1121,7 @@ async fn download_model(app: AppHandle, id: String) -> Result<(), String> {
         engine
             .spawn_download(&id, move |snap: DownloadSnap| {
                 if snap.state == "done" {
-                    if let Ok(engine) = app.state::<AppState>().engine.lock() {
+                    if let Some(engine) = app.state::<AppState>().engine.try_lock("download-done") {
                         engine.mark_verified(&snap.id);
                     }
                 }
@@ -1165,8 +1194,7 @@ fn spawn_endpoint_refresh(app: &AppHandle, missing: Vec<String>, probes: Vec<Str
             let secrets = app
                 .state::<AppState>()
                 .engine
-                .lock()
-                .ok()
+                .try_lock("endpoint-secrets")
                 .map(|engine| engine.secrets_handle());
             if let Some(secrets) = secrets {
                 let accounts = missing;
@@ -1185,7 +1213,7 @@ fn spawn_endpoint_refresh(app: &AppHandle, missing: Vec<String>, probes: Vec<Str
                 })
                 .await
                 .unwrap_or_default();
-                if let Ok(engine) = app.state::<AppState>().engine.lock() {
+                if let Some(engine) = app.state::<AppState>().engine.try_lock("endpoint-remember") {
                     engine.remember_secrets(&pairs);
                     let _ = app.emit("endpoints-updated", engine.list_endpoints(None));
                 }
@@ -1196,7 +1224,7 @@ fn spawn_endpoint_refresh(app: &AppHandle, missing: Vec<String>, probes: Vec<Str
             tauri::async_runtime::spawn(async move {
                 let job = {
                     let state = app.state::<AppState>();
-                    let Ok(engine) = state.engine.lock() else {
+                    let Some(engine) = state.engine.try_lock("probe-job") else {
                         return;
                     };
                     let Ok(job) = engine.probe_job(&id) else {
@@ -1222,7 +1250,7 @@ fn spawn_endpoint_refresh(app: &AppHandle, missing: Vec<String>, probes: Vec<Str
                 let Ok(report) = report else {
                     return;
                 };
-                if let Ok(engine) = app.state::<AppState>().engine.lock() {
+                if let Some(engine) = app.state::<AppState>().engine.try_lock("store-probe") {
                     if engine.store_probe(&id, &report).is_ok() {
                         let _ = app.emit("endpoints-updated", engine.list_endpoints(None));
                     }
@@ -1355,14 +1383,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                     .name("smartvoice-tray-record".into())
                     .spawn(move || {
                         let state = app.state::<AppState>();
-                        let recording = if let Ok(engine) = state.engine.try_lock() {
-                            matches!(engine.phase(), DictationPhase::Recording)
-                        } else {
-                            matches!(
-                                *state.phase.read().unwrap_or_else(|err| err.into_inner()),
-                                DictationPhase::Recording
-                            )
-                        };
+                        let recording = matches!(state.control.phase(), DictationPhase::Recording);
                         if recording {
                             let _ = finish_locked(&app);
                         } else {
@@ -1385,7 +1406,7 @@ fn setup_backend_poll(app: &AppHandle) {
         .spawn(move || loop {
             std::thread::sleep(std::time::Duration::from_secs(2));
             let state = handle.state::<AppState>();
-            let Ok(mut engine) = state.engine.try_lock() else {
+            let Some(mut engine) = state.engine.try_lock("backend-poll") else {
                 continue;
             };
             if !engine.wants_backend_poll() {
@@ -1399,7 +1420,7 @@ fn setup_backend_poll(app: &AppHandle) {
 fn setup_backend_events(app: &AppHandle) {
     let handle = app.clone();
     let state = app.state::<AppState>();
-    let engine = state.engine.lock().expect("engine lock");
+    let engine = state.engine.lock_traced("setup-backend");
     engine.set_backend_listener(Arc::new(move |status| {
         let _ = handle.emit(STATUS_EVENT, status);
     }));
@@ -1408,11 +1429,7 @@ fn setup_backend_events(app: &AppHandle) {
 
 fn setup_hotkeys(app: &AppHandle) {
     let state = app.state::<AppState>();
-    let binding = state
-        .engine
-        .lock()
-        .map(|e| e.hotkey_binding())
-        .unwrap_or_else(|_| KeyBinding::default_dictation());
+    let binding = state.engine.lock_traced("setup-hotkeys").hotkey_binding();
     state.hotkeys.set_bindings(vec![binding]);
     let (tx, rx) = mpsc::channel::<HotkeyEvent>();
     let activity_app = app.clone();
@@ -1432,15 +1449,11 @@ fn setup_hotkeys(app: &AppHandle) {
                 .find(|binding| binding.action == HotkeyAction::Dictation)
                 .map(|binding| binding.hold_to_talk)
                 .unwrap_or(true);
-            let activity = state
-                .engine
-                .lock()
-                .map(|engine| match engine.phase() {
-                    DictationPhase::Idle => DictationActivity::Idle,
-                    DictationPhase::Recording => DictationActivity::Recording,
-                    _ => DictationActivity::Busy,
-                })
-                .unwrap_or(DictationActivity::Busy);
+            let activity = match state.control.phase() {
+                DictationPhase::Idle => DictationActivity::Idle,
+                DictationPhase::Recording => DictationActivity::Recording,
+                _ => DictationActivity::Busy,
+            };
             (hold_to_talk, activity)
         },
         move || {
@@ -1482,10 +1495,14 @@ pub fn run() {
 
     let settings = engine.settings_handle();
     let cards = engine.cards_handle();
+    let control = engine.session_control();
+    let capture = engine.capture_handle();
     let models_dir = engine.paths.models_dir.clone();
     tauri::Builder::default()
         .manage(AppState {
-            engine: Arc::new(Mutex::new(engine)),
+            engine: Arc::new(EngineLock::new(engine)),
+            control,
+            capture,
             settings,
             cards,
             phase: Arc::new(RwLock::new(DictationPhase::Idle)),
