@@ -9,9 +9,7 @@ use smartvoice_core::{
     APP_NAME, BATCH_FALLBACK_NOTICE, FINAL_PASS_TIMEOUT, RECOGNITION_TIMEOUT_NOTICE, STATUS_EVENT,
 };
 use smartvoice_core::{stream_log_enabled, stream_trace};
-use smartvoice_hotkey::{
-    dictation_hotkey_effect, DictationActivity, DictationHotkeyEffect, HotkeyWatcher, KeyBinding,
-};
+use smartvoice_hotkey::{DictationActivity, HotkeyWatcher, KeyBinding};
 use smartvoice_kb::{
     select_cards, CardCommandError, CardQuery, CorrectionEvent, DuplicateHit, EntityCard,
     ImportReport, RetrievalLogEntry,
@@ -199,10 +197,38 @@ fn configure_overlay(app: &AppHandle) {
     let _ = overlay.set_shadow(false);
 }
 
+fn desktop_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or(0)
+}
+
 fn begin_locked(app: &AppHandle) -> Result<(), String> {
     let state = app.state::<AppState>();
-    let mut engine = state.engine.lock().map_err(|e| e.to_string())?;
-    engine.begin_dictation().map_err(|e| e.to_string())?;
+    let mut engine = match state.engine.lock() {
+        Ok(engine) => engine,
+        Err(err) => {
+            let message = err.to_string();
+            eprintln!(
+                "smartvoice: t={} step=begin-dictation result=err reason=engine-lock {message}",
+                desktop_ms()
+            );
+            return Err(message);
+        }
+    };
+    if let Err(err) = engine.begin_dictation() {
+        let message = err.to_string();
+        eprintln!(
+            "smartvoice: t={} step=begin-dictation result=err reason={message}",
+            desktop_ms()
+        );
+        return Err(message);
+    }
+    eprintln!(
+        "smartvoice: t={} step=begin-dictation result=ok phase=Recording",
+        desktop_ms()
+    );
     drop(engine);
     emit_state(
         app,
@@ -257,7 +283,13 @@ fn spawn_final_watch(app: &AppHandle) -> Arc<AtomicBool> {
         .name("smartvoice-final-budget".into())
         .spawn(move || {
             std::thread::sleep(FINAL_PASS_TIMEOUT + std::time::Duration::from_secs(5));
-            if finished_flag.swap(true, Ordering::SeqCst) {
+            let already = finished_flag.swap(true, Ordering::SeqCst);
+            eprintln!(
+                "smartvoice: t={} step=watchdog-fired already_finished={}",
+                desktop_ms(),
+                u8::from(already)
+            );
+            if already {
                 return;
             }
             // The engine lock is not held across whisper_full. Retry briefly in
@@ -273,12 +305,13 @@ fn spawn_final_watch(app: &AppHandle) -> Arc<AtomicBool> {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(25));
             }
-            if !abandoned {
-                let t = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|elapsed| elapsed.as_millis())
-                    .unwrap_or(0);
-                eprintln!("smartvoice: t={t} step=final-abandon engine-lock-busy");
+            if abandoned {
+                eprintln!("smartvoice: t={} step=watchdog-reset-done", desktop_ms());
+            } else {
+                eprintln!(
+                    "smartvoice: t={} step=final-abandon engine-lock-busy",
+                    desktop_ms()
+                );
             }
             emit_state(
                 &watch_app,
@@ -438,6 +471,10 @@ fn finish_locked(app: &AppHandle) -> Result<DictationOutcome, String> {
     let epoch = engine.begin_final();
     engine.arm_final_budget();
     drop(engine);
+    eprintln!(
+        "smartvoice: t={} step=finish-execute-enter epoch={epoch}",
+        desktop_ms()
+    );
     let app_clone = app.clone();
     let run = job.execute(move |received, total| {
         emit_state(
@@ -450,6 +487,10 @@ fn finish_locked(app: &AppHandle) -> Result<DictationOutcome, String> {
             )),
         );
     });
+    eprintln!(
+        "smartvoice: t={} step=finish-execute-return epoch={epoch}",
+        desktop_ms()
+    );
     let state = app.state::<AppState>();
     let mut engine = match state.engine.lock() {
         Ok(engine) => engine,
@@ -1374,48 +1415,48 @@ fn setup_hotkeys(app: &AppHandle) {
         .unwrap_or_else(|_| KeyBinding::default_dictation());
     state.hotkeys.set_bindings(vec![binding]);
     let (tx, rx) = mpsc::channel::<HotkeyEvent>();
-    let handle = app.clone();
-    std::thread::Builder::new()
-        .name("smartvoice-dictation".into())
-        .spawn(move || {
-            for event in rx {
-                if event.action != HotkeyAction::Dictation {
-                    continue;
-                }
-                // The tap callback only enqueues. Capture, ASR, KB, and paste run here,
-                // off the hotkey thread, and this path does not call TSM / HIToolbox.
-                let state = handle.state::<AppState>();
-                let hold_to_talk = state
-                    .hotkeys
-                    .bindings()
-                    .into_iter()
-                    .find(|binding| binding.action == HotkeyAction::Dictation)
-                    .map(|binding| binding.hold_to_talk)
-                    .unwrap_or(true);
-                let activity = state
-                    .engine
-                    .lock()
-                    .map(|engine| match engine.phase() {
-                        DictationPhase::Idle => DictationActivity::Idle,
-                        DictationPhase::Recording => DictationActivity::Recording,
-                        _ => DictationActivity::Busy,
-                    })
-                    .unwrap_or(DictationActivity::Busy);
-                match dictation_hotkey_effect(hold_to_talk, event.kind, activity) {
-                    DictationHotkeyEffect::Begin => {
-                        stream_trace(&format!("step=hotkey-down kind={:?}", event.kind));
-                        let _ = begin_locked(&handle);
-                    }
-                    DictationHotkeyEffect::Finish => {
-                        stream_trace(&format!("step=hotkey-up kind={:?}", event.kind));
-                        let _ = finish_locked(&handle);
-                    }
-                    DictationHotkeyEffect::Ignore => {}
-                }
-            }
-        })
-        .expect("dictation worker");
+    let activity_app = app.clone();
+    let begin_app = app.clone();
+    let finish_app = app.clone();
+    // Dropping the handle detaches the pump. `finish_locked` runs on
+    // smartvoice-final-pass so a Metal graph that never returns cannot keep
+    // the next Right Option queued on this thread.
+    let _pump = smartvoice_hotkey::spawn_dictation_pump(
+        rx,
+        move || {
+            let state = activity_app.state::<AppState>();
+            let hold_to_talk = state
+                .hotkeys
+                .bindings()
+                .into_iter()
+                .find(|binding| binding.action == HotkeyAction::Dictation)
+                .map(|binding| binding.hold_to_talk)
+                .unwrap_or(true);
+            let activity = state
+                .engine
+                .lock()
+                .map(|engine| match engine.phase() {
+                    DictationPhase::Idle => DictationActivity::Idle,
+                    DictationPhase::Recording => DictationActivity::Recording,
+                    _ => DictationActivity::Busy,
+                })
+                .unwrap_or(DictationActivity::Busy);
+            (hold_to_talk, activity)
+        },
+        move || {
+            let _ = begin_locked(&begin_app);
+        },
+        move || {
+            let _ = finish_locked(&finish_app);
+        },
+    );
     match state.hotkeys.spawn(move |event: HotkeyEvent| {
+        eprintln!(
+            "smartvoice: t={} step=hotkey-recv kind={:?} action={:?}",
+            desktop_ms(),
+            event.kind,
+            event.action
+        );
         let _ = tx.send(event);
     }) {
         Ok(_) => {}

@@ -832,19 +832,34 @@ impl Engine {
             self.final_epoch = 1;
         }
         let epoch = self.final_epoch;
+        eprintln!("smartvoice: t={} step=reset-epoch epoch={epoch}", wall_ms());
         self.detach_rolling();
-        if self.capture.is_running() {
+        eprintln!("smartvoice: t={} step=reset-draft", wall_ms());
+        let mic_was_running = self.capture.is_running();
+        if mic_was_running {
             self.capture.release_input();
             let _ = self.capture.stop();
         }
+        eprintln!(
+            "smartvoice: t={} step=reset-mic stopped={}",
+            wall_ms(),
+            u8::from(mic_was_running)
+        );
         self.session_live = false;
         self.session = None;
         self.session_notice = None;
+        eprintln!("smartvoice: t={} step=reset-session live=0", wall_ms());
         self.phase = DictationPhase::Idle;
+        eprintln!("smartvoice: t={} step=reset-phase phase=Idle", wall_ms());
         // Swap the runtime before `release_session`, which takes the slot lock
         // the stuck `whisper_full` is still holding.
         self.backends.abandon_stuck_asr();
+        eprintln!("smartvoice: t={} step=reset-backend fresh=1", wall_ms());
         self.backends.set_dictation_live(false);
+        eprintln!(
+            "smartvoice: t={} step=reset-dictation-live live=0",
+            wall_ms()
+        );
         self.flush_deferred_profile();
         eprintln!(
             "smartvoice: t={} step=final-abandon epoch={epoch} phase=Idle gpu=released next=begin-dictation",
@@ -2857,6 +2872,133 @@ mod tests {
 
         drop(block_tx);
         worker.join().expect("stuck final");
+    }
+
+    #[test]
+    fn hotkey_pump_reaches_begin_while_the_final_never_returns() {
+        use smartvoice_hotkey::{
+            spawn_dictation_pump, DictationActivity, HotkeyAction, HotkeyEvent, KeyEventKind,
+        };
+        use std::sync::atomic::AtomicUsize;
+
+        let engine = Arc::new(Mutex::new(scripted(unique_paths(), "下一句")));
+        engine
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .settings
+            .asr_warmup = false;
+        let begins = Arc::new(AtomicUsize::new(0));
+        let results = Arc::new(Mutex::new(Vec::<String>::new()));
+        let finish_entered = Arc::new(AtomicBool::new(false));
+        let finish_done = Arc::new(AtomicBool::new(false));
+        let (unblock_tx, block_rx) = mpsc::channel::<()>();
+        let block_rx = Arc::new(Mutex::new(Some(block_rx)));
+        let (tx, rx) = mpsc::channel();
+
+        let engine_act = Arc::clone(&engine);
+        let engine_begin = Arc::clone(&engine);
+        let begins_begin = Arc::clone(&begins);
+        let results_begin = Arc::clone(&results);
+        let engine_finish = Arc::clone(&engine);
+        let entered = Arc::clone(&finish_entered);
+        let done = Arc::clone(&finish_done);
+        let blocker = Arc::clone(&block_rx);
+        let pump = spawn_dictation_pump(
+            rx,
+            move || {
+                let phase = engine_act
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .phase();
+                let activity = match phase {
+                    DictationPhase::Idle => DictationActivity::Idle,
+                    DictationPhase::Recording => DictationActivity::Recording,
+                    _ => DictationActivity::Busy,
+                };
+                (true, activity)
+            },
+            move || {
+                let n = begins_begin.fetch_add(1, Ordering::SeqCst);
+                let mut guard = engine_begin.lock().unwrap_or_else(|err| err.into_inner());
+                let label = match guard.begin_dictation() {
+                    Ok(()) => "ok".to_string(),
+                    Err(err) => err.to_string(),
+                };
+                results_begin
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .push(label);
+                // CI has no microphone, so a press that reached the engine does not
+                // open a device. Mark the hold anyway; the release is what starts
+                // the final that must not block the next press.
+                if n == 0 && !matches!(guard.phase(), DictationPhase::Recording) {
+                    guard.phase = DictationPhase::Recording;
+                    guard.session_live = true;
+                }
+            },
+            move || {
+                {
+                    let mut guard = engine_finish.lock().unwrap_or_else(|err| err.into_inner());
+                    guard.phase = DictationPhase::Transcribing;
+                    guard.session_live = true;
+                    let _epoch = guard.begin_final();
+                }
+                entered.store(true, Ordering::SeqCst);
+                if let Some(rx) = blocker.lock().unwrap_or_else(|err| err.into_inner()).take() {
+                    let _ = rx.recv();
+                }
+                done.store(true, Ordering::SeqCst);
+            },
+        );
+
+        let press = HotkeyEvent {
+            action: HotkeyAction::Dictation,
+            kind: KeyEventKind::Press,
+        };
+        let release = HotkeyEvent {
+            action: HotkeyAction::Dictation,
+            kind: KeyEventKind::Release,
+        };
+        tx.send(press.clone()).expect("press");
+        assert!(
+            wait_until(|| begins.load(Ordering::SeqCst) >= 1),
+            "the first press never reached begin_dictation"
+        );
+        assert!(
+            wait_until(|| {
+                engine.lock().unwrap_or_else(|err| err.into_inner()).phase()
+                    == DictationPhase::Recording
+            }),
+            "the hold never became Recording"
+        );
+        tx.send(release).expect("release");
+        assert!(
+            wait_until(|| finish_entered.load(Ordering::SeqCst)),
+            "the final pass never started"
+        );
+        {
+            let mut guard = engine.lock().unwrap_or_else(|err| err.into_inner());
+            guard.abandon_stuck_final();
+            assert_eq!(guard.phase(), DictationPhase::Idle);
+            assert!(!guard.session_live);
+        }
+        tx.send(press).expect("second press");
+        assert!(
+            wait_until(|| begins.load(Ordering::SeqCst) >= 2),
+            "the press after the timeout stayed queued behind the stuck final"
+        );
+        let second = results.lock().unwrap_or_else(|err| err.into_inner())[1].clone();
+        assert!(
+            !second.contains("already recording"),
+            "the next press was rejected: {second}"
+        );
+        assert!(
+            !finish_done.load(Ordering::SeqCst),
+            "the stuck final returned before the next press was handled"
+        );
+        let _ = unblock_tx.send(());
+        drop(tx);
+        pump.join().expect("dictation pump");
     }
 
     fn late_paste(engine: &Engine, text: &str) -> (WhisperJob, WhisperRun) {
