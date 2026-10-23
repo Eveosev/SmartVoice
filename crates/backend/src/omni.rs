@@ -536,6 +536,20 @@ fn http_warmup(endpoint: &str, model: &str) -> Result<(), String> {
         .map_err(|err| err.info.message_zh)
 }
 
+pub type OmniListener = Arc<dyn Fn(OmniSnapshot) + Send + Sync>;
+
+enum Down {
+    Restart,
+    GiveUp,
+    Stale,
+}
+
+enum ReadyPulse {
+    Healthy,
+    Restart,
+    GiveUp,
+}
+
 struct State {
     phase: OmniPhase,
     endpoint: String,
@@ -545,7 +559,10 @@ struct State {
     message_zh: String,
     detail: String,
     generation: u64,
+    /// Exits after Ready. Survives respawn; a fresh `Vec` per recursion never trips.
+    crashes: Vec<u64>,
     kill: Option<Arc<dyn KillChild>>,
+    listener: Option<OmniListener>,
 }
 
 #[derive(Clone)]
@@ -565,13 +582,22 @@ impl OmniSupervisor {
                 message_zh: OmniPhase::Stopped.label_zh().into(),
                 detail: String::new(),
                 generation: 0,
+                crashes: Vec::new(),
                 kill: None,
+                listener: None,
             })),
         }
     }
 
+    pub fn set_listener(&self, listener: OmniListener) {
+        self.lock().listener = Some(listener);
+    }
+
     pub fn snapshot(&self) -> OmniSnapshot {
-        let guard = self.lock();
+        Self::snap_of(&self.lock())
+    }
+
+    fn snap_of(guard: &State) -> OmniSnapshot {
         OmniSnapshot {
             phase: guard.phase,
             phase_zh: guard.phase.label_zh().into(),
@@ -580,6 +606,16 @@ impl OmniSupervisor {
             model_name: guard.model_name.clone(),
             message_zh: guard.message_zh.clone(),
             detail: guard.detail.clone(),
+        }
+    }
+
+    fn emit(&self) {
+        let (listener, snap) = {
+            let guard = self.lock();
+            (guard.listener.clone(), Self::snap_of(&guard))
+        };
+        if let Some(listener) = listener {
+            listener(snap);
         }
     }
 
@@ -596,10 +632,13 @@ impl OmniSupervisor {
         guard.message_zh = message.to_string();
         guard.detail = message.to_string();
         guard.endpoint.clear();
-        if let Some(kill) = guard.kill.take() {
-            drop(guard);
+        guard.crashes.clear();
+        let kill = guard.kill.take();
+        drop(guard);
+        if let Some(kill) = kill {
             kill.shutdown_and_kill();
         }
+        self.emit();
     }
 
     pub fn stop(&self) {
@@ -610,11 +649,13 @@ impl OmniSupervisor {
             guard.endpoint.clear();
             guard.message_zh = "已停止".into();
             guard.detail.clear();
+            guard.crashes.clear();
             guard.kill.take()
         };
         if let Some(kill) = kill {
             kill.shutdown_and_kill();
         }
+        self.emit();
     }
 
     /// Spawn the child on a background thread. Missing binaries fail immediately.
@@ -640,8 +681,10 @@ impl OmniSupervisor {
             guard.model_dir = req.model_dir.display().to_string();
             guard.message_zh = "正在启动".into();
             guard.detail.clear();
+            guard.crashes.clear();
             guard.generation
         };
+        self.emit();
         eprintln!(
             "smartvoice: sglang-omni starting model={} dir={}",
             req.model_name,
@@ -669,70 +712,130 @@ impl OmniSupervisor {
         _model_name: String,
         warmup: bool,
     ) {
-        let sup = self.clone();
-        let outcome = run_supervised(
-            || {
-                let io = spawn_process(&binary, &args)?;
-                if let Some(kill) = io.kill_handle() {
-                    sup.install_kill(gen, kill);
-                }
-                Ok(io)
-            },
-            http_health,
-            http_warmup,
-            RealClock::new(),
-            || sup.generation() != gen,
-            ReadyWait {
-                timeout: READY_TIMEOUT,
-                interval: HEALTH_INTERVAL,
-                warmup,
-            },
-        );
-        if self.generation() != gen {
-            drop(outcome.io);
-            return;
-        }
-        match outcome.phase {
-            OmniPhase::Ready => {
-                eprintln!(
-                    "smartvoice: sglang-omni ready endpoint={}",
-                    outcome.endpoint
-                );
-            }
-            OmniPhase::Failed => {
-                eprintln!("smartvoice: sglang-omni failed {}", outcome.message_zh);
-            }
-            OmniPhase::Stopped | OmniPhase::Starting => {}
-        }
-        self.publish(gen, &outcome);
-        if outcome.phase != OmniPhase::Ready {
-            return;
-        }
-        let Some(mut io) = outcome.io else {
-            return;
-        };
-        let mut crashes = Vec::new();
         let mut clock = RealClock::new();
         loop {
             if self.generation() != gen {
-                io.kill();
                 return;
             }
-            if io.try_exited().is_some() {
-                if allow_restart(&mut crashes, clock.stamp_ms()) {
-                    eprintln!("smartvoice: sglang-omni exited, restarting");
-                    drop(io);
-                    self.serve(gen, binary, args, _model_name, warmup);
+            let sup = self.clone();
+            let outcome = run_supervised(
+                || {
+                    let io = spawn_process(&binary, &args)?;
+                    if let Some(kill) = io.kill_handle() {
+                        sup.install_kill(gen, kill);
+                    }
+                    Ok(io)
+                },
+                http_health,
+                http_warmup,
+                RealClock::new(),
+                || sup.generation() != gen,
+                ReadyWait {
+                    timeout: READY_TIMEOUT,
+                    interval: HEALTH_INTERVAL,
+                    warmup,
+                },
+            );
+            if self.generation() != gen {
+                drop(outcome.io);
+                return;
+            }
+            match outcome.phase {
+                OmniPhase::Ready => {
+                    eprintln!(
+                        "smartvoice: sglang-omni ready endpoint={}",
+                        outcome.endpoint
+                    );
+                }
+                OmniPhase::Failed => {
+                    eprintln!("smartvoice: sglang-omni failed {}", outcome.message_zh);
+                }
+                OmniPhase::Stopped | OmniPhase::Starting => {}
+            }
+            let endpoint = outcome.endpoint.clone();
+            let model_name = outcome.model_name.clone();
+            self.publish(gen, &outcome);
+            if outcome.phase != OmniPhase::Ready {
+                return;
+            }
+            let Some(mut io) = outcome.io else {
+                return;
+            };
+            loop {
+                if self.generation() != gen {
+                    io.kill();
                     return;
                 }
+                let exited = io.try_exited().is_some();
+                let answer = if exited {
+                    HealthAnswer::Waiting
+                } else {
+                    http_health(&endpoint, &model_name)
+                };
+                match self.pulse_ready(gen, &mut *io, answer, clock.stamp_ms()) {
+                    ReadyPulse::Healthy => clock.sleep(HEALTH_INTERVAL),
+                    ReadyPulse::Restart => {
+                        eprintln!("smartvoice: sglang-omni exited, restarting");
+                        io.kill();
+                        break;
+                    }
+                    ReadyPulse::GiveUp => {
+                        io.kill();
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /// One observation after Ready. Crash timestamps stay on the supervisor.
+    fn pulse_ready(
+        &self,
+        gen: u64,
+        io: &mut dyn OmniIo,
+        health: HealthAnswer,
+        now_ms: u64,
+    ) -> ReadyPulse {
+        let down = io.try_exited().is_some() || !matches!(health, HealthAnswer::Ready);
+        if !down {
+            return ReadyPulse::Healthy;
+        }
+        match self.note_down(gen, now_ms) {
+            Down::Restart => ReadyPulse::Restart,
+            Down::GiveUp | Down::Stale => ReadyPulse::GiveUp,
+        }
+    }
+
+    /// Clear Ready before any respawn so `native_ready` is false while we wait.
+    fn note_down(&self, gen: u64, now_ms: u64) -> Down {
+        let restart = {
+            let mut guard = self.lock();
+            if guard.generation != gen {
+                return Down::Stale;
+            }
+            let restart = allow_restart(&mut guard.crashes, now_ms);
+            guard.endpoint.clear();
+            if restart {
+                guard.phase = OmniPhase::Starting;
+                guard.message_zh = "正在启动".into();
+                guard.detail.clear();
+            } else {
                 let message = format!(
                     "{}。听写继续用本地 whisper。",
                     describe(ErrorCode::SidecarCrashLoop, "", "crash loop").message_zh
                 );
-                self.publish_failed(gen, &message);
-                return;
+                guard.phase = OmniPhase::Failed;
+                guard.message_zh = message.clone();
+                guard.detail = message;
+                eprintln!("smartvoice: sglang-omni failed {}", guard.message_zh);
             }
-            clock.sleep(HEALTH_INTERVAL);
+            restart
+        };
+        self.emit();
+        if restart {
+            Down::Restart
+        } else {
+            Down::GiveUp
         }
     }
 
@@ -748,18 +851,8 @@ impl OmniSupervisor {
         }
         guard.message_zh = outcome.message_zh.clone();
         guard.detail = outcome.detail.clone();
-    }
-
-    fn publish_failed(&self, gen: u64, message: &str) {
-        let mut guard = self.lock();
-        if guard.generation != gen {
-            return;
-        }
-        guard.phase = OmniPhase::Failed;
-        guard.endpoint.clear();
-        guard.message_zh = message.to_string();
-        guard.detail = message.to_string();
-        eprintln!("smartvoice: sglang-omni failed {message}");
+        drop(guard);
+        self.emit();
     }
 
     fn install_kill(&self, gen: u64, kill: Arc<dyn KillChild>) {
@@ -1323,5 +1416,60 @@ mod tests {
         }
         assert_eq!(fs::read(marker.join("config.json")).unwrap(), before);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    fn mark_ready(sup: &OmniSupervisor) {
+        sup.publish(
+            0,
+            &RunOutcome {
+                phase: OmniPhase::Ready,
+                endpoint: "http://127.0.0.1:9/v1".into(),
+                model_name: "Qwen3-ASR-0.6B-hf".into(),
+                message_zh: "就绪".into(),
+                detail: String::new(),
+                restarts: 0,
+                io: None,
+            },
+        );
+    }
+
+    #[test]
+    fn third_exit_after_ready_stops_restarting() {
+        let sup = OmniSupervisor::new();
+        for n in 0..3 {
+            mark_ready(&sup);
+            assert!(sup.native_ready());
+            let mut child = ScriptIo::new(vec![], true);
+            let pulse = sup.pulse_ready(0, &mut child, HealthAnswer::Ready, n * 1_000);
+            assert!(!sup.native_ready());
+            assert!(sup.snapshot().endpoint.is_empty());
+            if n < 2 {
+                assert!(
+                    matches!(pulse, ReadyPulse::Restart),
+                    "exit {n} should restart"
+                );
+                assert_eq!(sup.snapshot().phase, OmniPhase::Starting);
+            } else {
+                assert!(matches!(pulse, ReadyPulse::GiveUp));
+                assert_eq!(sup.snapshot().phase, OmniPhase::Failed);
+                assert!(sup.snapshot().message_zh.contains("多次意外退出"));
+            }
+        }
+    }
+
+    #[test]
+    fn http_dead_while_the_child_is_alive_clears_ready() {
+        let sup = OmniSupervisor::new();
+        mark_ready(&sup);
+        let mut child = ScriptIo::new(vec![], false);
+        let pulse = sup.pulse_ready(0, &mut child, HealthAnswer::Waiting, 0);
+        assert!(matches!(pulse, ReadyPulse::Restart));
+        assert!(!sup.native_ready());
+        assert_eq!(sup.snapshot().phase, OmniPhase::Starting);
+        assert!(sup.snapshot().endpoint.is_empty());
+        assert!(
+            child.try_exited().is_none(),
+            "a dead HTTP check must not reap a live child"
+        );
     }
 }

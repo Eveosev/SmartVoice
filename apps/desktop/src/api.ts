@@ -710,6 +710,19 @@ export async function listenEndpoints(cb: (rows: EndpointView[]) => void): Promi
   }
 }
 
+export async function listenOmniStatus(cb: (snap: OmniStatus) => void): Promise<() => void> {
+  try {
+    if (typeof window !== "undefined" && window.__SV_MOCK_INVOKE__) return () => {};
+    const { listen } = await import("@tauri-apps/api/event");
+    const un = await listen<unknown>("omni-status", (event) => cb(normalizeOmni(event.payload)));
+    return () => {
+      un();
+    };
+  } catch {
+    return () => {};
+  }
+}
+
 export async function listenModelDownload(cb: (snap: DownloadSnap) => void): Promise<() => void> {
   try {
     if (typeof window !== "undefined" && window.__SV_MOCK_INVOKE__) return () => {};

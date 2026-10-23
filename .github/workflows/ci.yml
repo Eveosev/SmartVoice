@@ -124,6 +124,7 @@ jobs:
       - run: npm install
       - run: npm run typecheck
       - run: npm run lint
+      - run: npm run test:omni-status
 
   eval-stub:
     name: eval stub

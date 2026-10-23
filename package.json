@@ -12,7 +12,8 @@
     "ui": "npm run dev -w @smartvoice/desktop",
     "build": "npm run build -w @smartvoice/desktop",
     "typecheck": "npm run typecheck -w @smartvoice/desktop",
-    "lint": "npm run lint -w @smartvoice/desktop"
+    "lint": "npm run lint -w @smartvoice/desktop",
+    "test:omni-status": "npm run test:omni-status -w @smartvoice/desktop"
   },
   "engines": {
     "node": ">=20"

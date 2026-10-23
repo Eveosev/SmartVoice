@@ -3,6 +3,7 @@ import {
   api,
   listenEndpoints,
   listenModelDownload,
+  listenOmniStatus,
   type BackendStatus,
   type CatalogModel,
   type DownloadSnap,
@@ -310,19 +311,40 @@ export function ModelBackend() {
     settings?.asr_backend === "mlx_sidecar";
 
   useEffect(() => {
-    if (!omniActive || omni?.phase !== "starting") return;
+    let stop = () => {};
+    void listenOmniStatus((snap) => {
+      setOmni((prev) => {
+        if (prev?.phase !== snap.phase || prev?.endpoint !== snap.endpoint) {
+          void api.modelCatalog().then((rows) => {
+            pageCache.catalog = rows;
+            setCatalog(rows);
+          });
+        }
+        return snap;
+      });
+    }).then((unlisten) => {
+      stop = unlisten;
+    });
+    return () => stop();
+  }, []);
+
+  useEffect(() => {
+    if (!omniActive) return;
     const timer = window.setInterval(() => {
       void api.omniStatus().then((snap) => {
-        setOmni(snap);
-        if (snap.phase === "starting") return;
-        void api.modelCatalog().then((rows) => {
-          pageCache.catalog = rows;
-          setCatalog(rows);
+        setOmni((prev) => {
+          if (prev?.phase !== snap.phase) {
+            void api.modelCatalog().then((rows) => {
+              pageCache.catalog = rows;
+              setCatalog(rows);
+            });
+          }
+          return snap;
         });
       });
-    }, 800);
+    }, 1000);
     return () => window.clearInterval(timer);
-  }, [omniActive, omni?.phase]);
+  }, [omniActive]);
 
   const catalogPending = catalog === null;
   const endpointsPending = endpoints === null;

@@ -42,8 +42,8 @@ pub use align::{tokenize, Revision, StableAligner, TextLayers, Unit};
 pub use rolling::{stream_log_enabled, stream_trace, PartialEvent};
 pub use smartvoice_backend::{
     detect_hardware, host_info, BackendKind, BackendManager, BackendState, BackendStatus,
-    FallbackDecideReport, FallbackDecision, FallbackPolicy, HardwareInfo, HostInfo, OmniPhase,
-    OmniSnapshot, Role, StatusListener, StreamMode, TestReport, BATCH_FALLBACK_NOTICE,
+    FallbackDecideReport, FallbackDecision, FallbackPolicy, HardwareInfo, HostInfo, OmniListener,
+    OmniPhase, OmniSnapshot, Role, StatusListener, StreamMode, TestReport, BATCH_FALLBACK_NOTICE,
     STATUS_EVENT,
 };
 pub use smartvoice_hotkey::{
@@ -771,6 +771,8 @@ pub struct Engine {
     pending_rolling: Option<rolling::RollingLaunch>,
     /// Settings changed while a press was live. Applied after the press ends.
     profile_dirty: bool,
+    /// `local_omni_enabled` changed during that press. Flush starts or stops the child.
+    omni_deferred: bool,
     /// Last request passed to ASR. Read by tests; also useful when tracing a session.
     #[allow(dead_code)]
     last_asr: Option<AsrRequest>,
@@ -838,6 +840,7 @@ impl Engine {
             rolling: None,
             pending_rolling: None,
             profile_dirty: false,
+            omni_deferred: false,
             last_asr: None,
             backends,
             settings_snap,
@@ -948,12 +951,17 @@ impl Engine {
         settings.llm_api_key = None;
         let previous = self.settings.clone();
         let was_dirty = self.profile_dirty;
+        let was_omni = self.omni_deferred;
         self.settings = settings;
         if self.session_live() {
             self.profile_dirty = true;
+            if previous.local_omni_enabled != self.settings.local_omni_enabled {
+                self.omni_deferred = true;
+            }
             if let Err(err) = self.settings.save(&self.paths.settings_path) {
                 self.settings = previous;
                 self.profile_dirty = was_dirty;
+                self.omni_deferred = was_omni;
                 return Err(err.into());
             }
             let _ = self.settings_view();
@@ -965,18 +973,10 @@ impl Engine {
             return Err(err.into());
         }
         self.profile_dirty = false;
+        self.omni_deferred = false;
         self.settings.save(&self.paths.settings_path)?;
         let _ = self.settings_view();
-        if previous.local_omni_enabled && !self.settings.local_omni_enabled {
-            self.backends.stop_omni();
-        }
-        if !previous.local_omni_enabled && self.settings.local_omni_enabled && !self.session_live()
-        {
-            let id = self.settings.local_omni_model.clone();
-            if let Err(err) = self.launch_omni(&id) {
-                eprintln!("smartvoice: sglang-omni 未启动（{err}）");
-            }
-        }
+        self.reconcile_omni(&previous);
         Ok(())
     }
 
@@ -2097,15 +2097,41 @@ impl Engine {
     }
 
     fn flush_deferred_profile(&mut self) {
-        if !self.profile_dirty {
+        if !self.profile_dirty && !self.omni_deferred {
             return;
         }
-        let search = self.model_search();
-        match self.backends.apply_profile(&self.profile(), &search) {
-            Ok(()) => self.profile_dirty = false,
-            Err(err) => {
-                eprintln!("smartvoice: deferred profile apply failed ({err})");
-                self.profile_dirty = false;
+        if self.profile_dirty {
+            let search = self.model_search();
+            match self.backends.apply_profile(&self.profile(), &search) {
+                Ok(()) => self.profile_dirty = false,
+                Err(err) => {
+                    eprintln!("smartvoice: deferred profile apply failed ({err})");
+                    self.profile_dirty = false;
+                }
+            }
+        }
+        if self.omni_deferred {
+            self.omni_deferred = false;
+            let mut previous = self.settings.clone();
+            previous.local_omni_enabled = !self.settings.local_omni_enabled;
+            self.reconcile_omni(&previous);
+        }
+    }
+
+    /// Start or stop the local omni child to match settings.
+    ///
+    /// A live press only records the change. The child moves when the press ends.
+    fn reconcile_omni(&mut self, previous: &AppSettings) {
+        if self.session_live() {
+            return;
+        }
+        if previous.local_omni_enabled && !self.settings.local_omni_enabled {
+            self.backends.stop_omni();
+        }
+        if !previous.local_omni_enabled && self.settings.local_omni_enabled {
+            let id = self.settings.local_omni_model.clone();
+            if let Err(err) = self.launch_omni(&id) {
+                eprintln!("smartvoice: sglang-omni 未启动（{err}）");
             }
         }
     }
@@ -2275,6 +2301,10 @@ impl Engine {
 
     pub fn set_backend_listener(&self, listener: StatusListener) {
         self.backends.set_listener(listener);
+    }
+
+    pub fn set_omni_listener(&self, listener: OmniListener) {
+        self.backends.set_omni_listener(listener);
     }
 
     pub fn publish_backend_status(&self) {
@@ -3196,6 +3226,63 @@ mod tests {
         let out = engine.transcribe_chunk(chunk, |_, _| {}).unwrap();
         assert_eq!(out.record.transcript, "仍走 whisper");
         assert!(!engine.backends.omni_native_ready());
+    }
+
+    #[test]
+    fn omni_toggle_during_a_live_session_applies_on_flush() {
+        let mut engine = scripted(unique_paths(), "仍走 whisper");
+        let root = engine.paths.data_dir.join("omni-bin");
+        std::fs::create_dir_all(&root).unwrap();
+        let script = root.join("qwen3_asr_server");
+        std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&script).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&script, perms).unwrap();
+        }
+        engine
+            .backends
+            .start_omni(smartvoice_backend::OmniStart {
+                model_id: "qwen3-asr-0.6b".into(),
+                model_dir: root,
+                model_name: "Qwen3-ASR-0.6B-hf".into(),
+                binary: Some(script),
+                warmup: false,
+            })
+            .unwrap();
+        assert_ne!(engine.backends.omni_snapshot().phase, OmniPhase::Stopped);
+        engine.settings.local_omni_enabled = true;
+        engine.arm_session();
+        let mut off = engine.settings.clone();
+        off.local_omni_enabled = false;
+        engine.save_settings(off).unwrap();
+        assert_ne!(
+            engine.backends.omni_snapshot().phase,
+            OmniPhase::Stopped,
+            "disable during a press must not stop the child yet"
+        );
+        engine.finish_session();
+        engine.flush_deferred_profile();
+        assert_eq!(engine.backends.omni_snapshot().phase, OmniPhase::Stopped);
+
+        engine.arm_session();
+        let mut on = engine.settings.clone();
+        on.local_omni_enabled = true;
+        on.local_omni_model = "qwen3-asr-0.6b".into();
+        on.asr_backend = "mlx_sidecar".into();
+        engine.save_settings(on).unwrap();
+        assert_eq!(engine.backends.omni_snapshot().phase, OmniPhase::Stopped);
+        engine.finish_session();
+        engine.flush_deferred_profile();
+        let snap = engine.backends.omni_snapshot();
+        assert_eq!(snap.phase, OmniPhase::Failed);
+        assert!(
+            snap.message_zh.contains("没找到") || snap.message_zh.contains("不会移动"),
+            "{}",
+            snap.message_zh
+        );
     }
 
     #[test]

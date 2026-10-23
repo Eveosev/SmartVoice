@@ -1461,6 +1461,10 @@ fn setup_backend_events(app: &AppHandle) {
     engine.set_backend_listener(Arc::new(move |status| {
         let _ = handle.emit(STATUS_EVENT, status);
     }));
+    let omni_handle = app.clone();
+    engine.set_omni_listener(Arc::new(move |snap: OmniSnapshot| {
+        let _ = omni_handle.emit("omni-status", snap);
+    }));
     engine.publish_backend_status();
 }
 

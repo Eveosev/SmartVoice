@@ -39,7 +39,9 @@ pub use manager::{
     BackendConfig, BackendManager, BackendProfile, DictateReport, FallbackEffects, LocalCaptureJob,
     SettingsPatch, StatusListener,
 };
-pub use omni::{located_omni_model, OmniPhase, OmniSnapshot, OmniStart, OmniSupervisor};
+pub use omni::{
+    located_omni_model, OmniListener, OmniPhase, OmniSnapshot, OmniStart, OmniSupervisor,
+};
 pub use openai_http::{ClientConfig, OpenAiCompatClient};
 pub use rolling::{backoff_hop, plan_window, RollingStream, WindowInput, WindowPlan};
 pub use runtime::block_on;

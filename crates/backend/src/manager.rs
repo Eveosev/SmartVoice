@@ -16,7 +16,7 @@ use crate::error::{
 use crate::fallback::{decide, note_unreachable, validate_asr_choice};
 use crate::health::ProgressThrottle;
 use crate::ollama::OllamaLlm;
-use crate::omni::{OmniSnapshot, OmniStart, OmniSupervisor};
+use crate::omni::{OmniListener, OmniSnapshot, OmniStart, OmniSupervisor};
 use crate::openai_http::{cached_health, ClientConfig, OpenAiCompatClient, ProbeCache};
 use crate::pending::PendingQueue;
 use crate::runtime::block_on;
@@ -471,6 +471,10 @@ impl BackendManager {
             }
         }
         requested.to_string()
+    }
+
+    pub fn set_omni_listener(&self, listener: OmniListener) {
+        self.omni.set_listener(listener);
     }
 
     pub fn omni_snapshot(&self) -> OmniSnapshot {
@@ -1281,13 +1285,18 @@ impl BackendManager {
         let fallback: Arc<dyn AsrBackend> = if let Some(backend) = profile.fallback_backend.clone()
         {
             backend
-        } else if profile.asr_kind == BackendKind::WhisperInproc {
-            let whisper = WhisperInProc::new(&profile.asr_model);
+        } else {
+            let model = if profile.asr_kind == BackendKind::WhisperInproc {
+                profile.asr_model.as_str()
+            } else {
+                profile.fallback_model.as_str()
+            };
+            // LocalCaptureJob writes the resolved ggml path into this cell.
+            // A fresh WhisperInProc that keeps the previous cell never sees it.
+            let whisper = WhisperInProc::new(model);
             let path = whisper.path_cell();
             self.lock().whisper_path = Some(path);
             Arc::new(whisper)
-        } else {
-            Arc::new(WhisperInProc::new(&profile.fallback_model))
         };
         {
             let mut guard = self.lock();
@@ -1923,7 +1932,7 @@ fn to_transcript(result: AsrResult) -> smartvoice_asr::Transcript {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::traits::{AsrCaps, BackendHealth, LlmBackend, PrepareOpts};
+    use crate::traits::{AsrBackend, AsrCaps, BackendHealth, LlmBackend, PrepareOpts};
     use crate::types::{ChatRequest, ChatResult};
     use async_trait::async_trait;
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -2523,6 +2532,56 @@ mod tests {
         assert_eq!(manager.asr_kind(), BackendKind::MlxSidecar);
         assert_eq!(manager.batch_model_id("qwen3-asr-0.6b"), "whisper-base");
         assert!(!manager.omni_native_ready());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mlx_profile_keeps_whisper_dictation_on_the_new_path_cell() {
+        let manager = Arc::new(BackendManager::from_settings("whisper-base", false, "", ""));
+        let root = scratch();
+        let search = ModelSearch {
+            env_dir: None,
+            settings_dir: Some(root.clone()),
+            platform_dir: root.join("platform"),
+            xdg_dir: root.join("xdg"),
+        };
+        let dir = root.join("whisper-base");
+        std::fs::create_dir_all(&dir).unwrap();
+        let model = dir.join("ggml-base.bin");
+        std::fs::write(&model, b"not-a-real-model").unwrap();
+        let profile = BackendProfile {
+            asr_kind: BackendKind::MlxSidecar,
+            asr_model: "qwen3-asr-0.6b".into(),
+            asr_endpoint: String::new(),
+            asr_remote_model: String::new(),
+            asr_api_key: None,
+            allow_cloud_audio_upload: false,
+            fallback_policy: FallbackPolicy::Ask,
+            fallback_model: "whisper-base".into(),
+            pending_max_items: 4,
+            pending_dir: root.join("pending"),
+            llm_enabled: false,
+            llm_kind: BackendKind::Ollama,
+            llm_endpoint: "http://127.0.0.1:11434/v1".into(),
+            llm_model: "qwen2.5:3b".into(),
+            llm_api_key: None,
+            llm_timeout: Duration::from_secs(3),
+            llm_temperature: 0.2,
+            fallback_backend: None,
+        };
+        manager.apply_profile(&profile, &search).unwrap();
+        let asr = manager.lock().asr.clone();
+        let before = crate::runtime::block_on(asr.health());
+        assert_eq!(before.state, BackendState::Unconfigured);
+        let job = manager.local_capture_job().unwrap();
+        let cell = job.path.expect("mlx fallback still dictation via whisper");
+        *cell.lock().unwrap_or_else(|err| err.into_inner()) = Some(model);
+        let after = crate::runtime::block_on(asr.health());
+        assert_eq!(
+            after.state,
+            BackendState::Ready,
+            "fallback whisper must read the path LocalCaptureJob writes"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

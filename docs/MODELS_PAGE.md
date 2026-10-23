@@ -45,7 +45,7 @@
 ### 新增命令
 `host_info`、`model_catalog`、`omni_status`、`start_model`、`stop_model`、`reload_model`、`set_default_model`、`delete_model`、`verify_model`、`download_model`、`pause_download`、`partial_downloads`、`clear_partial_downloads`、`list_endpoints`、`upsert_endpoint`、`delete_endpoint`、`set_endpoint_secret`、`test_endpoint`。
 
-`omni_status` 返回本机 sglang-omni 子进程阶段：`stopped` / `starting` / `ready` / `failed`，以及中文说明和实际的 `http://127.0.0.1:{port}/v1`。模型页在「正在启动」时轮询它。
+`omni_status` 返回本机 sglang-omni 子进程阶段：`stopped` / `starting` / `ready` / `failed`，以及中文说明和实际的 `http://127.0.0.1:{port}/v1`。阶段或地址变化时后端发 `omni-status`。开关开着时，模型页也会继续轮询，所以就绪之后变成启动失败会马上换掉旧地址。
 
 ### 新增设置字段
 `asr_enabled`（默认开）、`tts_enabled`（默认关）、`asr_warmup`（默认开）、`llm_warmup`（默认关）、`endpoints: Vec<StoredEndpoint>`、`local_omni_enabled`（默认关）、`local_omni_model`（默认 `qwen3-asr-0.6b`）。旧的 `settings.json` 仍能读。`asr_backend` 多了 `mlx_sidecar`：只表示本机 sglang-omni 开关打开，整段转写仍用 `fallback_model` 的 whisper，不改 `model_id`，也不移动模型目录。

@@ -9,6 +9,7 @@
     "typecheck": "tsc --noEmit",
     "lint": "tsc --noEmit",
     "test:events": "node scripts/event-subscriptions.test.mjs",
+    "test:omni-status": "node scripts/omni-status-refresh.test.mjs",
     "shots": "node scripts/ui-shots.mjs",
     "tauri": "tauri"
   },
