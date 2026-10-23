@@ -175,7 +175,8 @@ impl Clock for RealClock {
 #[cfg(test)]
 struct VirtualClock {
     at: Instant,
-    ms: u64,
+    /// Shared so a spawn hook can move the crash clock without a second origin.
+    ms: Arc<std::sync::atomic::AtomicU64>,
 }
 
 #[cfg(test)]
@@ -183,8 +184,16 @@ impl VirtualClock {
     fn new() -> Self {
         Self {
             at: Instant::now(),
-            ms: 0,
+            ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
+    }
+
+    fn jump_to(&self, ms: u64) {
+        self.ms.store(ms, Ordering::SeqCst);
+    }
+
+    fn handle(&self) -> Arc<std::sync::atomic::AtomicU64> {
+        Arc::clone(&self.ms)
     }
 }
 
@@ -196,11 +205,12 @@ impl Clock for VirtualClock {
 
     fn sleep(&mut self, delay: Duration) {
         self.at += delay;
-        self.ms = self.ms.saturating_add(delay.as_millis() as u64);
+        let step = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
+        self.ms.fetch_add(step, Ordering::SeqCst);
     }
 
     fn stamp_ms(&mut self) -> u64 {
-        self.ms
+        self.ms.load(Ordering::SeqCst)
     }
 }
 
@@ -335,7 +345,7 @@ fn run_supervised<S, H, W, C, X, R>(
     mut spawn: S,
     mut health: H,
     mut warmup: W,
-    mut clock: C,
+    clock: &mut C,
     mut cancelled: X,
     wait: ReadyWait,
     mut allow: R,
@@ -713,25 +723,49 @@ impl OmniSupervisor {
         _model_name: String,
         warmup: bool,
     ) {
-        let mut clock = RealClock::new();
+        let sup = self.clone();
+        self.keep_alive(
+            gen,
+            warmup,
+            RealClock::new(),
+            move || {
+                let io = spawn_process(&binary, &args)?;
+                if let Some(kill) = io.kill_handle() {
+                    sup.install_kill(gen, kill);
+                }
+                Ok(io)
+            },
+            http_health,
+            http_warmup,
+        );
+    }
+
+    /// One clock for startup, ready, and every restart in this generation.
+    fn keep_alive<S, H, W, C>(
+        &self,
+        gen: u64,
+        warmup: bool,
+        mut clock: C,
+        mut spawn: S,
+        mut health: H,
+        mut warmup_fn: W,
+    ) where
+        S: FnMut() -> Result<Box<dyn OmniIo>, String>,
+        H: FnMut(&str, &str) -> HealthAnswer,
+        W: FnMut(&str, &str) -> Result<(), String>,
+        C: Clock,
+    {
         loop {
             if self.generation() != gen {
                 return;
             }
-            let sup = self.clone();
             let crashes_of = self.clone();
             let outcome = run_supervised(
-                || {
-                    let io = spawn_process(&binary, &args)?;
-                    if let Some(kill) = io.kill_handle() {
-                        sup.install_kill(gen, kill);
-                    }
-                    Ok(io)
-                },
-                http_health,
-                http_warmup,
-                RealClock::new(),
-                || sup.generation() != gen,
+                &mut spawn,
+                &mut health,
+                &mut warmup_fn,
+                &mut clock,
+                || self.generation() != gen,
                 ReadyWait {
                     timeout: READY_TIMEOUT,
                     interval: HEALTH_INTERVAL,
@@ -773,7 +807,7 @@ impl OmniSupervisor {
                 let answer = if exited {
                     HealthAnswer::Waiting
                 } else {
-                    http_health(&endpoint, &model_name)
+                    health(&endpoint, &model_name)
                 };
                 match self.pulse_ready(gen, &mut *io, answer, clock.stamp_ms()) {
                     ReadyPulse::Healthy => clock.sleep(HEALTH_INTERVAL),
@@ -1141,11 +1175,12 @@ mod tests {
         W: FnMut(&str, &str) -> Result<(), String>,
     {
         let mut crashes = Vec::new();
+        let mut clock = VirtualClock::new();
         run_supervised(
             spawn,
             health,
             warmup,
-            VirtualClock::new(),
+            &mut clock,
             || false,
             ReadyWait {
                 timeout: ready_for,
@@ -1401,6 +1436,7 @@ mod tests {
         fs::write(marker.join("config.json"), b"{}\n").unwrap();
         let before = fs::read(marker.join("config.json")).unwrap();
         let mut crashes = Vec::new();
+        let mut clock = RealClock::new();
         let outcome = run_supervised(
             || spawn_process(&script, &supervised_args(&marker, "Qwen3-ASR-0.6B-hf")),
             |endpoint, model| {
@@ -1409,7 +1445,7 @@ mod tests {
                 HealthAnswer::Ready
             },
             |_e, _m| Ok(()),
-            RealClock::new(),
+            &mut clock,
             || false,
             ReadyWait {
                 timeout: Duration::from_secs(3),
@@ -1453,6 +1489,7 @@ mod tests {
     fn startup_exits_share_the_ready_crash_window() {
         let sup = OmniSupervisor::new();
         let mut spawns = 0usize;
+        let mut clock = VirtualClock::new();
         let outcome = run_supervised(
             || {
                 spawns += 1;
@@ -1468,7 +1505,7 @@ mod tests {
             },
             |_endpoint, _model| HealthAnswer::Ready,
             |_e, _m| Ok(()),
-            VirtualClock::new(),
+            &mut clock,
             || false,
             ReadyWait {
                 timeout: Duration::from_secs(30),
@@ -1488,6 +1525,50 @@ mod tests {
         assert_eq!(sup.snapshot().phase, OmniPhase::Failed);
         assert!(sup.snapshot().message_zh.contains("多次意外退出"));
         assert!(!sup.native_ready());
+    }
+
+    #[test]
+    fn long_clock_does_not_drop_a_restart_exit_as_expired() {
+        let sup = OmniSupervisor::new();
+        let clock = VirtualClock::new();
+        clock.jump_to(600_000);
+        let stamp = clock.handle();
+        let mut spawns = 0usize;
+        sup.keep_alive(
+            0,
+            false,
+            clock,
+            || {
+                spawns += 1;
+                if spawns > 3 {
+                    return Err("kept restarting past the crash limit".into());
+                }
+                if spawns == 3 {
+                    stamp.store(601_000, Ordering::SeqCst);
+                }
+                let exit_during_startup = spawns == 2;
+                let lines = if exit_during_startup {
+                    Vec::new()
+                } else {
+                    vec![
+                        r#"{"event":"ready","host":"127.0.0.1","port":9,"model_name":"Qwen3-ASR-0.6B-hf"}"#,
+                    ]
+                };
+                Ok(Box::new(ScriptIo::new(lines, true)) as Box<dyn OmniIo>)
+            },
+            |_endpoint, _model| HealthAnswer::Ready,
+            |_e, _m| Ok(()),
+        );
+        assert_eq!(spawns, 3, "a fresh clock at 0 would keep restarting");
+        assert_eq!(sup.snapshot().phase, OmniPhase::Failed);
+        assert!(sup.snapshot().message_zh.contains("多次意外退出"));
+        assert!(!sup.native_ready());
+        let stamps = sup.lock().crashes.clone();
+        assert_eq!(stamps.len(), 3, "{stamps:?}");
+        assert!(
+            stamps.iter().all(|t| *t >= 600_000),
+            "restart must not stamp 0 on a new clock: {stamps:?}"
+        );
     }
 
     #[test]
