@@ -973,10 +973,15 @@ impl Engine {
             return Err(err.into());
         }
         self.profile_dirty = false;
-        self.omni_deferred = false;
         self.settings.save(&self.paths.settings_path)?;
         let _ = self.settings_view();
-        self.reconcile_omni(&previous);
+        if self.omni_deferred {
+            // A press already stored the new switch. This idle save must run
+            // that stop/start, not forget it because the flag did not change again.
+            self.apply_deferred_omni();
+        } else {
+            self.reconcile_omni(&previous);
+        }
         Ok(())
     }
 
@@ -1187,6 +1192,22 @@ impl Engine {
 
     fn model_search(&self) -> ModelSearch {
         let mut search = ModelSearch::from_env(self.settings.models_dir.as_deref());
+        // Core tests use `unique_paths` (`smartvoice-core-test-<pid>-<n>`).
+        // Those engines must not also scan SMARTVOICE_MODELS_DIR or
+        // ~/.cache/smartvoice/models. Match the directory name: Path::starts_with
+        // treats `…-15` as a different component from `…-<pid>`.
+        let marker = format!("smartvoice-core-test-{}", std::process::id());
+        let private_fixture = self
+            .paths
+            .models_dir
+            .components()
+            .any(|component| component.as_os_str().to_string_lossy().starts_with(&marker));
+        if private_fixture {
+            search.env_dir = None;
+            search.platform_dir = self.paths.models_dir.clone();
+            search.xdg_dir = self.paths.models_dir.clone();
+            return search;
+        }
         // Engine paths.models_dir is the platform/download dest for this process
         // (may be overridden by SMARTVOICE_DATA_DIR tests).
         if search.env_dir.is_none() {
@@ -1467,6 +1488,7 @@ impl Engine {
         );
         log_session_summary(0, 0);
         self.control.complete_recovery(epoch);
+        self.apply_deferred_omni();
     }
 
     pub fn arm_final_budget(&self) {
@@ -2068,6 +2090,8 @@ impl Engine {
         if !self.preparing_release {
             self.set_phase(DictationPhase::Idle);
         }
+        // Model id still waits for the next press. The omni process does not.
+        self.apply_deferred_omni();
     }
 
     fn kick_asr_warmup(&self) {
@@ -2110,12 +2134,19 @@ impl Engine {
                 }
             }
         }
-        if self.omni_deferred {
-            self.omni_deferred = false;
-            let mut previous = self.settings.clone();
-            previous.local_omni_enabled = !self.settings.local_omni_enabled;
-            self.reconcile_omni(&previous);
+        self.apply_deferred_omni();
+    }
+
+    /// The child still matches the switch from before the press.
+    /// Settings already hold the new value.
+    fn apply_deferred_omni(&mut self) {
+        if !self.omni_deferred || self.session_live() {
+            return;
         }
+        self.omni_deferred = false;
+        let mut previous = self.settings.clone();
+        previous.local_omni_enabled = !self.settings.local_omni_enabled;
+        self.reconcile_omni(&previous);
     }
 
     /// Start or stop the local omni child to match settings.
@@ -3253,6 +3284,10 @@ mod tests {
             })
             .unwrap();
         assert_ne!(engine.backends.omni_snapshot().phase, OmniPhase::Stopped);
+        let search = engine.model_search();
+        assert!(search.env_dir.is_none());
+        assert_eq!(search.xdg_dir, engine.paths.models_dir);
+        assert_eq!(search.platform_dir, engine.paths.models_dir);
         engine.settings.local_omni_enabled = true;
         engine.arm_session();
         let mut off = engine.settings.clone();
@@ -3264,8 +3299,8 @@ mod tests {
             "disable during a press must not stop the child yet"
         );
         engine.finish_session();
-        engine.flush_deferred_profile();
         assert_eq!(engine.backends.omni_snapshot().phase, OmniPhase::Stopped);
+        assert!(!engine.omni_deferred);
 
         engine.arm_session();
         let mut on = engine.settings.clone();
@@ -3275,14 +3310,48 @@ mod tests {
         engine.save_settings(on).unwrap();
         assert_eq!(engine.backends.omni_snapshot().phase, OmniPhase::Stopped);
         engine.finish_session();
-        engine.flush_deferred_profile();
         let snap = engine.backends.omni_snapshot();
         assert_eq!(snap.phase, OmniPhase::Failed);
         assert!(
-            snap.message_zh.contains("没找到") || snap.message_zh.contains("不会移动"),
+            snap.message_zh.contains("没找到模型目录") || snap.message_zh.contains("不会移动"),
             "{}",
             snap.message_zh
         );
+        assert!(!engine.omni_deferred);
+    }
+
+    #[test]
+    fn idle_save_applies_a_deferred_omni_stop() {
+        let mut engine = scripted(unique_paths(), "仍走 whisper");
+        let root = engine.paths.data_dir.join("omni-bin");
+        std::fs::create_dir_all(&root).unwrap();
+        let script = root.join("qwen3_asr_server");
+        std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&script).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&script, perms).unwrap();
+        }
+        engine
+            .backends
+            .start_omni(smartvoice_backend::OmniStart {
+                model_id: "qwen3-asr-0.6b".into(),
+                model_dir: root,
+                model_name: "Qwen3-ASR-0.6B-hf".into(),
+                binary: Some(script),
+                warmup: false,
+            })
+            .unwrap();
+        engine.settings.local_omni_enabled = false;
+        engine.omni_deferred = true;
+        assert_ne!(engine.backends.omni_snapshot().phase, OmniPhase::Stopped);
+        let mut saved = engine.settings.clone();
+        saved.hotkey = "F8".into();
+        engine.save_settings(saved).unwrap();
+        assert_eq!(engine.backends.omni_snapshot().phase, OmniPhase::Stopped);
+        assert!(!engine.omni_deferred);
     }
 
     #[test]

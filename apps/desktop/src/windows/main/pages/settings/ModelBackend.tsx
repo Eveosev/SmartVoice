@@ -16,6 +16,7 @@ import {
   type SourceId,
   type StoredEndpoint,
 } from "../../../../api";
+import { bindAsyncUnlisten } from "../../../../bindAsyncUnlisten";
 import { formatError } from "../../../../format";
 import { Switch } from "../../../../ui/Switch";
 import { useToast } from "../../../../ui/Toast";
@@ -311,21 +312,19 @@ export function ModelBackend() {
     settings?.asr_backend === "mlx_sidecar";
 
   useEffect(() => {
-    let stop = () => {};
-    void listenOmniStatus((snap) => {
-      setOmni((prev) => {
-        if (prev?.phase !== snap.phase || prev?.endpoint !== snap.endpoint) {
-          void api.modelCatalog().then((rows) => {
-            pageCache.catalog = rows;
-            setCatalog(rows);
-          });
-        }
-        return snap;
-      });
-    }).then((unlisten) => {
-      stop = unlisten;
-    });
-    return () => stop();
+    return bindAsyncUnlisten(() =>
+      listenOmniStatus((snap) => {
+        setOmni((prev) => {
+          if (prev?.phase !== snap.phase || prev?.endpoint !== snap.endpoint) {
+            void api.modelCatalog().then((rows) => {
+              pageCache.catalog = rows;
+              setCatalog(rows);
+            });
+          }
+          return snap;
+        });
+      }),
+    );
   }, []);
 
   useEffect(() => {

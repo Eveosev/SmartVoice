@@ -331,13 +331,14 @@ fn allow_restart(crashes: &mut Vec<u64>, now_ms: u64) -> bool {
     crashes.len() < CRASH_LOOP_LIMIT
 }
 
-fn run_supervised<S, H, W, C, X>(
+fn run_supervised<S, H, W, C, X, R>(
     mut spawn: S,
     mut health: H,
     mut warmup: W,
     mut clock: C,
     mut cancelled: X,
     wait: ReadyWait,
+    mut allow: R,
 ) -> RunOutcome
 where
     S: FnMut() -> Result<Box<dyn OmniIo>, String>,
@@ -345,8 +346,8 @@ where
     W: FnMut(&str, &str) -> Result<(), String>,
     C: Clock,
     X: FnMut() -> bool,
+    R: FnMut(u64) -> bool,
 {
-    let mut crashes = Vec::new();
     let mut restarts = 0u32;
     loop {
         if cancelled() {
@@ -445,7 +446,7 @@ where
             }
             if io.try_exited().is_some() {
                 let now_ms = clock.stamp_ms();
-                if allow_restart(&mut crashes, now_ms) {
+                if allow(now_ms) {
                     restarts += 1;
                     break;
                 }
@@ -718,6 +719,7 @@ impl OmniSupervisor {
                 return;
             }
             let sup = self.clone();
+            let crashes_of = self.clone();
             let outcome = run_supervised(
                 || {
                     let io = spawn_process(&binary, &args)?;
@@ -735,6 +737,7 @@ impl OmniSupervisor {
                     interval: HEALTH_INTERVAL,
                     warmup,
                 },
+                |now_ms| crashes_of.record_exit(gen, now_ms),
             );
             if self.generation() != gen {
                 drop(outcome.io);
@@ -804,6 +807,15 @@ impl OmniSupervisor {
             Down::Restart => ReadyPulse::Restart,
             Down::GiveUp | Down::Stale => ReadyPulse::GiveUp,
         }
+    }
+
+    /// Startup exits and exits after Ready share this history.
+    fn record_exit(&self, gen: u64, now_ms: u64) -> bool {
+        let mut guard = self.lock();
+        if guard.generation != gen {
+            return false;
+        }
+        allow_restart(&mut guard.crashes, now_ms)
     }
 
     /// Clear Ready before any respawn so `native_ready` is false while we wait.
@@ -1128,6 +1140,7 @@ mod tests {
         H: FnMut(&str, &str) -> HealthAnswer,
         W: FnMut(&str, &str) -> Result<(), String>,
     {
+        let mut crashes = Vec::new();
         run_supervised(
             spawn,
             health,
@@ -1139,6 +1152,7 @@ mod tests {
                 interval: Duration::from_millis(100),
                 warmup: want_warmup,
             },
+            |now| allow_restart(&mut crashes, now),
         )
     }
 
@@ -1386,6 +1400,7 @@ mod tests {
         fs::create_dir_all(&marker).unwrap();
         fs::write(marker.join("config.json"), b"{}\n").unwrap();
         let before = fs::read(marker.join("config.json")).unwrap();
+        let mut crashes = Vec::new();
         let outcome = run_supervised(
             || spawn_process(&script, &supervised_args(&marker, "Qwen3-ASR-0.6B-hf")),
             |endpoint, model| {
@@ -1401,6 +1416,7 @@ mod tests {
                 interval: Duration::from_millis(20),
                 warmup: false,
             },
+            |now| allow_restart(&mut crashes, now),
         );
         assert_eq!(outcome.phase, OmniPhase::Ready, "{}", outcome.message_zh);
         assert_eq!(outcome.endpoint, "http://127.0.0.1:9/v1");
@@ -1431,6 +1447,47 @@ mod tests {
                 io: None,
             },
         );
+    }
+
+    #[test]
+    fn startup_exits_share_the_ready_crash_window() {
+        let sup = OmniSupervisor::new();
+        let mut spawns = 0usize;
+        let outcome = run_supervised(
+            || {
+                spawns += 1;
+                let exit_before_ready = spawns <= 2;
+                let lines = if exit_before_ready {
+                    Vec::new()
+                } else {
+                    vec![
+                        r#"{"event":"ready","host":"127.0.0.1","port":9,"model_name":"Qwen3-ASR-0.6B-hf"}"#,
+                    ]
+                };
+                Ok(Box::new(ScriptIo::new(lines, exit_before_ready)) as Box<dyn OmniIo>)
+            },
+            |_endpoint, _model| HealthAnswer::Ready,
+            |_e, _m| Ok(()),
+            VirtualClock::new(),
+            || false,
+            ReadyWait {
+                timeout: Duration::from_secs(30),
+                interval: Duration::from_millis(100),
+                warmup: false,
+            },
+            |now| sup.record_exit(0, now),
+        );
+        assert_eq!(spawns, 3);
+        assert_eq!(outcome.phase, OmniPhase::Ready, "{}", outcome.message_zh);
+        assert_eq!(sup.lock().crashes.len(), 2);
+        sup.publish(0, &outcome);
+        assert!(sup.native_ready());
+        let mut child = ScriptIo::new(vec![], true);
+        let pulse = sup.pulse_ready(0, &mut child, HealthAnswer::Ready, 1_000);
+        assert!(matches!(pulse, ReadyPulse::GiveUp));
+        assert_eq!(sup.snapshot().phase, OmniPhase::Failed);
+        assert!(sup.snapshot().message_zh.contains("多次意外退出"));
+        assert!(!sup.native_ready());
     }
 
     #[test]
