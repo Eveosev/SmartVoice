@@ -503,6 +503,18 @@ impl BackendManager {
         self.omni.fail(model_id, message);
     }
 
+    pub fn set_omni_idle_unload(&self, timeout: Option<Duration>) {
+        self.omni.set_idle_unload(timeout);
+    }
+
+    pub fn touch_omni_activity(&self) {
+        self.omni.touch_activity();
+    }
+
+    pub fn set_omni_busy(&self, busy: bool) {
+        self.omni.set_busy(busy);
+    }
+
     pub fn network_probes(&self) -> u32 {
         self.lock().network_probes
     }
@@ -799,6 +811,50 @@ impl BackendManager {
             }
             Err(err) => {
                 let wrapped = LlmError::Request(err.to_string());
+                self.note_llm_failure(&wrapped);
+                Err(wrapped)
+            }
+        }
+    }
+
+    /// Multi-turn chat helper used by selection rewrite, translation, and Ask Card.
+    /// Uses the configured OpenAI-compatible LLM endpoint (local Ollama, LAN, or cloud).
+    pub fn chat_assist(
+        &self,
+        messages: &[smartvoice_llm::ChatMessage],
+    ) -> Result<PolishResponse, LlmError> {
+        let cfg = {
+            let guard = self.lock();
+            if guard.llm_endpoint.trim().is_empty() || guard.llm_model.trim().is_empty() {
+                return Err(LlmError::NotConfigured);
+            }
+            let timeout = guard.llm_timeout.max(Duration::from_secs(30));
+            ClientConfig {
+                endpoint: guard.llm_endpoint.clone(),
+                model: guard.llm_model.clone(),
+                api_key: guard.llm_api_key.clone(),
+                timeout,
+                temperature: guard.llm_temperature,
+                name: match guard.llm_kind {
+                    BackendKind::Ollama => "Ollama".into(),
+                    BackendKind::LanServer => "局域网 LLM".into(),
+                    BackendKind::CloudOpenai => "云端 LLM".into(),
+                    _ => "LLM".into(),
+                },
+            }
+        };
+        let client = OpenAiCompatClient::new(cfg)
+            .map_err(|info| LlmError::Request(info.message_zh))?;
+        match client.chat_messages(messages) {
+            Ok(done) => {
+                self.note_llm_success();
+                Ok(PolishResponse {
+                    text: done.text,
+                    model: done.model,
+                })
+            }
+            Err(err) => {
+                let wrapped = LlmError::Request(err.info.message_zh);
                 self.note_llm_failure(&wrapped);
                 Err(wrapped)
             }

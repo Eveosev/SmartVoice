@@ -3,16 +3,22 @@
 //! Target format: 16 kHz, mono, 16-bit PCM. cpal captures at the device rate
 //! and we resample / downmix on stop.
 
+mod chime;
 mod pcm;
+mod silero;
+mod system_audio;
 
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
+pub use chime::{play_chime_async, synthesize_chime, ChimeCue, SoundPreset};
 pub use pcm::{
     AudioFrame, EnergyGate, IncrementalResampler, PcmRing, VadEvent, VoiceDetector, FRAME_SAMPLES,
 };
+pub use silero::{ActiveVad, SileroVadGate, VadConfig, VadEngineKind, SILERO_CHUNK_SAMPLES};
+pub use system_audio::{OutputMuteControl, OutputMuteManager, PlatformOutputMute};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use serde::{Deserialize, Serialize};
@@ -194,7 +200,7 @@ unsafe impl Sync for StreamSlot {}
 struct CapturePipe {
     resampler: IncrementalResampler,
     ring: PcmRing,
-    gate: EnergyGate,
+    gate: ActiveVad,
     pending: Vec<i16>,
     framed: usize,
     saw_speech: bool,
@@ -225,12 +231,14 @@ pub struct CaptureView {
 pub struct SpeechSnapshot {
     pub duration_ms: u64,
     pub saw_speech: bool,
-    /// Frames that passed the tonal / zero-crossing check, accumulated.
+    /// Frames that passed the VAD check, accumulated.
     pub voiced_ms: u32,
     /// Longest continuous voiced run. This, not `voiced_ms`, decides speech.
     pub peak_run_ms: u32,
-    /// Session floor in dBFS, rounded. -55 for digital silence, never -100.
+    /// Session floor in dBFS, rounded. -55 for digital silence / Silero, never -100.
     pub noise_floor_db: i32,
+    /// Active VAD engine name (`"silero"` or `"energy"`).
+    pub vad_engine: &'static str,
 }
 
 /// What [`AudioCapture::stop_detailed`] returns. The chunk is already 16 kHz.
@@ -249,8 +257,7 @@ pub struct AudioCapture {
     level_bits: Arc<AtomicU32>,
     stream: StreamSlot,
     cleanup: Arc<AtomicU32>,
-    vad_margin_db: f32,
-    vad_min_speech_ms: u32,
+    vad_config: VadConfig,
 }
 
 impl Default for AudioCapture {
@@ -269,34 +276,52 @@ impl std::fmt::Debug for AudioCapture {
 
 impl AudioCapture {
     pub fn new() -> Self {
+        let vad_config = VadConfig {
+            engine: VadEngineKind::Energy,
+            ..VadConfig::default()
+        };
         Self {
             running: Arc::new(AtomicBool::new(false)),
-            pipe: Arc::new(Mutex::new(idle_pipe(
+            pipe: Arc::new(Mutex::new(idle_pipe_config(
                 TARGET_SAMPLE_RATE_HZ,
                 TARGET_CHANNELS,
+                vad_config,
             ))),
             level_bits: Arc::new(AtomicU32::new(0)),
             stream: StreamSlot(None, Arc::new(AtomicBool::new(false))),
             cleanup: Arc::new(AtomicU32::new(0)),
-            vad_margin_db: 9.0,
-            vad_min_speech_ms: 280,
+            vad_config,
         }
     }
 
-    /// Energy gate used by the next `start_on`. Short and long pauses stay 450 / 1200.
+    /// Energy gate parameters used by the next `start_on`. Preserves the active engine kind.
     pub fn set_vad(&mut self, margin_db: f32, min_speech_ms: u32) {
-        self.vad_margin_db = margin_db;
-        self.vad_min_speech_ms = min_speech_ms.max(1);
+        self.vad_config.margin_db = margin_db;
+        self.vad_config.min_speech_ms = min_speech_ms.max(1);
+        self.apply_vad_if_idle();
+    }
+
+    /// Full VAD configuration (Silero ONNX / Auto / Energy) used by the next `start_on`.
+    pub fn set_vad_config(&mut self, mut cfg: VadConfig) {
+        cfg.min_speech_ms = cfg.min_speech_ms.max(1);
+        cfg.threshold = cfg.threshold.clamp(0.1, 0.95);
+        self.vad_config = cfg;
+        self.apply_vad_if_idle();
+    }
+
+    pub fn active_vad_engine(&self) -> &'static str {
+        self.pipe
+            .lock()
+            .map(|p| p.gate.engine_name())
+            .unwrap_or("energy")
+    }
+
+    fn apply_vad_if_idle(&mut self) {
         if self.is_running() {
             return;
         }
         if let Ok(mut pipe) = self.pipe.lock() {
-            *pipe = idle_pipe_with(
-                TARGET_SAMPLE_RATE_HZ,
-                TARGET_CHANNELS,
-                self.vad_margin_db,
-                self.vad_min_speech_ms,
-            );
+            *pipe = idle_pipe_config(TARGET_SAMPLE_RATE_HZ, TARGET_CHANNELS, self.vad_config);
         }
     }
 
@@ -330,6 +355,7 @@ impl AudioCapture {
                 voiced_ms: 0,
                 peak_run_ms: 0,
                 noise_floor_db: -55,
+                vad_engine: "energy",
             };
         };
         pipe.gate.reevaluate();
@@ -340,6 +366,7 @@ impl AudioCapture {
             voiced_ms: pipe.gate.voiced_ms(),
             peak_run_ms: pipe.gate.peak_run_ms(),
             noise_floor_db: pipe.gate.noise_floor_db().round() as i32,
+            vad_engine: pipe.gate.engine_name(),
         }
     }
 
@@ -532,12 +559,7 @@ impl AudioCapture {
     }
 
     fn fresh_pipe(&self, from_hz: u32, channels: u16) -> CapturePipe {
-        idle_pipe_with(
-            from_hz,
-            channels,
-            self.vad_margin_db,
-            self.vad_min_speech_ms,
-        )
+        idle_pipe_config(from_hz, channels, self.vad_config)
     }
 }
 
@@ -577,15 +599,23 @@ impl CaptureView {
     }
 }
 
+#[allow(dead_code)]
 fn idle_pipe(from_hz: u32, channels: u16) -> CapturePipe {
-    idle_pipe_with(from_hz, channels, 9.0, 280)
+    idle_pipe_config(
+        from_hz,
+        channels,
+        VadConfig {
+            engine: VadEngineKind::Energy,
+            ..VadConfig::default()
+        },
+    )
 }
 
-fn idle_pipe_with(from_hz: u32, channels: u16, margin_db: f32, min_speech_ms: u32) -> CapturePipe {
+fn idle_pipe_config(from_hz: u32, channels: u16, cfg: VadConfig) -> CapturePipe {
     CapturePipe {
         resampler: IncrementalResampler::new(from_hz, channels),
         ring: PcmRing::new(300),
-        gate: EnergyGate::new(margin_db, min_speech_ms, 450, 1_200),
+        gate: ActiveVad::from_config(cfg),
         pending: Vec::new(),
         framed: 0,
         saw_speech: false,

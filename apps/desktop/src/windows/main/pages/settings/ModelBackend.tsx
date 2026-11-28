@@ -572,27 +572,50 @@ export function ModelBackend() {
           />
         </div>
         {service === "asr" && source === "local" ? (
-          <div className="models-kv">
-            本机 sglang-omni
-            <Switch
-              label="本机 sglang-omni"
-              checked={settings.local_omni_enabled && settings.asr_backend === "mlx_sidecar"}
-              onChange={(value) => {
-                const partial: Partial<Settings> = value
-                  ? {
-                      local_omni_enabled: true,
-                      local_omni_model: settings.local_omni_model || "qwen3-asr-0.6b",
-                      asr_backend: "mlx_sidecar",
-                      asr_enabled: true,
-                    }
-                  : {
-                      local_omni_enabled: false,
-                      asr_backend: settings.asr_backend === "mlx_sidecar" ? "whisper_inproc" : settings.asr_backend,
-                    };
-                void commit(partial).then(() => reload());
-              }}
-            />
-          </div>
+          <>
+            <div className="models-kv">
+              本机 sglang-omni
+              <Switch
+                label="本机 sglang-omni"
+                checked={settings.local_omni_enabled && settings.asr_backend === "mlx_sidecar"}
+                onChange={(value) => {
+                  const partial: Partial<Settings> = value
+                    ? {
+                        local_omni_enabled: true,
+                        local_omni_model: settings.local_omni_model || "qwen3-asr-0.6b",
+                        asr_backend: "mlx_sidecar",
+                        asr_enabled: true,
+                      }
+                    : {
+                        local_omni_enabled: false,
+                        asr_backend: settings.asr_backend === "mlx_sidecar" ? "whisper_inproc" : settings.asr_backend,
+                      };
+                  void commit(partial).then(() => reload());
+                }}
+              />
+            </div>
+            {settings.local_omni_enabled ? (
+              <label className="models-field">
+                空闲自动卸载
+                <select
+                  className="select"
+                  aria-label="空闲自动卸载"
+                  value={String(settings.omni_idle_unload_secs)}
+                  onChange={(event) =>
+                    void commit({
+                      omni_idle_unload_secs: Number(event.target.value) || 0,
+                    })
+                  }
+                >
+                  <option value="0">不自动卸载</option>
+                  <option value="300">空闲 5 分钟</option>
+                  <option value="600">空闲 10 分钟</option>
+                  <option value="1800">空闲 30 分钟</option>
+                </select>
+                <small>长时间未听写时自动停止本地 sglang-omni 子进程以释放统一内存。</small>
+              </label>
+            ) : null}
+          </>
         ) : null}
         {service === "asr" ? (
           <label className="models-field">

@@ -92,6 +92,18 @@ fn default_local_omni_model() -> String {
     "qwen3-asr-0.6b".into()
 }
 
+fn default_recording_sound() -> String {
+    "off".into()
+}
+
+fn default_vad_engine() -> String {
+    "auto".into()
+}
+
+fn default_vad_threshold() -> f32 {
+    0.5
+}
+
 /// A remote OpenAI-compatible endpoint. The secret stays in the keychain.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StoredEndpoint {
@@ -255,6 +267,21 @@ pub struct AppSettings {
     /// Catalog id of the local sglang-omni ASR model. The folder name stays on disk.
     #[serde(default = "default_local_omni_model")]
     pub local_omni_model: String,
+    /// Unload idle local sglang-omni after N seconds (0 = disabled).
+    #[serde(default)]
+    pub omni_idle_unload_secs: u64,
+    /// Automatically mute system audio output while recording and restore after.
+    #[serde(default)]
+    pub mute_output_while_recording: bool,
+    /// Recording feedback chime: `off` / `soft` / `kalimba` / `wood`.
+    #[serde(default = "default_recording_sound")]
+    pub recording_sound: String,
+    /// VAD engine: `auto` (in-process Silero ONNX with EnergyGate fallback), `silero`, or `energy`.
+    #[serde(default = "default_vad_engine")]
+    pub vad_engine: String,
+    /// Silero VAD speech probability threshold (`0.1..=0.95`).
+    #[serde(default = "default_vad_threshold")]
+    pub vad_threshold: f32,
 }
 
 impl Default for AppSettings {
@@ -308,6 +335,11 @@ impl Default for AppSettings {
             model_devices: BTreeMap::new(),
             local_omni_enabled: false,
             local_omni_model: default_local_omni_model(),
+            omni_idle_unload_secs: 0,
+            mute_output_while_recording: false,
+            recording_sound: default_recording_sound(),
+            vad_engine: default_vad_engine(),
+            vad_threshold: default_vad_threshold(),
         }
     }
 }
@@ -418,6 +450,37 @@ impl Database {
                     rec.created_at
                 ],
             )
+            .map_err(|e| StorageError::Db(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Insert a history record only when its `id` does not already exist.
+    /// Returns `true` if inserted, `false` if skipped.
+    pub fn insert_history_if_absent(&self, rec: &HistoryRecord) -> Result<bool, StorageError> {
+        let changed = self
+            .conn
+            .execute(
+                "INSERT OR IGNORE INTO history
+                    (id, mode, transcript, refined_text, duration_ms, audio_path, model, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    rec.id,
+                    rec.mode,
+                    rec.transcript,
+                    rec.refined_text,
+                    rec.duration_ms as i64,
+                    rec.audio_path,
+                    rec.model,
+                    rec.created_at
+                ],
+            )
+            .map_err(|e| StorageError::Db(e.to_string()))?;
+        Ok(changed > 0)
+    }
+
+    pub fn clear_history(&self) -> Result<(), StorageError> {
+        self.conn
+            .execute("DELETE FROM history", [])
             .map_err(|e| StorageError::Db(e.to_string()))?;
         Ok(())
     }

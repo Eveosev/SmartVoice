@@ -160,6 +160,11 @@ export const fallbackSettings = (): Settings => {
     polish_mode: "end_only",
     local_omni_enabled: false,
     local_omni_model: "qwen3-asr-0.6b",
+    omni_idle_unload_secs: 0,
+    mute_output_while_recording: false,
+    recording_sound: "off",
+    vad_engine: "auto",
+    vad_threshold: 0.5,
   };
 };
 
@@ -248,6 +253,11 @@ export function hydrateSettings(raw: unknown): Settings {
     polish_mode: choice(obj.polish_mode, ["end_only", "debounce", "off"] as const, "end_only"),
     local_omni_enabled: flag(obj.local_omni_enabled, false),
     local_omni_model: text(obj.local_omni_model, "qwen3-asr-0.6b"),
+    omni_idle_unload_secs: Math.round(clamp(obj.omni_idle_unload_secs, 0, 86400, 0)),
+    mute_output_while_recording: flag(obj.mute_output_while_recording, false),
+    recording_sound: choice(obj.recording_sound, ["off", "soft", "kalimba", "wood"] as const, "off"),
+    vad_engine: choice(obj.vad_engine, ["auto", "silero", "energy"] as const, "auto"),
+    vad_threshold: Number(clamp(obj.vad_threshold, 0.1, 0.95, 0.5).toFixed(2)),
   };
 }
 
@@ -314,6 +324,11 @@ export function backendSettings(settings: Settings): Record<string, unknown> {
     polish_mode: settings.polish_mode,
     local_omni_enabled: settings.local_omni_enabled,
     local_omni_model: settings.local_omni_model,
+    omni_idle_unload_secs: settings.omni_idle_unload_secs,
+    mute_output_while_recording: settings.mute_output_while_recording,
+    recording_sound: settings.recording_sound,
+    vad_engine: settings.vad_engine,
+    vad_threshold: settings.vad_threshold,
   };
 }
 

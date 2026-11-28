@@ -218,13 +218,21 @@ impl OpenAiCompatClient {
     }
 
     pub fn chat(&self, system: &str, user: &str) -> Result<ChatCompletion, ClientError> {
+        let messages = [
+            smartvoice_llm::ChatMessage::system(system),
+            smartvoice_llm::ChatMessage::user(user),
+        ];
+        self.chat_messages(&messages)
+    }
+
+    pub fn chat_messages(
+        &self,
+        messages: &[smartvoice_llm::ChatMessage],
+    ) -> Result<ChatCompletion, ClientError> {
         let body = serde_json::json!({
             "model": self.config.model,
             "temperature": self.config.temperature,
-            "messages": [
-                {"role": "system", "content": system},
-                {"role": "user", "content": user}
-            ]
+            "messages": messages,
         });
         let payload = body.to_string().into_bytes();
         let (status, text) = self

@@ -3,12 +3,14 @@ use std::sync::{mpsc, Arc, Mutex, RwLock};
 
 use smartvoice_core::stream_log_enabled;
 use smartvoice_core::{
-    build_catalog, catalog_query_offline, detect_hardware, host_info_for, known_key_names,
-    model_status_for, reset_abandoned_session_for, stop_without_engine_lock, AbandonedSession,
-    BackendKind, BackendManager, BackendStatus, CatalogModel, DictationOutcome, DictationPhase,
-    DownloadSnap, Drafted, EndpointView, Engine, EngineGuard, EngineLock, FallbackDecideReport,
-    FallbackDecision, HardwareInfo, HostInfo, HotkeyAction, HotkeyEvent, OmniSnapshot, Role,
-    SessionControl, Settings, TestReport, APP_NAME, BATCH_FALLBACK_NOTICE, FINAL_PASS_TIMEOUT,
+    build_catalog, capture_selected_text, catalog_query_offline, detect_hardware, host_info_for,
+    known_key_names, model_status_for, preview_recording_sound as core_preview_sound,
+    replace_selected_text, reset_abandoned_session_for, stop_without_engine_lock, AbandonedSession,
+    AssistRequest, AssistResponse, BackendKind, BackendManager, BackendStatus, CatalogModel,
+    DictationOutcome, DictationPhase, DownloadSnap, Drafted, EndpointView, Engine, EngineGuard,
+    EngineLock, FallbackDecideReport, FallbackDecision, HardwareInfo, HostInfo, HotkeyAction,
+    HotkeyEvent, ImportStrategy, LibraryImportReport, OmniSnapshot, Role, SessionControl, Settings,
+    SystemOutputMute, TestReport, APP_NAME, BATCH_FALLBACK_NOTICE, FINAL_PASS_TIMEOUT,
     RECOGNITION_TIMEOUT_NOTICE, RECOVERY_NOTICE, STATUS_EVENT,
 };
 use smartvoice_hotkey::{DictationActivity, HotkeyWatcher};
@@ -21,7 +23,13 @@ use smartvoice_storage::StoredEndpoint;
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewWindowBuilder};
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct AskCardInit {
+    mode: String,
+    selected_text: Option<String>,
+}
 
 struct AppState {
     engine: Arc<EngineLock>,
@@ -32,6 +40,7 @@ struct AppState {
     capture: Arc<Mutex<smartvoice_audio::AudioCapture>>,
     capture_view: smartvoice_audio::CaptureView,
     backends: Arc<BackendManager>,
+    output_mute: SystemOutputMute,
     /// Same allocation as `Engine::settings_handle`. Not held across inference.
     settings: Arc<RwLock<Settings>>,
     /// Same allocation as `Engine::cards_handle`.
@@ -40,6 +49,7 @@ struct AppState {
     models_dir: std::path::PathBuf,
     hotkeys: HotkeyWatcher,
     level_epoch: AtomicU64,
+    ask_init: Mutex<Option<AskCardInit>>,
 }
 
 /// UI commands give up instead of sitting behind warmup or capture start.
@@ -321,6 +331,7 @@ fn spawn_recovery(app: &AppHandle, abandoned: AbandonedSession) {
         .name("smartvoice-recovery".into())
         .spawn(move || {
             let state = app.state::<AppState>();
+            state.output_mute.restore_after_recording();
             if let Err(err) =
                 stop_without_engine_lock(&state.control, &state.capture, abandoned.epoch)
             {
@@ -1365,6 +1376,190 @@ async fn test_endpoint(app: AppHandle, id: String) -> Result<EndpointView, Strin
 }
 
 #[tauri::command(rename_all = "snake_case")]
+fn preview_recording_sound(preset: String) {
+    core_preview_sound(&preset);
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn capture_selection() -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(capture_selected_text)
+        .await
+        .map_err(|err| err.to_string())?
+        .map_err(|err| err.to_string())
+}
+
+fn show_ask_card_window(app: &AppHandle, init: AskCardInit) -> Result<(), String> {
+    {
+        let state = app.state::<AppState>();
+        *state.ask_init.lock().unwrap_or_else(|e| e.into_inner()) = Some(init.clone());
+    }
+    let window = if let Some(existing) = app.get_webview_window("ask-card") {
+        existing
+    } else if let Some(cfg) = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|w| w.label == "ask-card")
+    {
+        WebviewWindowBuilder::from_config(app, cfg)
+            .map_err(|err| err.to_string())?
+            .build()
+            .map_err(|err| err.to_string())?
+    } else {
+        WebviewWindowBuilder::new(
+            app,
+            "ask-card",
+            tauri::WebviewUrl::App("src/windows/ask-card/index.html".into()),
+        )
+        .title("SmartVoice · 改写 / 翻译 / 问答")
+        .inner_size(560.0, 540.0)
+        .min_inner_size(440.0, 380.0)
+        .always_on_top(true)
+        .build()
+        .map_err(|err| err.to_string())?
+    };
+    let _ = window.unminimize();
+    let _ = window.show();
+    let _ = window.set_focus();
+    let _ = app.emit_to("ask-card", "ask-card-init", init);
+    Ok(())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn open_ask_card(
+    app: AppHandle,
+    mode: Option<String>,
+    selected_text: Option<String>,
+    capture: Option<bool>,
+) -> Result<(), String> {
+    let resolved_text = if selected_text.is_some() {
+        selected_text
+    } else if capture.unwrap_or(false) {
+        tauri::async_runtime::spawn_blocking(capture_selected_text)
+            .await
+            .ok()
+            .and_then(|res| res.ok())
+            .flatten()
+    } else {
+        None
+    };
+    let init = AskCardInit {
+        mode: mode.unwrap_or_else(|| "rewrite".into()),
+        selected_text: resolved_text,
+    };
+    show_ask_card_window(&app, init)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn take_ask_card_init(state: State<'_, AppState>) -> Option<AskCardInit> {
+    state
+        .ask_init
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn assist_run(
+    state: State<'_, AppState>,
+    request: AssistRequest,
+) -> Result<AssistResponse, String> {
+    let engine = Arc::clone(&state.engine);
+    let started = std::time::Instant::now();
+    let out = tauri::async_runtime::spawn_blocking(move || {
+        let mut engine = engine
+            .try_lock_for("assist_run", std::time::Duration::from_millis(250))
+            .ok_or_else(|| "引擎正忙，请稍后再试".to_string())?;
+        engine.assist(request).map_err(|err| err.to_string())
+    })
+    .await
+    .map_err(|err| err.to_string())??;
+    log_cmd("assist_run", started);
+    Ok(out)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn assist_replace_selection(app: AppHandle, text: String) -> Result<(), String> {
+    if text.trim().is_empty() {
+        return Ok(());
+    }
+    if let Some(window) = app.get_webview_window("ask-card") {
+        let _ = window.hide();
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        std::thread::sleep(std::time::Duration::from_millis(90));
+        replace_selected_text(&text)
+    })
+    .await
+    .map_err(|err| err.to_string())?
+    .map_err(|err| err.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn assist_voice_start(app: AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || begin_locked(&app))
+        .await
+        .map_err(|err| err.to_string())?
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn assist_voice_stop(app: AppHandle) -> Result<String, String> {
+    let app_clone = app.clone();
+    let text = tauri::async_runtime::spawn_blocking(move || {
+        let state = app_clone.state::<AppState>();
+        let mut engine = state
+            .engine
+            .try_lock_for("assist_voice_stop", std::time::Duration::from_millis(300))
+            .ok_or_else(|| "引擎正忙，请稍后再试".to_string())?;
+        let res = engine.finish_assist_voice().map_err(|err| err.to_string());
+        drop(engine);
+        emit_state(&app_clone, None);
+        res
+    })
+    .await
+    .map_err(|err| err.to_string())??;
+    Ok(text)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn export_library_bundle(
+    state: State<'_, AppState>,
+    include_history: bool,
+) -> Result<String, String> {
+    let engine = Arc::clone(&state.engine);
+    with_engine(engine, "export_library_bundle", move |engine| {
+        engine
+            .export_library(include_history)
+            .map_err(|err| err.to_string())
+    })
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn import_library_bundle(
+    app: AppHandle,
+    content: String,
+    strategy: String,
+) -> Result<LibraryImportReport, String> {
+    let engine = Arc::clone(&app.state::<AppState>().engine);
+    let (report, binding) = tauri::async_runtime::spawn_blocking(move || {
+        let mut engine = lock_for(&engine, "import_library_bundle")?;
+        let parsed = ImportStrategy::parse(&strategy);
+        let report = engine
+            .import_library(&content, parsed)
+            .map_err(|err| err.to_string())?;
+        let binding = engine.hotkey_binding();
+        Ok::<_, String>((report, binding))
+    })
+    .await
+    .map_err(|err| err.to_string())??;
+    app.state::<AppState>().hotkeys.set_bindings(vec![binding]);
+    emit_kb(&app, "library-import");
+    Ok(report)
+}
+
+#[tauri::command(rename_all = "snake_case")]
 fn app_info() -> serde_json::Value {
     serde_json::json!({
         "name": APP_NAME,
@@ -1377,8 +1572,9 @@ fn app_info() -> serde_json::Value {
 fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let show = MenuItem::with_id(app, "show", "打开主窗口", true, None::<&str>)?;
     let record = MenuItem::with_id(app, "record", "开始 / 结束听写", true, None::<&str>)?;
+    let ask = MenuItem::with_id(app, "ask", "改写 / 翻译选中文本…", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show, &record, &quit])?;
+    let menu = Menu::with_items(app, &[&show, &record, &ask, &quit])?;
     // 18pt template. The @2x bitmap is shown at 18pt, so retina bars stay sharp.
     // Recording does not swap this icon.
     let icon = Image::from_bytes(include_bytes!("../icons/trayTemplate@2x.png"))?;
@@ -1418,6 +1614,21 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                         } else {
                             let _ = begin_locked(&app);
                         }
+                    });
+            }
+            "ask" => {
+                let app = app.clone();
+                let _ = std::thread::Builder::new()
+                    .name("smartvoice-tray-ask".into())
+                    .spawn(move || {
+                        let selected = capture_selected_text().ok().flatten();
+                        let _ = show_ask_card_window(
+                            &app,
+                            AskCardInit {
+                                mode: "rewrite".into(),
+                                selected_text: selected,
+                            },
+                        );
                     });
             }
             "quit" => app.exit(0),
@@ -1540,6 +1751,7 @@ pub fn run() {
     let capture = engine.capture_handle();
     let capture_view = capture.lock().unwrap_or_else(|err| err.into_inner()).view();
     let backends = engine.backend_handle();
+    let output_mute = engine.output_mute_handle();
     let models_dir = engine.paths.models_dir.clone();
     tauri::Builder::default()
         .manage(AppState {
@@ -1548,15 +1760,17 @@ pub fn run() {
             capture,
             capture_view,
             backends,
+            output_mute,
             settings,
             cards,
             phase: Arc::new(RwLock::new(DictationPhase::Idle)),
             models_dir,
             hotkeys: HotkeyWatcher::new(),
             level_epoch: AtomicU64::new(0),
+            ask_init: Mutex::new(None),
         })
         .on_window_event(|window, event| {
-            if window.label() != "main" {
+            if window.label() != "main" && window.label() != "ask-card" {
                 return;
             }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
@@ -1622,7 +1836,17 @@ pub fn run() {
             upsert_endpoint,
             delete_endpoint,
             set_endpoint_secret,
-            test_endpoint
+            test_endpoint,
+            preview_recording_sound,
+            capture_selection,
+            open_ask_card,
+            take_ask_card_init,
+            assist_run,
+            assist_replace_selection,
+            assist_voice_start,
+            assist_voice_stop,
+            export_library_bundle,
+            import_library_bundle
         ])
         .build(tauri::generate_context!())
         .expect("error while running SmartVoice")

@@ -78,6 +78,57 @@ export type Settings = {
   local_omni_enabled: boolean;
   /** Catalog id. The on-disk folder name is not this id and is never renamed. */
   local_omni_model: string;
+  /** Auto-unload local sglang-omni after idle seconds (0 = disabled). */
+  omni_idle_unload_secs: number;
+  /** Mute system audio output while recording dictation. */
+  mute_output_while_recording: boolean;
+  /** Synthesized recording cue preset. */
+  recording_sound: "off" | "soft" | "kalimba" | "wood";
+  /** VAD engine selection (`auto` prefers in-process Silero ONNX). */
+  vad_engine: "auto" | "silero" | "energy";
+  /** Silero VAD speech probability threshold (0.1..0.95). */
+  vad_threshold: number;
+};
+
+export type AssistMode = "rewrite" | "translate" | "ask";
+
+export type AssistTurn = {
+  role: "user" | "assistant" | string;
+  content: string;
+};
+
+export type AssistRequest = {
+  mode: AssistMode;
+  selected_text?: string | null;
+  instruction: string;
+  target_language?: string | null;
+  history?: AssistTurn[];
+};
+
+export type AssistResponse = {
+  mode: AssistMode;
+  result: string;
+  model: string;
+  applied_cards: string[];
+  history_id: string;
+  turns: AssistTurn[];
+};
+
+export type AskCardInit = {
+  mode: AssistMode | string;
+  selected_text: string | null;
+};
+
+export type ImportStrategy = "merge" | "replace";
+
+export type LibraryImportReport = {
+  settings_updated: boolean;
+  cards_inserted: number;
+  cards_updated: number;
+  cards_skipped: number;
+  history_inserted: number;
+  history_skipped: number;
+  warnings: string[];
 };
 
 export type ServiceId = "asr" | "llm" | "tts";
@@ -420,6 +471,23 @@ export const api = {
   setEndpointSecret: (id: string, secret: string) => invoke<EndpointView>("set_endpoint_secret", { id, secret }),
   testEndpoint: (id: string) => invoke<EndpointView>("test_endpoint", { id }),
   retryBackend: (role: BackendRole) => invoke<void>("backend_retry_now", { role }),
+  previewRecordingSound: (preset: string) => invoke<void>("preview_recording_sound", { preset }),
+  captureSelection: () => invoke<string | null>("capture_selection"),
+  openAskCard: (args?: { mode?: AssistMode; selected_text?: string | null; capture?: boolean }) =>
+    invoke<void>("open_ask_card", {
+      mode: args?.mode ?? null,
+      selected_text: args?.selected_text ?? null,
+      capture: args?.capture ?? false,
+    }),
+  takeAskCardInit: () => invoke<AskCardInit | null>("take_ask_card_init").catch(() => null),
+  assistRun: (request: AssistRequest) => invoke<AssistResponse>("assist_run", { request }),
+  assistReplaceSelection: (text: string) => invoke<void>("assist_replace_selection", { text }),
+  assistVoiceStart: () => invoke<void>("assist_voice_start"),
+  assistVoiceStop: () => invoke<string>("assist_voice_stop"),
+  exportLibraryBundle: (includeHistory: boolean) =>
+    invoke<string>("export_library_bundle", { include_history: includeHistory }),
+  importLibraryBundle: (content: string, strategy: ImportStrategy) =>
+    invoke<LibraryImportReport>("import_library_bundle", { content, strategy }),
 };
 
 function asText(value: unknown, fallback = ""): string {
@@ -754,6 +822,26 @@ export async function listenState(cb: (s: UiState) => void): Promise<() => void>
     if (typeof window !== "undefined" && window.__SV_MOCK_INVOKE__) return () => {};
     const { listen } = await import("@tauri-apps/api/event");
     const un = await listen<UiState>("dictation-state", (e) => cb(normalizeUiState(e.payload)));
+    return () => {
+      un();
+    };
+  } catch {
+    return () => {};
+  }
+}
+
+export async function listenAskCardInit(cb: (init: AskCardInit) => void): Promise<() => void> {
+  try {
+    if (typeof window !== "undefined" && window.__SV_MOCK_INVOKE__) return () => {};
+    const { listen } = await import("@tauri-apps/api/event");
+    const un = await listen<AskCardInit>("ask-card-init", (e) => {
+      if (e.payload && typeof e.payload === "object") {
+        cb({
+          mode: typeof e.payload.mode === "string" ? e.payload.mode : "rewrite",
+          selected_text: typeof e.payload.selected_text === "string" ? e.payload.selected_text : null,
+        });
+      }
+    });
     return () => {
       un();
     };

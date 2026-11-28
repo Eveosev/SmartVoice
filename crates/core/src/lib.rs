@@ -8,21 +8,28 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock, TryLockError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod align;
+mod assist;
 mod catalog;
+mod library;
 mod rolling;
 mod stream;
 
+pub use assist::{AssistMode, AssistRequest, AssistResponse, AssistTurn};
 pub use catalog::{
     build_catalog, catalog_query_offline, CatalogModel, CatalogQuery, DownloadSnap, EndpointProbe,
     EndpointView, VerifyTarget,
 };
+pub use library::{ImportStrategy, LibraryBundle, LibraryImportReport, LIBRARY_FORMAT_VERSION};
 
 use serde::{Deserialize, Serialize};
 use smartvoice_asr::{
     build_initial_prompt, default_models_dir, listed_asr_models, resolve_language_hint, status_for,
     AsrBackend, AsrRequest, ModelSearch, ModelSpec, ModelStatus, ScriptedBackend,
 };
-use smartvoice_audio::{list_input_devices, AudioCapture, AudioChunk, AudioDeviceInfo};
+use smartvoice_audio::{
+    list_input_devices, play_chime_async, AudioCapture, AudioChunk, AudioDeviceInfo, ChimeCue,
+    OutputMuteManager, SoundPreset, VadConfig, VadEngineKind,
+};
 use smartvoice_backend::{
     ggml_present, negotiate_local_omni, BackendProfile, DictateReport, OsSecretStore, SecretStore,
     StreamConfig, ASR_KEY_ACCOUNT, LLM_KEY_ACCOUNT,
@@ -40,6 +47,11 @@ use uuid::Uuid;
 
 pub use align::{tokenize, Revision, StableAligner, TextLayers, Unit};
 pub use rolling::{stream_log_enabled, stream_trace, PartialEvent};
+pub use smartvoice_audio::{
+    ChimeCue as RecordingChimeCue, OutputMuteManager as SystemOutputMute,
+    SoundPreset as RecordingSoundPreset, VadConfig as AudioVadConfig,
+    VadEngineKind as AudioVadEngineKind,
+};
 pub use smartvoice_backend::{
     detect_hardware, host_info, BackendKind, BackendManager, BackendState, BackendStatus,
     FallbackDecideReport, FallbackDecision, FallbackPolicy, HardwareInfo, HostInfo, OmniListener,
@@ -49,11 +61,33 @@ pub use smartvoice_backend::{
 pub use smartvoice_hotkey::{
     known_key_names, HotkeyAction, HotkeyError, HotkeyEvent, KeyEventKind,
 };
+pub use smartvoice_inject::{capture_selected_text, replace_selected_text};
 pub use smartvoice_storage::AppSettings as Settings;
 pub use stream::{discard_reason, DiscardReason, StreamPhase, StreamSession};
 
 pub const APP_NAME: &str = "SmartVoice";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Build an audio VAD configuration from persisted settings.
+pub fn vad_config_from_settings(settings: &AppSettings) -> VadConfig {
+    VadConfig {
+        engine: VadEngineKind::parse(&settings.vad_engine),
+        threshold: settings.vad_threshold.clamp(0.1, 0.95),
+        margin_db: settings.vad_margin_db,
+        min_speech_ms: settings.stream_min_speech_ms,
+        short_pause_ms: 450,
+        long_pause_ms: 1_200,
+    }
+}
+
+/// Play a short synthesized preview chime for the given preset name (`off`/`soft`/`kalimba`/`wood`).
+pub fn preview_recording_sound(preset: &str) {
+    play_chime_async(SoundPreset::parse(preset), ChimeCue::Start);
+}
+
+fn omni_idle_timeout(secs: u64) -> Option<Duration> {
+    (secs > 0).then(|| Duration::from_secs(secs))
+}
 /// Hard cap for the final whisper pass after release. Past this, the session
 /// ends with [`RECOGNITION_TIMEOUT_NOTICE`] and the overlay returns to idle.
 pub const FINAL_PASS_TIMEOUT: Duration = Duration::from_secs(20);
@@ -542,7 +576,7 @@ pub fn begin_without_engine_lock(
     if mic.is_running() {
         return Ok(());
     }
-    mic.set_vad(settings.vad_margin_db, settings.stream_min_speech_ms);
+    mic.set_vad_config(vad_config_from_settings(settings));
     match mic.start_on(settings.mic_device_id.as_deref()) {
         Ok(()) => {
             eprintln!(
@@ -789,6 +823,14 @@ pub struct Engine {
     secret_cache: Mutex<BTreeMap<String, Option<String>>>,
     /// Models the user verified. The catalog grid does not hash on its own.
     verified_ids: Mutex<BTreeSet<String>>,
+    /// Coordinates auto-muting system output while recording with crash recovery.
+    output_mute: OutputMuteManager,
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.output_mute.restore_after_recording();
+    }
 }
 
 impl Engine {
@@ -818,6 +860,11 @@ impl Engine {
             &settings.llm_base_url,
             &settings.llm_model,
         ));
+        backends.set_omni_idle_unload(omni_idle_timeout(settings.omni_idle_unload_secs));
+        let output_mute = OutputMuteManager::new(Some(paths.data_dir.join(".output_mute_state")));
+        if output_mute.recover_if_dirty() {
+            eprintln!("smartvoice: recovered system audio output mute after previous crash");
+        }
         let settings_snap = Arc::new(RwLock::new(settings.clone()));
         let cards_snap = Arc::new(RwLock::new(Vec::new()));
         let engine = Self {
@@ -850,6 +897,7 @@ impl Engine {
             endpoint_health: Mutex::new(BTreeMap::new()),
             secret_cache: Mutex::new(BTreeMap::new()),
             verified_ids: Mutex::new(BTreeSet::new()),
+            output_mute,
         };
         if engine.settings.asr_backend != "whisper_inproc" {
             let profile = engine.profile();
@@ -906,6 +954,10 @@ impl Engine {
         Arc::clone(&self.backends)
     }
 
+    pub fn output_mute_handle(&self) -> OutputMuteManager {
+        self.output_mute.clone()
+    }
+
     pub fn backend_poll_job(&self) -> BackendPollJob {
         BackendPollJob {
             backends: Arc::clone(&self.backends),
@@ -953,6 +1005,8 @@ impl Engine {
         let was_dirty = self.profile_dirty;
         let was_omni = self.omni_deferred;
         self.settings = settings;
+        self.backends
+            .set_omni_idle_unload(omni_idle_timeout(self.settings.omni_idle_unload_secs));
         if self.session_live() {
             self.profile_dirty = true;
             if previous.local_omni_enabled != self.settings.local_omni_enabled {
@@ -962,6 +1016,8 @@ impl Engine {
                 self.settings = previous;
                 self.profile_dirty = was_dirty;
                 self.omni_deferred = was_omni;
+                self.backends
+                    .set_omni_idle_unload(omni_idle_timeout(self.settings.omni_idle_unload_secs));
                 return Err(err.into());
             }
             let _ = self.settings_view();
@@ -970,6 +1026,8 @@ impl Engine {
         let search = self.model_search();
         if let Err(err) = self.backends.apply_profile(&self.profile(), &search) {
             self.settings = previous;
+            self.backends
+                .set_omni_idle_unload(omni_idle_timeout(self.settings.omni_idle_unload_secs));
             return Err(err.into());
         }
         self.profile_dirty = false;
@@ -1274,10 +1332,8 @@ impl Engine {
             self.control.claim_recording_if_idle()?;
         }
         if !self.capture_mut().is_running() {
-            self.capture_mut().set_vad(
-                self.settings.vad_margin_db,
-                self.settings.stream_min_speech_ms,
-            );
+            self.capture_mut()
+                .set_vad_config(vad_config_from_settings(&self.settings));
             let started = self
                 .capture_mut()
                 .start_on(self.settings.mic_device_id.as_deref());
@@ -1290,6 +1346,14 @@ impl Engine {
         if self.phase() != DictationPhase::Recording {
             self.capture_mut().release_input();
             return Err(CoreError::NotRecording);
+        }
+        if self.settings.mute_output_while_recording {
+            self.output_mute.mute_for_recording();
+        } else {
+            play_chime_async(
+                SoundPreset::parse(&self.settings.recording_sound),
+                ChimeCue::Start,
+            );
         }
         self.launch_rolling();
         stream_trace("step=capture-start");
@@ -1304,6 +1368,79 @@ impl Engine {
             ReleaseStep::Done(out) => Ok(out),
             ReleaseStep::Pending(pending) => self.finish_joined(pending, on_download),
         }
+    }
+
+    /// Stop an active recording and return recognized text without pasting to
+    /// the foreground app (used by Ask Card voice instruction input).
+    pub fn finish_assist_voice(&mut self) -> Result<String, CoreError> {
+        let view = self.capture_mut().view();
+        let _ = self
+            .control
+            .claim_release(&view)
+            .ok_or(CoreError::NotRecording)?;
+        self.capture_mut().release_input();
+        self.output_mute.restore_after_recording();
+        self.detach_rolling();
+        let stopped = self.capture_mut().stop_detailed()?;
+        if !stopped.saw_speech {
+            play_chime_async(
+                SoundPreset::parse(&self.settings.recording_sound),
+                ChimeCue::Cancel,
+            );
+            self.finish_session();
+            return Ok(String::new());
+        }
+        play_chime_async(
+            SoundPreset::parse(&self.settings.recording_sound),
+            ChimeCue::Stop,
+        );
+        let (ctx, hotwords) = self.hotwords_for_turn()?;
+        let request = AsrRequest {
+            language_hint: resolve_language_hint(self.settings.language.as_deref()),
+            hotwords: hotwords.surfaces.clone(),
+            initial_prompt: build_initial_prompt(
+                self.settings.language.as_deref(),
+                &hotwords.prompt_suffix,
+            ),
+        };
+        let model_id = self.model_id_for_turn();
+        let history_id = Uuid::new_v4().to_string();
+        let transcript_result = if let Some(scripted) = &self.scripted {
+            scripted
+                .transcribe(&stopped.chunk, &request)
+                .map(|t| t.text)
+                .map_err(CoreError::from)
+        } else {
+            let mut no_progress = |_: u64, _: Option<u64>| {};
+            self.backends
+                .dictate(
+                    &stopped.chunk,
+                    &request,
+                    &model_id,
+                    &self.model_search(),
+                    &mut no_progress,
+                    &history_id,
+                )
+                .map(|report| match report {
+                    DictateReport::Paste { transcript, .. } => transcript.text,
+                    DictateReport::Saved { transcript, .. } => transcript,
+                })
+                .map_err(CoreError::from)
+        };
+        self.finish_session();
+        let raw = transcript_result?.trim().to_string();
+        if raw.is_empty() || stream::is_hallucination_phrase(&raw) {
+            return Ok(String::new());
+        }
+        let outcome = self.kb.retrieve(
+            &smartvoice_kb::Transcript {
+                text: raw.clone(),
+                detected_language: self.settings.language.clone(),
+                token_conf: Vec::new(),
+            },
+            &ctx,
+        )?;
+        Ok(apply_rewrite(&raw, &outcome.rewrite))
     }
 
     /// Classify the take before any draft join or final pass.
@@ -1327,6 +1464,7 @@ impl Engine {
         }
         let release_at = std::time::Instant::now();
         self.capture_mut().release_input();
+        self.output_mute.restore_after_recording();
         let snap = self.capture_mut().speech_snapshot();
         let preview = self
             .rolling
@@ -1335,15 +1473,20 @@ impl Engine {
             .unwrap_or_default();
         let discard = release_decision(snap.duration_ms, snap.saw_speech, &preview);
         stream_trace(&format!(
-            "step=release press_ms={} voiced_ms={} run_ms={} noise_floor={} saw_speech={} decision={}",
+            "step=release press_ms={} voiced_ms={} run_ms={} noise_floor={} saw_speech={} vad={} decision={}",
             snap.duration_ms,
             snap.voiced_ms,
             snap.peak_run_ms,
             snap.noise_floor_db,
             snap.saw_speech as u8,
+            snap.vad_engine,
             discard.unwrap_or("final")
         ));
         if let Some(decision) = discard {
+            play_chime_async(
+                SoundPreset::parse(&self.settings.recording_sound),
+                ChimeCue::Cancel,
+            );
             self.detach_rolling();
             stream_trace("step=draft-detach reason=discard");
             let duration_ms = self.stop_capture_ms();
@@ -1358,6 +1501,10 @@ impl Engine {
             log_session_summary(elapsed_ms(release_at), 0);
             return Ok(ReleaseStep::Done(self.no_speech_outcome(duration_ms)));
         }
+        play_chime_async(
+            SoundPreset::parse(&self.settings.recording_sound),
+            ChimeCue::Stop,
+        );
         let rolling = self.rolling.take();
         Ok(ReleaseStep::Pending(PendingRelease {
             release_at,
@@ -1463,9 +1610,11 @@ impl Engine {
     /// need this mutex. [`Self::finish_abandon`] is the part that does.
     pub fn abandon_stuck_final(&mut self) {
         let abandoned = reset_abandoned_session(&self.control);
+        self.output_mute.restore_after_recording();
         let _ = stop_without_engine_lock(&self.control, &self.capture, abandoned.epoch);
         self.backends.abandon_stuck_asr();
         self.backends.set_dictation_live(false);
+        self.backends.set_omni_busy(false);
         self.finish_abandon(abandoned.epoch);
     }
 
@@ -1474,6 +1623,8 @@ impl Engine {
         if self.control.epoch() != epoch || !self.control.is_recovering() {
             return;
         }
+        self.output_mute.restore_after_recording();
+        self.backends.set_omni_busy(false);
         self.detach_rolling();
         eprintln!("smartvoice: t={} step=reset-draft", wall_ms());
         self.session = None;
@@ -1998,6 +2149,8 @@ impl Engine {
         self.session = Some(session);
         self.set_session_live(true);
         self.backends.set_dictation_live(true);
+        self.backends.set_omni_busy(true);
+        self.backends.touch_omni_activity();
     }
 
     /// Draft worker for Rolling. Scripted presses and non-ggml files stay on the final pass only.
@@ -2081,10 +2234,13 @@ impl Engine {
     }
 
     fn finish_session(&mut self) {
+        self.output_mute.restore_after_recording();
         self.set_session_live(false);
         if !self.backend_session_finished {
             self.backends.set_dictation_live(false);
         }
+        self.backends.set_omni_busy(false);
+        self.backends.touch_omni_activity();
         self.session = None;
         self.session_notice = None;
         if !self.preparing_release {
@@ -4209,5 +4365,56 @@ mod tests {
             }),
         };
         (job, run)
+    }
+
+    #[test]
+    fn silero_vad_config_detects_real_speech_fixture_in_core() {
+        let mut engine = scripted(unique_paths(), "你好 SmartVoice");
+        engine.settings.vad_engine = "auto".into();
+        engine.settings.vad_threshold = 0.5;
+        let cfg = vad_config_from_settings(&engine.settings);
+        engine.capture_mut().set_vad_config(cfg);
+        assert_eq!(engine.capture_mut().active_vad_engine(), "silero");
+
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../eval/fixtures/hello_smartvoice.wav");
+        let wav = smartvoice_audio::load_wav(&fixture).expect("load fixture");
+        engine.capture_mut().set_running_for_test(true);
+        engine.capture_mut().inject_16k_for_test(&wav.pcm);
+        let snap = engine.capture_mut().speech_snapshot();
+        assert_eq!(snap.vad_engine, "silero");
+        assert!(snap.saw_speech, "Silero VAD should detect speech in fixture");
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests_support {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    pub(crate) fn test_engine() -> Engine {
+        static N: AtomicU32 = AtomicU32::new(10_000);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "smartvoice-core-test-{}-sub-{}",
+            std::process::id(),
+            n
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = Paths {
+            db_path: root.join("smartvoice.db"),
+            settings_path: root.join("settings.json"),
+            models_dir: root.join("models"),
+            data_dir: root,
+        };
+        let secrets = Arc::new(smartvoice_backend::MemorySecretStore::default());
+        let mut engine = Engine::open_with_secrets(
+            paths,
+            Some(ScriptedBackend { text: "ok".into() }),
+            secrets,
+        )
+        .expect("test engine");
+        engine.settings.asr_warmup = false;
+        engine
     }
 }

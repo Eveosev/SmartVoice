@@ -1,4 +1,6 @@
+import type { Settings } from "../../../../api";
 import { Chip } from "../../../../ui/Chip";
+import { Select } from "../../../../ui/Select";
 import { SettingsGroup, SettingsRow, SaveBar } from "../../../../ui/Settings";
 import { Switch } from "../../../../ui/Switch";
 import { useApp } from "../../state";
@@ -9,6 +11,7 @@ function NumberField({
   min,
   max,
   step,
+  decimal,
   onChange,
 }: {
   label: string;
@@ -16,6 +19,7 @@ function NumberField({
   min: number;
   max: number;
   step?: number;
+  decimal?: boolean;
   onChange: (value: number) => void;
 }) {
   return (
@@ -30,7 +34,8 @@ function NumberField({
       onChange={(event) => {
         const next = Number(event.target.value);
         if (!Number.isFinite(next)) return;
-        onChange(Math.min(max, Math.max(min, Math.round(next))));
+        const clamped = Math.min(max, Math.max(min, next));
+        onChange(decimal ? Number(clamped.toFixed(2)) : Math.round(clamped));
       }}
     />
   );
@@ -44,8 +49,48 @@ export function Advanced() {
     <>
       <header className="page-head">
         <h1>高级 / 实验</h1>
-        <p className="sub">边说边出字的参数默认打开，每一项都能单独关掉。下面的实验项仍默认关闭。</p>
+        <p className="sub">语音端点检测（Silero VAD ONNX）与边说边出字参数。下面的实验项仍默认关闭。</p>
       </header>
+      <SettingsGroup label="语音检测（VAD）">
+        <SettingsRow
+          title="VAD 引擎"
+          hint="默认自动优先使用进程内 Silero VAD v5 (ONNX)，能有效过滤键盘敲击、咳嗽和环境噪音；初始化失败时自动回退能量门。"
+        >
+          <Select
+            ariaLabel="VAD 引擎"
+            value={settings.vad_engine}
+            options={[
+              { value: "auto", label: "自动（优先 Silero ONNX）" },
+              { value: "silero", label: "Silero VAD ONNX" },
+              { value: "energy", label: "能量门（经典）" },
+            ]}
+            onChange={(value) => app.patchSettings({ vad_engine: value as Settings["vad_engine"] })}
+          />
+        </SettingsRow>
+        <SettingsRow
+          title="Silero 灵敏度阈值"
+          hint="语音概率阈值（0.10–0.95，默认 0.50）。环境嘈杂可调高至 0.60–0.70，轻声说话可调低至 0.35。"
+        >
+          <NumberField
+            label="Silero 灵敏度阈值"
+            value={settings.vad_threshold}
+            min={0.1}
+            max={0.95}
+            step={0.05}
+            decimal
+            onChange={(vad_threshold) => app.patchSettings({ vad_threshold })}
+          />
+        </SettingsRow>
+        <SettingsRow title="能量门余量（dB）" hint="仅能量门模式或回退时生效。相对环境噪声的分贝余量，默认 9。">
+          <NumberField
+            label="能量门余量"
+            value={settings.vad_margin_db}
+            min={0}
+            max={40}
+            onChange={(vad_margin_db) => app.patchSettings({ vad_margin_db })}
+          />
+        </SettingsRow>
+      </SettingsGroup>
       <SettingsGroup label="边说边出字">
         <SettingsRow title="允许修订已出现的字" hint="关闭后，浮窗里的暂定文本只增不改。">
           <Switch
@@ -97,15 +142,6 @@ export function Advanced() {
             min={0}
             max={5000}
             onChange={(stream_min_speech_ms) => app.patchSettings({ stream_min_speech_ms })}
-          />
-        </SettingsRow>
-        <SettingsRow title="能量门" hint="相对环境噪声的分贝余量。默认 9，调高更不容易被环境声触发。">
-          <NumberField
-            label="能量门"
-            value={settings.vad_margin_db}
-            min={0}
-            max={40}
-            onChange={(vad_margin_db) => app.patchSettings({ vad_margin_db })}
           />
         </SettingsRow>
         <SettingsRow title="浮窗显示高置信专名" hint="只影响浮窗。关闭时不把高置信替换画进中间结果。">

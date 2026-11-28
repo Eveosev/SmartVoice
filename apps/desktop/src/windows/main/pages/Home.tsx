@@ -1,3 +1,4 @@
+import { api } from "../../../api";
 import { displayText, formatClockSpan, formatCount, hotkeyLabel } from "../../../format";
 import { summarizeToday, recentCorrections, weekChars } from "../../../stats";
 import { Button } from "../../../ui/Button";
@@ -39,6 +40,9 @@ export function Home() {
           onClick={() => void app.toggleRecord()}
         >
           {recording ? "停止并转写" : "开始录音"}
+        </Button>
+        <Button onClick={() => void api.openAskCard({ mode: "rewrite", capture: false })}>
+          改写 / 翻译 / 问答卡片
         </Button>
         {app.lastText ? <span className="muted">{displayText(app.lastText, "")}</span> : null}
       </div>

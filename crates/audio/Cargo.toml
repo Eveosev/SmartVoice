@@ -12,3 +12,4 @@ serde.workspace = true
 thiserror.workspace = true
 cpal.workspace = true
 hound.workspace = true
+voice_activity_detector.workspace = true

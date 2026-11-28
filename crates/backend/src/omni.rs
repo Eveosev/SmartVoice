@@ -559,6 +559,7 @@ enum ReadyPulse {
     Healthy,
     Restart,
     GiveUp,
+    IdleUnload,
 }
 
 struct State {
@@ -574,6 +575,14 @@ struct State {
     crashes: Vec<u64>,
     kill: Option<Arc<dyn KillChild>>,
     listener: Option<OmniListener>,
+    /// Idle auto-unload threshold in ms. `None` disables auto-unload.
+    idle_unload_ms: Option<u64>,
+    /// Clock stamp of the latest Ready/activity tick.
+    last_activity_ms: Option<u64>,
+    /// Set by callers outside the supervisor thread; refreshed on next pulse.
+    activity_dirty: bool,
+    /// True while a dictation session is active so we never unload mid-take.
+    busy: bool,
 }
 
 #[derive(Clone)]
@@ -596,8 +605,36 @@ impl OmniSupervisor {
                 crashes: Vec::new(),
                 kill: None,
                 listener: None,
+                idle_unload_ms: None,
+                last_activity_ms: None,
+                activity_dirty: false,
+                busy: false,
             })),
         }
+    }
+
+    /// Configure idle auto-unload. `None` or zero duration disables it.
+    pub fn set_idle_unload(&self, timeout: Option<Duration>) {
+        let ms = timeout
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+            .filter(|ms| *ms > 0);
+        let mut guard = self.lock();
+        guard.idle_unload_ms = ms;
+        if ms.is_some() {
+            guard.activity_dirty = true;
+        }
+    }
+
+    /// Record recent use of the local sglang-omni backend to reset the idle timer.
+    pub fn touch_activity(&self) {
+        self.lock().activity_dirty = true;
+    }
+
+    /// Mark whether a dictation session is currently using this supervisor.
+    pub fn set_busy(&self, busy: bool) {
+        let mut guard = self.lock();
+        guard.busy = busy;
+        guard.activity_dirty = true;
     }
 
     pub fn set_listener(&self, listener: OmniListener) {
@@ -795,6 +832,7 @@ impl OmniSupervisor {
             if outcome.phase != OmniPhase::Ready {
                 return;
             }
+            self.mark_ready_activity(gen, clock.stamp_ms());
             let Some(mut io) = outcome.io else {
                 return;
             };
@@ -820,8 +858,22 @@ impl OmniSupervisor {
                         io.kill();
                         return;
                     }
+                    ReadyPulse::IdleUnload => {
+                        eprintln!("smartvoice: sglang-omni idle auto-unloaded");
+                        io.request_shutdown();
+                        io.kill();
+                        return;
+                    }
                 }
             }
+        }
+    }
+
+    fn mark_ready_activity(&self, gen: u64, now_ms: u64) {
+        let mut guard = self.lock();
+        if guard.generation == gen {
+            guard.last_activity_ms = Some(now_ms);
+            guard.activity_dirty = false;
         }
     }
 
@@ -835,11 +887,54 @@ impl OmniSupervisor {
     ) -> ReadyPulse {
         let down = io.try_exited().is_some() || !matches!(health, HealthAnswer::Ready);
         if !down {
+            if self.should_idle_unload(gen, now_ms) {
+                self.note_idle_unload(gen);
+                return ReadyPulse::IdleUnload;
+            }
             return ReadyPulse::Healthy;
         }
         match self.note_down(gen, now_ms) {
             Down::Restart => ReadyPulse::Restart,
             Down::GiveUp | Down::Stale => ReadyPulse::GiveUp,
+        }
+    }
+
+    fn should_idle_unload(&self, gen: u64, now_ms: u64) -> bool {
+        let mut guard = self.lock();
+        if guard.generation != gen || guard.phase != OmniPhase::Ready {
+            return false;
+        }
+        if guard.busy || guard.activity_dirty || guard.last_activity_ms.is_none() {
+            guard.last_activity_ms = Some(now_ms);
+            guard.activity_dirty = false;
+            return false;
+        }
+        let Some(limit_ms) = guard.idle_unload_ms else {
+            return false;
+        };
+        let last = guard.last_activity_ms.unwrap_or(now_ms);
+        now_ms.saturating_sub(last) >= limit_ms
+    }
+
+    fn note_idle_unload(&self, gen: u64) {
+        let changed = {
+            let mut guard = self.lock();
+            if guard.generation != gen {
+                return;
+            }
+            guard.generation = guard.generation.wrapping_add(1);
+            guard.phase = OmniPhase::Stopped;
+            guard.endpoint.clear();
+            guard.message_zh = "空闲已自动卸载".into();
+            guard.detail.clear();
+            guard.crashes.clear();
+            guard.last_activity_ms = None;
+            guard.activity_dirty = false;
+            guard.kill = None;
+            true
+        };
+        if changed {
+            self.emit();
         }
     }
 
@@ -1609,5 +1704,39 @@ mod tests {
             child.try_exited().is_none(),
             "a dead HTTP check must not reap a live child"
         );
+    }
+
+    #[test]
+    fn idle_timeout_unloads_without_restarting_and_respects_busy_and_activity() {
+        let sup = OmniSupervisor::new();
+        sup.set_idle_unload(Some(Duration::from_secs(5)));
+        mark_ready(&sup);
+        sup.mark_ready_activity(0, 1_000);
+        let mut child = ScriptIo::new(vec![], false);
+
+        // Before timeout -> stays healthy.
+        let p1 = sup.pulse_ready(0, &mut child, HealthAnswer::Ready, 5_000);
+        assert!(matches!(p1, ReadyPulse::Healthy));
+        assert!(sup.native_ready());
+
+        // Touch resets timer.
+        sup.touch_activity();
+        let p2 = sup.pulse_ready(0, &mut child, HealthAnswer::Ready, 6_500);
+        assert!(matches!(p2, ReadyPulse::Healthy));
+
+        // Busy session never unloads even past timeout.
+        sup.set_busy(true);
+        let p3 = sup.pulse_ready(0, &mut child, HealthAnswer::Ready, 20_000);
+        assert!(matches!(p3, ReadyPulse::Healthy));
+        sup.set_busy(false);
+        let p4 = sup.pulse_ready(0, &mut child, HealthAnswer::Ready, 20_500);
+        assert!(matches!(p4, ReadyPulse::Healthy));
+
+        // Once idle past 5_000 ms after release -> IdleUnload -> Stopped.
+        let p5 = sup.pulse_ready(0, &mut child, HealthAnswer::Ready, 26_000);
+        assert!(matches!(p5, ReadyPulse::IdleUnload));
+        assert!(!sup.native_ready());
+        assert_eq!(sup.snapshot().phase, OmniPhase::Stopped);
+        assert_eq!(sup.snapshot().message_zh, "空闲已自动卸载");
     }
 }

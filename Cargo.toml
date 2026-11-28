@@ -57,6 +57,7 @@ arboard = "3"
 enigo = "0.3"
 evdev = "0.13"
 rdev = "0.5"
+voice_activity_detector = "0.2.1"
 
 # whisper.cpp is already RelWithDebInfo in debug (`whisper-rs-sys` forces that
 # because -O0 is unusable). These opt-levels keep the Rust bindings out of -O0

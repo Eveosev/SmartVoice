@@ -139,6 +139,35 @@ impl LlmBackend for OpenAiCompatibleBackend {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub role: String,
+    pub content: String,
+}
+
+impl ChatMessage {
+    pub fn system(content: impl Into<String>) -> Self {
+        Self {
+            role: "system".into(),
+            content: content.into(),
+        }
+    }
+
+    pub fn user(content: impl Into<String>) -> Self {
+        Self {
+            role: "user".into(),
+            content: content.into(),
+        }
+    }
+
+    pub fn assistant(content: impl Into<String>) -> Self {
+        Self {
+            role: "assistant".into(),
+            content: content.into(),
+        }
+    }
+}
+
 /// True when the endpoint is not a loopback address, so `never_cloud` cards must stay local.
 pub fn llm_is_cloud(base_url: &str) -> bool {
     let u = base_url.trim().to_ascii_lowercase();
@@ -149,7 +178,33 @@ pub fn llm_is_cloud(base_url: &str) -> bool {
 }
 
 pub fn polish_system(prompt_block: &str) -> String {
-    let mut s = builtin_prompt(LlmMode::Polish).trim().to_string();
+    append_prompt_block(builtin_prompt(LlmMode::Polish), prompt_block)
+}
+
+pub fn translate_system(target_language: &str, prompt_block: &str) -> String {
+    let base = builtin_prompt(LlmMode::Translate).trim();
+    let target = target_language.trim();
+    let with_lang = if target.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base}\n\n目标语言：{target}")
+    };
+    append_prompt_block(&with_lang, prompt_block)
+}
+
+pub fn ask_system(is_rewrite: bool, prompt_block: &str) -> String {
+    let base = builtin_prompt(LlmMode::Ask).trim();
+    let mode_hint = if is_rewrite {
+        "当前模式：改写选区。只输出可直接替换原文的结果，不要解释。"
+    } else {
+        "当前模式：问答。回答简洁清晰。"
+    };
+    let combined = format!("{base}\n\n{mode_hint}");
+    append_prompt_block(&combined, prompt_block)
+}
+
+fn append_prompt_block(base: &str, prompt_block: &str) -> String {
+    let mut s = base.trim().to_string();
     if !prompt_block.trim().is_empty() {
         s.push_str("\n\n");
         s.push_str(prompt_block.trim());
@@ -157,10 +212,28 @@ pub fn polish_system(prompt_block: &str) -> String {
     s
 }
 
+/// Strip matching outer quotes added by a small LLM when the source text was not quoted.
+fn strip_spurious_outer_quotes<'a>(before: &str, after: &'a str) -> &'a str {
+    let b = before.trim();
+    let a = after.trim();
+    for (open, close) in [('"', '"'), ('“', '”'), ('「', '」')] {
+        if a.starts_with(open)
+            && a.ends_with(close)
+            && !(b.starts_with(open) && b.ends_with(close))
+        {
+            let inner = &a[open.len_utf8()..a.len() - close.len_utf8()];
+            if !inner.trim().is_empty() {
+                return inner.trim();
+            }
+        }
+    }
+    a
+}
+
 /// Drop polish output that leaks a card description or invents a new proper noun.
 /// On failure the caller keeps `before` (the locally rewritten transcript).
 pub fn validate_polish(before: &str, after: &str, cards: &[EntityCard]) -> String {
-    let after = after.trim();
+    let after = strip_spurious_outer_quotes(before, after);
     if after.is_empty() {
         return before.to_string();
     }
@@ -323,5 +396,30 @@ mod tests {
             })
             .unwrap_err();
         assert!(matches!(err, LlmError::Request(_)));
+    }
+
+    #[test]
+    fn polish_prompt_covers_self_correction_and_lists() {
+        let sys = polish_system("[参考词条]\n- 通富微电");
+        assert!(sys.contains("口误"));
+        assert!(sys.contains("分点列表"));
+        assert!(sys.contains("参考词条"));
+        assert!(translate_system("English", "").contains("目标语言：English"));
+        assert!(ask_system(true, "").contains("改写选区"));
+        assert!(ask_system(false, "").contains("问答"));
+    }
+
+    #[test]
+    fn validate_accepts_self_correction_lists_and_strips_spurious_quotes() {
+        let before = "明天下午两点不对三点半和通富微电开会";
+        let corrected = "“明天下午三点半和通富微电开会。”";
+        assert_eq!(
+            validate_polish(before, corrected, &[]),
+            "明天下午三点半和通富微电开会。"
+        );
+
+        let before_list = "有三个问题第一延迟太高第二底噪误触发第三缺少备份";
+        let structured = "有三个问题：\n1. 延迟太高\n2. 底噪误触发\n3. 缺少备份";
+        assert_eq!(validate_polish(before_list, structured, &[]), structured);
     }
 }
