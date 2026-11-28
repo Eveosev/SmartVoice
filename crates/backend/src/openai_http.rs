@@ -871,7 +871,11 @@ mod tests {
             while !stop_c.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        // Darwin may inherit O_NONBLOCK from the listening socket.
+                        stream.set_nonblocking(false).unwrap();
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(2)))
+                            .unwrap();
                         if let Some(recorded) = read_http(&mut stream) {
                             if recorded.path.ends_with("/health") {
                                 health_c.fetch_add(1, Ordering::SeqCst);

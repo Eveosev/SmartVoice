@@ -85,6 +85,7 @@ function asrBackend(value: unknown): Settings["asr_backend"] {
     value === "lan_server" ||
     value === "cloud_openai" ||
     value === "whisper_inproc" ||
+    value === "sherpa_onnx" ||
     value === "mlx_sidecar"
   ) {
     return value;

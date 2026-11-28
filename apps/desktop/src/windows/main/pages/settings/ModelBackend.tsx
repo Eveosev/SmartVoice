@@ -415,7 +415,7 @@ export function ModelBackend() {
           ? "cloud_openai"
           : settings.local_omni_enabled || settings.asr_backend === "mlx_sidecar"
             ? "mlx_sidecar"
-            : "whisper_inproc";
+            : models.some((row) => row.id === settings.model_id && row.engine === "sherpa-onnx") ? "sherpa_onnx" : "whisper_inproc";
     void commit({ asr_backend });
   };
 
@@ -494,24 +494,28 @@ export function ModelBackend() {
                 : primary?.name || "还没有端点"}
           </p>
         </div>
-        <div className="models-kicker">OpenAI 兼容接口</div>
-        <div className="models-url">
-          <span>{remoteUrl}</span>
-          <button
-            type="button"
-            className="m-copy"
-            aria-label="复制接口地址"
-            onClick={() => {
-              void navigator.clipboard?.writeText(remoteUrl).then(
-                () => toast("已复制接口地址"),
-                () => toast("复制失败"),
-              );
-            }}
-          >
-            <IconCopy />
-          </button>
-        </div>
-        <p className="models-note">{endpointNote(service, source, omniActive, omni?.endpoint || "")}</p>
+        {!(source === "local" && service === "asr" && settings.asr_backend === "sherpa_onnx") && (
+          <>
+            <div className="models-kicker">OpenAI 兼容接口</div>
+            <div className="models-url">
+              <span>{remoteUrl}</span>
+              <button
+                type="button"
+                className="m-copy"
+                aria-label="复制接口地址"
+                onClick={() => {
+                  void navigator.clipboard?.writeText(remoteUrl).then(
+                    () => toast("已复制接口地址"),
+                    () => toast("复制失败"),
+                  );
+                }}
+              >
+                <IconCopy />
+              </button>
+            </div>
+            <p className="models-note">{endpointNote(service, source, omniActive, omni?.endpoint || "")}</p>
+          </>
+        )}
         {source === "local" || service === "tts" ? (
           <>
             <div className="models-kicker">本机</div>
@@ -1336,7 +1340,8 @@ function sentenceCopy(
     return status?.error?.message_zh || "远端连不上。听写会先暂停，需要你确认后才会切到本机兜底。";
   }
   if (source === "local") {
-    if (!running) return "选择一个已下载的模型并启动。未打开本机 sglang-omni 时，听写走 whisper.cpp。";
+    if (running?.engine === "sherpa-onnx") return `${running.display_name} 使用本机 CPU 识别。`;
+    if (!running) return "选择一个已下载的模型并启动。";
     return `${running.display_name} 正在本机运行，SmartVoice 和其他应用都可以通过本地接口调用。`;
   }
   const where = primary?.name || "远端服务";

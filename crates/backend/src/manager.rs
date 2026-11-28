@@ -163,7 +163,10 @@ impl Inner {
     fn snapshot(&self, role: Role) -> BackendStatus {
         let (machine, backend_id, kind, model, error, progress) = match role {
             Role::Asr => {
-                let model = if self.asr_kind == BackendKind::WhisperInproc {
+                let model = if matches!(
+                    self.asr_kind,
+                    BackendKind::WhisperInproc | BackendKind::SherpaOnnx
+                ) {
                     self.asr_model.clone()
                 } else {
                     self.asr_remote_model.clone()
@@ -549,7 +552,14 @@ impl BackendManager {
             self.apply(Role::Asr, MachineInput::ClearConfig, None, false);
             return;
         }
-        if ggml_present(&model, search) {
+        let present = if self.asr_kind() == BackendKind::SherpaOnnx {
+            smartvoice_asr::find_model(&model)
+                .is_some_and(|spec| smartvoice_asr::file_present(&spec, search).is_some())
+                && smartvoice_asr::sherpa::runtime_library().is_ok_and(|p| p.is_file())
+        } else {
+            ggml_present(&model, search)
+        };
+        if present {
             {
                 let mut guard = self.lock();
                 guard.download_progress = None;
@@ -589,6 +599,15 @@ impl BackendManager {
                         describe(ErrorCode::ModelNotFound, "0", "model file not found")
                     });
                     return Err(BackendError::failed(info));
+                }
+                let native = (guard.asr_kind == BackendKind::SherpaOnnx).then(|| guard.asr.clone());
+                drop(guard);
+                if let Some(asr) = native {
+                    block_on(asr.prepare(PrepareOpts {
+                        reason: PrepareReason::User,
+                        warmup: false,
+                    }))
+                    .map_err(|err| self.note_transcribe_error(err, search.candidates().len()))?;
                 }
                 Ok(())
             }
@@ -932,6 +951,14 @@ impl BackendManager {
     }
 
     /// Open a rolling draft stream. The manager lock is not held across decode.
+    pub fn open_native_stream(
+        &self,
+        cfg: crate::stream::StreamConfig,
+    ) -> Result<Box<dyn crate::stream::AsrStream>, BackendError> {
+        let asr = self.lock().asr.clone();
+        asr.open_stream(cfg)
+    }
+
     pub fn open_rolling(
         &self,
         path: &Path,
@@ -1338,8 +1365,16 @@ impl BackendManager {
         } else {
             None
         };
-        let fallback: Arc<dyn AsrBackend> = if let Some(backend) = profile.fallback_backend.clone()
-        {
+        let fallback: Arc<dyn AsrBackend> = if profile.asr_kind == BackendKind::SherpaOnnx {
+            if !matches!(
+                profile.asr_model.as_str(),
+                smartvoice_asr::sherpa::SENSEVOICE | smartvoice_asr::sherpa::NEMOTRON
+            ) {
+                return Err(AsrError::ModelMissing(profile.asr_model.clone()).into());
+            }
+            self.lock().whisper_path = None;
+            Arc::new(crate::sherpa::Sherpa::new(&profile.asr_model, search))
+        } else if let Some(backend) = profile.fallback_backend.clone() {
             backend
         } else {
             let model = if profile.asr_kind == BackendKind::WhisperInproc {
@@ -1360,7 +1395,10 @@ impl BackendManager {
             guard.config_epoch = guard.config_epoch.wrapping_add(1);
             guard.asr = fallback;
             guard.asr_kind = profile.asr_kind;
-            guard.asr_model = if profile.asr_kind == BackendKind::WhisperInproc {
+            guard.asr_model = if matches!(
+                profile.asr_kind,
+                BackendKind::WhisperInproc | BackendKind::SherpaOnnx
+            ) {
                 profile.asr_model.clone()
             } else {
                 profile.fallback_model.clone()
@@ -1410,9 +1448,10 @@ impl BackendManager {
             }
         }
         self.publish(Role::Llm, false);
-        if profile.asr_kind == BackendKind::WhisperInproc
-            || profile.asr_kind == BackendKind::MlxSidecar
-        {
+        if matches!(
+            profile.asr_kind,
+            BackendKind::WhisperInproc | BackendKind::MlxSidecar | BackendKind::SherpaOnnx
+        ) {
             self.refresh_asr(search);
         } else {
             self.refresh_local_flag(search);
@@ -1599,7 +1638,7 @@ fn probe_remote(
             return failed_report(info);
         }
     }
-    if kind == BackendKind::WhisperInproc {
+    if matches!(kind, BackendKind::WhisperInproc | BackendKind::SherpaOnnx) {
         return TestReport {
             ok: true,
             steps: vec![TestStep {

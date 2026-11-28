@@ -6,6 +6,7 @@
 mod download;
 mod layout;
 mod manifest;
+pub mod sherpa;
 mod whisper;
 
 pub use download::{

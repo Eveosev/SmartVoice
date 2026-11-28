@@ -28,7 +28,7 @@ export type Settings = {
   llm_enabled: boolean;
   llm_base_url: string;
   llm_model: string;
-  asr_backend: "whisper_inproc" | "mlx_sidecar" | "lan_server" | "cloud_openai";
+  asr_backend: "whisper_inproc" | "sherpa_onnx" | "mlx_sidecar" | "lan_server" | "cloud_openai";
   asr_endpoint: string;
   asr_remote_model: string;
   fallback_policy: "ask" | "always" | "never";
@@ -676,6 +676,7 @@ export type BackendStateName =
 
 export type BackendKindName =
   | "whisper_inproc"
+  | "sherpa_onnx"
   | "mlx_sidecar"
   | "lan_server"
   | "cloud_openai"
@@ -898,6 +899,8 @@ export function backendKindLabel(kind: BackendKindName | string | undefined): st
       return "云端";
     case "ollama":
       return "润色";
+    case "sherpa_onnx":
+      return "本机 sherpa-onnx";
     case "mlx_sidecar":
       return "本机 MLX";
     default:

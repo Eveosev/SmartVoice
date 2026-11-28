@@ -23,6 +23,7 @@ mod rolling;
 mod runtime;
 mod secrets;
 mod select;
+mod sherpa;
 mod state;
 mod stream;
 mod traits;
