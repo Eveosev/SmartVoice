@@ -34,6 +34,9 @@ pub fn whisper_caps() -> AsrCaps {
 /// size / sha checks and the download fallback.
 pub fn first_present_ggml(model_id: &str, search: &ModelSearch) -> Option<PathBuf> {
     let spec = find_model(model_id)?;
+    if spec.family != "whisper.cpp" {
+        return None;
+    }
     file_present(&spec, search).map(|(path, _)| path)
 }
 

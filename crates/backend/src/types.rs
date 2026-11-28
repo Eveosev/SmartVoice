@@ -99,6 +99,7 @@ pub struct RecoveredAudio {
 #[serde(rename_all = "snake_case")]
 pub enum BackendKind {
     WhisperInproc,
+    SherpaOnnx,
     MlxSidecar,
     LanServer,
     CloudOpenai,
@@ -109,6 +110,7 @@ impl BackendKind {
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim() {
             "whisper_inproc" => Some(Self::WhisperInproc),
+            "sherpa_onnx" => Some(Self::SherpaOnnx),
             "mlx_sidecar" => Some(Self::MlxSidecar),
             "lan_server" => Some(Self::LanServer),
             "cloud_openai" => Some(Self::CloudOpenai),
@@ -120,6 +122,7 @@ impl BackendKind {
     pub fn display_name(self) -> &'static str {
         match self {
             Self::WhisperInproc => "本机 whisper",
+            Self::SherpaOnnx => "本机 sherpa-onnx",
             Self::MlxSidecar => "本机 MLX",
             Self::LanServer => "局域网服务",
             Self::CloudOpenai => "云端接口",
@@ -134,6 +137,7 @@ impl BackendKind {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::WhisperInproc => "whisper_inproc",
+            Self::SherpaOnnx => "sherpa_onnx",
             Self::MlxSidecar => "mlx_sidecar",
             Self::LanServer => "lan_server",
             Self::CloudOpenai => "cloud_openai",

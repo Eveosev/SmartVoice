@@ -2133,13 +2133,26 @@ impl Engine {
         let whisper_ready = ggml_present(&self.settings.model_id, &search)
             || ggml_present(&self.settings.fallback_model, &search);
         let omni_requested = self.settings.local_omni_enabled && kind == BackendKind::MlxSidecar;
-        let (mode, notice) = negotiate_local_omni(
-            self.settings.streaming_asr,
-            kind,
-            omni_requested,
-            self.native_sidecar_ready(),
-            whisper_ready,
-        );
+        let (mode, notice) = if kind == BackendKind::SherpaOnnx {
+            (
+                if self.settings.streaming_asr
+                    && self.settings.model_id == smartvoice_asr::sherpa::NEMOTRON
+                {
+                    StreamMode::Native
+                } else {
+                    StreamMode::Batch
+                },
+                None,
+            )
+        } else {
+            negotiate_local_omni(
+                self.settings.streaming_asr,
+                kind,
+                omni_requested,
+                self.native_sidecar_ready(),
+                whisper_ready,
+            )
+        };
         stream_trace(&format!("step=session-arm mode={mode:?}"));
         self.session_model_id = self.settings.model_id.clone();
         self.session_polish = self.wants_end_polish();
@@ -2156,25 +2169,11 @@ impl Engine {
     /// Draft worker for Rolling. Scripted presses and non-ggml files stay on the final pass only.
     fn start_rolling(&mut self) {
         self.configure_devices();
-        let rolling = self
-            .session
-            .as_ref()
-            .is_some_and(|session| session.mode() == StreamMode::Rolling);
-        if !rolling || self.scripted.is_some() {
-            stream_trace("step=rolling-skip reason=batch-or-scripted");
+        let mode = self.session.as_ref().map(StreamSession::mode);
+        let native =
+            mode == Some(StreamMode::Native) && self.backends.asr_kind() == BackendKind::SherpaOnnx;
+        if (!native && mode != Some(StreamMode::Rolling)) || self.scripted.is_some() {
             return;
-        }
-        let search = self.model_search();
-        let Some(pick) = rolling::pick_draft_model(
-            &self.settings.stream_draft_model,
-            &self.session_model_id,
-            &search,
-        ) else {
-            stream_trace("step=rolling-skip reason=no-ggml");
-            return;
-        };
-        if pick.used_main && self.session_notice.is_none() {
-            self.session_notice = Some(rolling::DRAFT_MAIN_NOTICE);
         }
         let cfg = StreamConfig {
             language: resolve_language_hint(self.settings.language.as_deref()),
@@ -2185,21 +2184,29 @@ impl Engine {
             lookback_ms: self.settings.stream_lookback_ms,
             min_speech_ms: self.settings.stream_min_speech_ms,
         };
-        let stream = match self
-            .backends
-            .open_rolling(&pick.path, &pick.model_name, cfg, false)
-        {
+        let opened = if native {
+            self.backends.open_native_stream(cfg)
+        } else {
+            let Some(pick) = rolling::pick_draft_model(
+                &self.settings.stream_draft_model,
+                &self.session_model_id,
+                &self.model_search(),
+            ) else {
+                return;
+            };
+            if pick.used_main && self.session_notice.is_none() {
+                self.session_notice = Some(rolling::DRAFT_MAIN_NOTICE);
+            }
+            self.backends
+                .open_rolling(&pick.path, &pick.model_name, cfg, false)
+        };
+        let stream = match opened {
             Ok(stream) => stream,
             Err(err) => {
-                stream_trace(&format!("step=rolling-skip reason={err}"));
-                eprintln!("smartvoice: rolling not started ({err})");
+                eprintln!("smartvoice: draft not started ({err})");
                 return;
             }
         };
-        stream_trace(&format!(
-            "step=rolling-start model={} separate_context=1",
-            pick.model_name
-        ));
         let prompt = build_initial_prompt(
             self.settings.language.as_deref(),
             &self.session_hotwords.prompt_suffix,
@@ -2581,6 +2588,26 @@ impl Engine {
         model: String,
         endpoint: Option<String>,
     ) -> Result<BackendStatus, CoreError> {
+        if role == Role::Asr
+            && (kind == BackendKind::SherpaOnnx
+                || (self.settings.asr_backend == "sherpa_onnx"
+                    && kind == BackendKind::WhisperInproc))
+        {
+            let spec = smartvoice_asr::find_model(&model)
+                .ok_or_else(|| CoreError::Message(format!("找不到模型 {model}")))?;
+            if (kind == BackendKind::SherpaOnnx) != (spec.engine.as_deref() == Some("sherpa-onnx"))
+                || (kind == BackendKind::WhisperInproc && spec.family != "whisper.cpp")
+            {
+                return Err(CoreError::Message("所选模型与后端不匹配".into()));
+            }
+            self.start_model(&model)?;
+            return self
+                .backends
+                .statuses(Some(role))
+                .into_iter()
+                .next()
+                .ok_or_else(|| CoreError::Message("后端状态缺失".into()));
+        }
         if self.session_live() {
             match role {
                 Role::Asr => {

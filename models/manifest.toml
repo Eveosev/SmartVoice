@@ -82,22 +82,35 @@ notes = "Optional upgrade on Apple Silicon / GPU. Local fallback when a remote A
 
 [[models]]
 id = "sensevoice-small"
-dir = "sensevoice-small"
+dir = "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09"
+layout = "directory"
 family = "sensevoice"
 role = "asr"
 service = "asr"
 engine = "sherpa-onnx"
-tier = "cpu"
-format = "onnx"
-source = "https://github.com/k2-fsa/sherpa-onnx"
-sha1 = ""
-size_bytes = 966367641
+url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09.tar.bz2"
+sha256 = "7305f7905bfcf77fa0b39388a313f3da35c68d971661a65475b56fb2162c8e63"
+size_bytes = 165783878
 display_name = "SenseVoice-Small"
-variant = "极速版"
-min_mem_gb = 4
-lang_label = "中/英/日/韩/粤"
-capabilities = ["情绪标签", "事件检测"]
-notes = "Optional Chinese-strong ASR via sherpa-onnx (M2+). No packaged download URL yet."
+variant = "普通话 / 粤语"
+lang_label = "普通话、粤语、英语、日语、韩语"
+capabilities = ["离线识别", "文本规整"]
+
+[[models]]
+id = "nemotron-3.5-asr-streaming-0.6b"
+dir = "sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-560ms-int8-2026-06-11"
+layout = "directory"
+family = "nemotron"
+role = "asr"
+service = "asr"
+engine = "sherpa-onnx"
+url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-560ms-int8-2026-06-11.tar.bz2"
+sha256 = "c6bf5e0df765f9d5b43bc9e0536d4b4b3e7d40bdf5ecf13e45f134c51c05ae3a"
+size_bytes = 475271763
+display_name = "Nemotron 3.5 ASR Streaming 0.6B"
+variant = "560 ms · INT8"
+lang_label = "普通话等多语种"
+capabilities = ["流式识别", "离线识别"]
 
 [[models]]
 id = "qwen2.5-3b"

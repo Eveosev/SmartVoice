@@ -69,7 +69,10 @@ pub fn validate_asr_choice(
     allow_cloud: bool,
 ) -> Result<(), BackendErrorInfo> {
     match kind {
-        BackendKind::WhisperInproc | BackendKind::Ollama | BackendKind::MlxSidecar => Ok(()),
+        BackendKind::WhisperInproc
+        | BackendKind::SherpaOnnx
+        | BackendKind::Ollama
+        | BackendKind::MlxSidecar => Ok(()),
         BackendKind::LanServer => {
             if endpoint.trim().is_empty() {
                 return Err(describe(ErrorCode::NotConfigured, "", "empty lan endpoint"));

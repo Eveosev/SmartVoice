@@ -197,7 +197,7 @@ fn hash_hex(path: &Path, algo: &str) -> Result<String, AsrError> {
 /// Size (if listed) then sha256 / sha1 (if listed). Empty files are never valid.
 pub fn check_existing(path: &Path, spec: &ModelSpec) -> Result<(), AsrError> {
     if is_directory_model(spec) {
-        if layout::markers_ok(path) {
+        if crate::sherpa::model_files_ok(spec, path) {
             return Ok(());
         }
         return Err(AsrError::ModelMissing(path.display().to_string()));
@@ -295,6 +295,9 @@ pub fn pull_model(
     mut on_progress: impl FnMut(u64, Option<u64>) -> DownloadTick,
 ) -> Result<PathBuf, AsrError> {
     let spec = find_model(id).ok_or_else(|| AsrError::ModelMissing(id.into()))?;
+    if spec.engine.as_deref() == Some("sherpa-onnx") {
+        return crate::sherpa::install(&spec, search, on_progress);
+    }
     if let Some((path, _)) = resolve_model(&spec, search) {
         return Ok(path);
     }

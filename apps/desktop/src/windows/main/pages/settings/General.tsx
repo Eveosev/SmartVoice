@@ -86,7 +86,8 @@ export function General() {
             ariaLabel="识别语言"
             value={settings.language ?? "zh"}
             options={[
-              { value: "zh", label: "中文" },
+              { value: "zh", label: "普通话" },
+              { value: "yue", label: "粤语（SenseVoice）" },
               { value: "en", label: "English" },
               { value: "auto", label: "自动检测" },
             ]}

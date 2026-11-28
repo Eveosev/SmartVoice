@@ -66,7 +66,7 @@ pub fn find_in_root(spec: &ModelSpec, root: &Path) -> Option<ModelHit> {
         return None;
     }
     if is_directory_model(spec) {
-        if markers_ok(&dir) {
+        if crate::sherpa::model_files_ok(spec, &dir) {
             return Some(dir_hit(spec, dir));
         }
         return None;
@@ -375,6 +375,22 @@ mod tests {
         assert_eq!(hit.folder_name, "whisper-base");
         assert_eq!(fs::read(root.join("ggml-base.bin")).unwrap(), b"loose");
         assert!(!hit.sglang_omni_direct);
+    }
+
+    #[test]
+    fn nemotron_catalog_requires_all_three_graphs_and_tokens() {
+        let root = tempfile::tempdir().unwrap();
+        let spec = crate::find_model(crate::sherpa::NEMOTRON).unwrap();
+        let dir = root.path().join(model_dir_name(&spec));
+        fs::create_dir(&dir).unwrap();
+        for file in ["tokens.txt", "encoder.int8.onnx", "decoder.int8.onnx"] {
+            fs::write(dir.join(file), b"fixture").unwrap();
+        }
+        assert!(find_in_root(&spec, root.path()).is_none());
+        fs::write(dir.join("joiner.int8.onnx"), []).unwrap();
+        assert!(find_in_root(&spec, root.path()).is_none());
+        fs::write(dir.join("joiner.int8.onnx"), b"fixture").unwrap();
+        assert_eq!(find_in_root(&spec, root.path()).unwrap().path, dir);
     }
 
     #[test]

@@ -147,7 +147,10 @@ pub fn catalog_query_offline(
         fallback_model: settings.fallback_model.clone(),
         asr_enabled: settings.asr_enabled,
         llm_enabled: settings.llm_enabled,
-        asr_local: settings.asr_backend == "whisper_inproc",
+        asr_local: matches!(
+            settings.asr_backend.as_str(),
+            "whisper_inproc" | "sherpa_onnx"
+        ),
         asr_hot: false,
         llm_hot: false,
         verified: BTreeSet::new(),
@@ -181,7 +184,10 @@ impl Engine {
             fallback_model: self.settings.fallback_model.clone(),
             asr_enabled: self.settings.asr_enabled,
             llm_enabled: self.settings.llm_enabled,
-            asr_local: self.settings.asr_backend == "whisper_inproc",
+            asr_local: matches!(
+                self.settings.asr_backend.as_str(),
+                "whisper_inproc" | "sherpa_onnx"
+            ),
             asr_hot: hot(Role::Asr),
             llm_hot: hot(Role::Llm),
             verified: self
@@ -443,11 +449,12 @@ impl Engine {
                 }
             }
             "asr" => {
-                require_whisper(&spec)?;
+                let backend = local_file_backend(&spec)?;
                 self.require_present(id)?;
                 let mut next = self.settings.clone();
                 next.model_id = id.to_string();
-                next.asr_backend = "whisper_inproc".into();
+                next.local_omni_enabled = false;
+                next.asr_backend = backend.into();
                 next.asr_enabled = true;
                 self.save_settings(next)?;
                 self.backend_prepare(Role::Asr)?;
@@ -512,11 +519,12 @@ impl Engine {
                 }
             }
             "asr" => {
-                require_whisper(&spec)?;
+                let backend = local_file_backend(&spec)?;
                 self.require_present(id)?;
                 let mut next = self.settings.clone();
                 next.model_id = id.to_string();
-                next.asr_backend = "whisper_inproc".into();
+                next.local_omni_enabled = false;
+                next.asr_backend = backend.into();
                 self.save_settings(next)?;
                 let _ = self.backend_unload(Role::Asr);
                 self.backend_prepare(Role::Asr)?;
@@ -548,7 +556,17 @@ impl Engine {
         let mut next = self.settings.clone();
         match service {
             "asr" if is_omni_asr(&spec) => next.local_omni_model = id.to_string(),
-            "asr" => next.model_id = id.to_string(),
+            "asr" => {
+                let backend = local_file_backend(&spec)?;
+                next.model_id = id.to_string();
+                if matches!(
+                    next.asr_backend.as_str(),
+                    "whisper_inproc" | "sherpa_onnx" | "mlx_sidecar"
+                ) {
+                    next.local_omni_enabled = false;
+                    next.asr_backend = backend.into();
+                }
+            }
             "llm" => next.llm_model = id.to_string(),
             "tts" => return Err(CoreError::Message("TTS 还在规划中".into())),
             _ => return Err(CoreError::Message("未知服务".into())),
@@ -576,7 +594,10 @@ impl Engine {
             "asr" => {
                 self.settings.asr_enabled
                     && self.settings.model_id == spec.id
-                    && self.settings.asr_backend == "whisper_inproc"
+                    && matches!(
+                        self.settings.asr_backend.as_str(),
+                        "whisper_inproc" | "sherpa_onnx"
+                    )
                     && hot(Role::Asr)
             }
             "llm" => {
@@ -716,7 +737,7 @@ impl Engine {
 
     fn require_present(&self, id: &str) -> Result<(), CoreError> {
         let spec = require_spec(id)?;
-        if file_present(&spec, &self.model_search()).is_some() {
+        if file_present(&spec, &self.model_search()).is_some() && runtime_present(&spec) {
             Ok(())
         } else {
             Err(CoreError::Message("请先下载这个模型".into()))
@@ -895,9 +916,14 @@ pub fn build_catalog(query: CatalogQuery) -> Vec<CatalogModel> {
     rows
 }
 
+fn runtime_present(spec: &ModelSpec) -> bool {
+    spec.engine.as_deref() != Some("sherpa-onnx")
+        || smartvoice_asr::sherpa::runtime_library().is_ok_and(|p| p.is_file())
+}
+
 fn catalog_row(spec: ModelSpec, service: String, query: &CatalogQuery) -> CatalogModel {
     let described = describe_model(&spec, &query.search);
-    let present = described.is_some();
+    let present = described.is_some() && runtime_present(&spec);
     let (located_path, folder_name, direct_note, disk_bytes) = match described {
         Some((hit, _)) => {
             let note = if hit.sglang_omni_direct {
@@ -1063,9 +1089,11 @@ impl Engine {
     }
 }
 
-fn require_whisper(spec: &ModelSpec) -> Result<(), CoreError> {
-    if spec.family == "whisper.cpp" {
-        Ok(())
+pub(crate) fn local_file_backend(spec: &ModelSpec) -> Result<&'static str, CoreError> {
+    if spec.engine.as_deref() == Some("sherpa-onnx") {
+        Ok("sherpa_onnx")
+    } else if spec.family == "whisper.cpp" {
+        Ok("whisper_inproc")
     } else {
         Err(CoreError::Message(
             "sglang-omni 运行时还没有随应用分发，这个模型暂时不能在本机启动".into(),
