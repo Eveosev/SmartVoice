@@ -644,7 +644,40 @@ impl WhisperCppBackend {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn metal_device_available() -> bool {
+    use std::ffi::c_void;
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {}
+    #[link(name = "Metal", kind = "framework")]
+    extern "C" {
+        fn MTLCreateSystemDefaultDevice() -> *mut c_void;
+    }
+    #[link(name = "objc")]
+    extern "C" {
+        fn objc_release(object: *mut c_void);
+    }
+
+    // The Create function returns a retained device or nil in a session without Metal.
+    unsafe {
+        let device = MTLCreateSystemDefaultDevice();
+        if device.is_null() {
+            return false;
+        }
+        objc_release(device);
+        true
+    }
+}
+
 fn load_states(path: &Path, uses_gpu: bool, role: &'static str) -> Result<States, AsrError> {
+    #[cfg(target_os = "macos")]
+    let uses_gpu = if uses_gpu && !metal_device_available() {
+        eprintln!("smartvoice: no accessible Metal device; using CPU for {role}");
+        false
+    } else {
+        uses_gpu
+    };
     let device = if uses_gpu { "gpu" } else { "cpu" };
     eprintln!(
         "smartvoice: model load path={} ctx={role} device={device}",

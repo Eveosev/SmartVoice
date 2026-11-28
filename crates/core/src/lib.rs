@@ -3384,13 +3384,12 @@ mod tests {
     }
 
     #[test]
-    fn unhealthy_omni_keeps_scripted_dictation_on_whisper() {
+    fn incomplete_omni_model_keeps_scripted_dictation_on_whisper() {
         let paths = unique_paths();
         std::fs::create_dir_all(&paths.models_dir).unwrap();
         let folder = paths.models_dir.join("Qwen3-ASR-0.6B-hf");
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("config.json"), b"{}\n").unwrap();
-        std::fs::write(folder.join("model.safetensors"), b"weights").unwrap();
         let loose = paths.models_dir.join("loose.bin");
         std::fs::write(&loose, b"stay").unwrap();
         let mut engine = scripted(paths, "仍走 whisper");
@@ -3399,10 +3398,7 @@ mod tests {
         settings.asr_warmup = false;
         engine.save_settings(settings).unwrap();
         let err = engine.start_model("qwen3-asr-0.6b").unwrap_err();
-        assert!(
-            err.to_string().contains("没有找到") || err.to_string().contains("无法启动"),
-            "{err}"
-        );
+        assert!(err.to_string().contains("没找到模型目录"), "{err}");
         assert_eq!(std::fs::read(&loose).unwrap(), b"stay");
         assert!(folder.join("config.json").is_file());
         let chunk = AudioChunk {
@@ -4149,9 +4145,11 @@ mod tests {
             "the next press is still blocked: {begin:?}"
         );
 
+        // begin_dictation selects the configured Silero detector. Feed it speech
+        // so this exercises the next final pass after the abandoned session.
         arm_take(
             &mut engine,
-            &speech_clip(400),
+            &speech_fixture().pcm,
             |_pcm, _s, _e, _p, _cancel| String::new(),
         );
         assert_eq!(engine.phase(), DictationPhase::Recording);
@@ -4367,6 +4365,12 @@ mod tests {
         (job, run)
     }
 
+    fn speech_fixture() -> AudioChunk {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../eval/fixtures/hello_smartvoice.wav");
+        smartvoice_audio::load_wav(&path).expect("load speech fixture")
+    }
+
     #[test]
     fn silero_vad_config_detects_real_speech_fixture_in_core() {
         let mut engine = scripted(unique_paths(), "你好 SmartVoice");
@@ -4376,14 +4380,15 @@ mod tests {
         engine.capture_mut().set_vad_config(cfg);
         assert_eq!(engine.capture_mut().active_vad_engine(), "silero");
 
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../eval/fixtures/hello_smartvoice.wav");
-        let wav = smartvoice_audio::load_wav(&fixture).expect("load fixture");
+        let wav = speech_fixture();
         engine.capture_mut().set_running_for_test(true);
         engine.capture_mut().inject_16k_for_test(&wav.pcm);
         let snap = engine.capture_mut().speech_snapshot();
         assert_eq!(snap.vad_engine, "silero");
-        assert!(snap.saw_speech, "Silero VAD should detect speech in fixture");
+        assert!(
+            snap.saw_speech,
+            "Silero VAD should detect speech in fixture"
+        );
     }
 }
 
@@ -4408,12 +4413,9 @@ pub(crate) mod tests_support {
             data_dir: root,
         };
         let secrets = Arc::new(smartvoice_backend::MemorySecretStore::default());
-        let mut engine = Engine::open_with_secrets(
-            paths,
-            Some(ScriptedBackend { text: "ok".into() }),
-            secrets,
-        )
-        .expect("test engine");
+        let mut engine =
+            Engine::open_with_secrets(paths, Some(ScriptedBackend { text: "ok".into() }), secrets)
+                .expect("test engine");
         engine.settings.asr_warmup = false;
         engine
     }

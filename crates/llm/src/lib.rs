@@ -217,9 +217,7 @@ fn strip_spurious_outer_quotes<'a>(before: &str, after: &'a str) -> &'a str {
     let b = before.trim();
     let a = after.trim();
     for (open, close) in [('"', '"'), ('“', '”'), ('「', '」')] {
-        if a.starts_with(open)
-            && a.ends_with(close)
-            && !(b.starts_with(open) && b.ends_with(close))
+        if a.starts_with(open) && a.ends_with(close) && !(b.starts_with(open) && b.ends_with(close))
         {
             let inner = &a[open.len_utf8()..a.len() - close.len_utf8()];
             if !inner.trim().is_empty() {

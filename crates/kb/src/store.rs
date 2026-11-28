@@ -94,6 +94,35 @@ impl KbStore {
         &self.db
     }
 
+    /// Commit related card and history writes together. Exclusive access keeps
+    /// the intermediate matching index private until the operation finishes.
+    pub fn edit_atomically<T, E>(
+        &mut self,
+        edit: impl FnOnce(&Self) -> Result<T, E>,
+    ) -> Result<T, E>
+    where
+        E: From<KbError>,
+    {
+        let result = {
+            let tx = self
+                .db
+                .conn()
+                .unchecked_transaction()
+                .map_err(|err| KbError::Storage(err.to_string()))?;
+            edit(self).and_then(|value| {
+                tx.commit()
+                    .map_err(|err| KbError::Storage(err.to_string()))?;
+                Ok(value)
+            })
+        };
+        if result.is_err() {
+            // Card updates refreshed the index against uncommitted rows.
+            // The transaction has now rolled back; rebuild it from committed data.
+            self.reload()?;
+        }
+        result
+    }
+
     pub fn list_cards(&self, q: CardQuery) -> Result<Vec<EntityCard>, KbError> {
         let mem = self.lock()?;
         Ok(select_cards(&mem.cards, &q))
@@ -677,6 +706,22 @@ impl KbStore {
     }
 
     fn write_card(&self, card: &EntityCard, deleted: bool) -> Result<(), KbError> {
+        let conn = self.db.conn();
+        if !conn.is_autocommit() {
+            return Self::write_card_rows(conn, card, deleted);
+        }
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| KbError::Storage(e.to_string()))?;
+        Self::write_card_rows(&tx, card, deleted)?;
+        tx.commit().map_err(|e| KbError::Storage(e.to_string()))
+    }
+
+    fn write_card_rows(
+        conn: &rusqlite::Connection,
+        card: &EntityCard,
+        deleted: bool,
+    ) -> Result<(), KbError> {
         let links = serde_json::to_string(&card.links).unwrap_or_else(|_| "[]".into());
         let tags = serde_json::to_string(&card.project_tags).unwrap_or_else(|_| "[]".into());
         let name_key = if deleted {
@@ -684,12 +729,7 @@ impl KbStore {
         } else {
             Some(normalize_card_key(&card.name))
         };
-        let tx = self
-            .db
-            .conn()
-            .unchecked_transaction()
-            .map_err(|e| KbError::Storage(e.to_string()))?;
-        tx.execute(
+        conn.execute(
             "INSERT INTO entity_card
                 (id, name, description, lang, links, privacy_scope, created_at, updated_at, deleted, project_tags, name_key)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
@@ -718,13 +758,13 @@ impl KbStore {
             ],
         )
         .map_err(|e| KbError::Storage(e.to_string()))?;
-        tx.execute(
+        conn.execute(
             "DELETE FROM entity_alias WHERE card_id = ?1",
             params![card.id],
         )
         .map_err(|e| KbError::Storage(e.to_string()))?;
         for alias in &card.aliases {
-            tx.execute(
+            conn.execute(
                 "INSERT INTO entity_alias (card_id, surface, kind, pinyin_key, source, hits)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![
@@ -738,24 +778,23 @@ impl KbStore {
             )
             .map_err(|e| KbError::Storage(e.to_string()))?;
         }
-        tx.execute(
+        conn.execute(
             "DELETE FROM card_project WHERE card_id = ?1",
             params![card.id],
         )
         .map_err(|e| KbError::Storage(e.to_string()))?;
         for tag in &card.project_tags {
-            tx.execute(
+            conn.execute(
                 "INSERT OR IGNORE INTO project (id, name, match_rules) VALUES (?1, ?1, NULL)",
                 params![tag],
             )
             .map_err(|e| KbError::Storage(e.to_string()))?;
-            tx.execute(
+            conn.execute(
                 "INSERT OR IGNORE INTO card_project (card_id, project_id) VALUES (?1, ?2)",
                 params![card.id, tag],
             )
             .map_err(|e| KbError::Storage(e.to_string()))?;
         }
-        tx.commit().map_err(|e| KbError::Storage(e.to_string()))?;
         Ok(())
     }
 

@@ -6,7 +6,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
-use smartvoice_kb::{CardQuery, EntityAlias, EntityCard};
+use smartvoice_kb::{CardQuery, EntityAlias, EntityCard, KbStore};
 use smartvoice_storage::{AppSettings, HistoryRecord};
 
 use crate::{now_secs, CoreError, Engine, APP_VERSION};
@@ -162,10 +162,21 @@ impl Engine {
             )));
         }
 
-        let mut report = LibraryImportReport::default();
+        let LibraryBundle {
+            settings,
+            cards,
+            includes_history,
+            history,
+            ..
+        } = bundle;
+        let history = (includes_history || !history.is_empty()).then_some(history);
+        let mut report = self
+            .kb
+            .edit_atomically(|kb| import_library_rows(kb, cards, history, strategy))?;
+        self.refresh_cards_snap();
 
-        // 1. Settings (strip any secrets that a hand-edited file might contain, preserve local models_dir)
-        let mut next_settings = bundle.settings;
+        // Settings live outside SQLite. Apply them only after the data commit.
+        let mut next_settings = settings;
         next_settings.asr_api_key = None;
         next_settings.llm_api_key = None;
         if next_settings.models_dir.is_none() {
@@ -178,101 +189,107 @@ impl Engine {
             }
         }
 
-        // 2. Entity cards
-        let existing_cards = self.kb.list_cards(CardQuery {
-            search: None,
-            project_id: None,
-            include_deleted: false,
-            limit: 100_000,
-        })?;
-
-        match strategy {
-            ImportStrategy::Replace => {
-                for card in existing_cards {
-                    let _ = self.kb.delete_card(&card.id);
-                }
-                for card in bundle.cards {
-                    if card.name.trim().is_empty() {
-                        report.cards_skipped += 1;
-                        continue;
-                    }
-                    self.kb.upsert_card(card)?;
-                    report.cards_inserted += 1;
-                }
-            }
-            ImportStrategy::Merge => {
-                let mut by_id: HashMap<String, EntityCard> = HashMap::new();
-                let mut by_name: HashMap<String, EntityCard> = HashMap::new();
-                for card in existing_cards {
-                    by_id.insert(card.id.clone(), card.clone());
-                    by_name.insert(card.name.trim().to_ascii_lowercase(), card);
-                }
-
-                for incoming in bundle.cards {
-                    let norm_name = incoming.name.trim().to_ascii_lowercase();
-                    if norm_name.is_empty() {
-                        report.cards_skipped += 1;
-                        continue;
-                    }
-
-                    let existing = by_id
-                        .get(&incoming.id)
-                        .or_else(|| by_name.get(&norm_name))
-                        .cloned();
-
-                    match existing {
-                        None => {
-                            let saved = self.kb.upsert_card(incoming)?;
-                            by_id.insert(saved.id.clone(), saved.clone());
-                            by_name.insert(norm_name, saved);
-                            report.cards_inserted += 1;
-                        }
-                        Some(mut current) => {
-                            if cards_equivalent(&current, &incoming) {
-                                report.cards_skipped += 1;
-                                continue;
-                            }
-                            current.aliases = merge_aliases(&current.aliases, &incoming.aliases);
-                            current.project_tags =
-                                merge_string_lists(&current.project_tags, &incoming.project_tags);
-                            current.links = merge_string_lists(&current.links, &incoming.links);
-                            if current.description.trim().is_empty()
-                                && !incoming.description.trim().is_empty()
-                            {
-                                current.description = incoming.description;
-                            }
-                            if current.lang.is_none() {
-                                current.lang = incoming.lang;
-                            }
-                            let saved = self.kb.upsert_card(current)?;
-                            by_id.insert(saved.id.clone(), saved.clone());
-                            by_name.insert(norm_name, saved);
-                            report.cards_updated += 1;
-                        }
-                    }
-                }
-            }
-        }
-        self.refresh_cards_snap();
-
-        // 3. History
-        let should_import_history = bundle.includes_history || !bundle.history.is_empty();
-        if should_import_history {
-            if strategy == ImportStrategy::Replace {
-                self.kb.db().clear_history()?;
-            }
-            for mut rec in bundle.history {
-                rec.audio_path = None;
-                if self.kb.db().insert_history_if_absent(&rec)? {
-                    report.history_inserted += 1;
-                } else {
-                    report.history_skipped += 1;
-                }
-            }
-        }
-
         Ok(report)
     }
+}
+
+fn import_library_rows(
+    kb: &KbStore,
+    cards: Vec<EntityCard>,
+    history: Option<Vec<HistoryRecord>>,
+    strategy: ImportStrategy,
+) -> Result<LibraryImportReport, CoreError> {
+    let mut report = LibraryImportReport::default();
+    let existing_cards = kb.list_cards(CardQuery {
+        search: None,
+        project_id: None,
+        include_deleted: false,
+        limit: u32::MAX,
+    })?;
+
+    match strategy {
+        ImportStrategy::Replace => {
+            for card in existing_cards {
+                kb.delete_card(&card.id)?;
+            }
+            for card in cards {
+                if card.name.trim().is_empty() {
+                    report.cards_skipped += 1;
+                    continue;
+                }
+                kb.upsert_card(card)?;
+                report.cards_inserted += 1;
+            }
+        }
+        ImportStrategy::Merge => {
+            let mut by_id: HashMap<String, EntityCard> = HashMap::new();
+            let mut by_name: HashMap<String, EntityCard> = HashMap::new();
+            for card in existing_cards {
+                by_id.insert(card.id.clone(), card.clone());
+                by_name.insert(card.name.trim().to_ascii_lowercase(), card);
+            }
+
+            for incoming in cards {
+                let norm_name = incoming.name.trim().to_ascii_lowercase();
+                if norm_name.is_empty() {
+                    report.cards_skipped += 1;
+                    continue;
+                }
+
+                let existing = by_id
+                    .get(&incoming.id)
+                    .or_else(|| by_name.get(&norm_name))
+                    .cloned();
+
+                match existing {
+                    None => {
+                        let saved = kb.upsert_card(incoming)?;
+                        by_id.insert(saved.id.clone(), saved.clone());
+                        by_name.insert(norm_name, saved);
+                        report.cards_inserted += 1;
+                    }
+                    Some(mut current) => {
+                        if cards_equivalent(&current, &incoming) {
+                            report.cards_skipped += 1;
+                            continue;
+                        }
+                        current.aliases = merge_aliases(&current.aliases, &incoming.aliases);
+                        current.project_tags =
+                            merge_string_lists(&current.project_tags, &incoming.project_tags);
+                        current.links = merge_string_lists(&current.links, &incoming.links);
+                        if current.description.trim().is_empty()
+                            && !incoming.description.trim().is_empty()
+                        {
+                            current.description = incoming.description;
+                        }
+                        if current.lang.is_none() {
+                            current.lang = incoming.lang;
+                        }
+                        let saved = kb.upsert_card(current)?;
+                        by_id.insert(saved.id.clone(), saved.clone());
+                        by_name.insert(norm_name, saved);
+                        report.cards_updated += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(history) = history {
+        if strategy == ImportStrategy::Replace {
+            kb.db().clear_history()?;
+        }
+        for mut rec in history {
+            rec.audio_path = None;
+            if kb.db().insert_history_if_absent(&rec)? {
+                report.history_inserted += 1;
+            } else {
+                report.history_skipped += 1;
+            }
+        }
+    }
+
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -382,9 +399,87 @@ mod tests {
     }
 
     #[test]
+    fn failed_import_restores_dictionary_history_and_settings() {
+        for strategy in [ImportStrategy::Replace, ImportStrategy::Merge] {
+            let mut engine = test_engine();
+            engine
+                .upsert_card(EntityCard::new("original", "Original"))
+                .unwrap();
+            engine
+                .kb
+                .db()
+                .insert_history(&sample_history("h-old", "original"))
+                .unwrap();
+
+            let mut bundle: LibraryBundle =
+                serde_json::from_str(&engine.export_library(true).unwrap()).unwrap();
+            let original_sound = engine.settings.recording_sound.clone();
+            bundle.settings.recording_sound = "wood".into();
+            bundle.cards = vec![EntityCard::new("first", "NewTerm")];
+            bundle.history = vec![sample_history("h-new", "new")];
+
+            // Fail late, after the dictionary writes and (for Replace) history deletion.
+            engine
+                .kb
+                .db()
+                .conn()
+                .execute_batch(
+                    "CREATE TRIGGER fail_import BEFORE INSERT ON history
+                 BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END;",
+                )
+                .unwrap();
+            assert!(engine
+                .import_library(&serde_json::to_string(&bundle).unwrap(), strategy)
+                .is_err());
+            assert_eq!(engine.settings.recording_sound, original_sound);
+            assert_eq!(engine.list_history(10).unwrap()[0].id, "h-old");
+            assert!(engine.kb.get_card("original").is_ok());
+            assert!(engine.kb.get_card("first").is_err());
+            assert_eq!(engine.cards_handle().read().unwrap()[0].id, "original");
+
+            engine
+                .kb
+                .db()
+                .conn()
+                .execute_batch("DROP TRIGGER fail_import")
+                .unwrap();
+            let report = engine
+                .import_library(&serde_json::to_string(&bundle).unwrap(), strategy)
+                .unwrap();
+            assert_eq!(report.cards_inserted, 1);
+            assert_eq!(report.history_inserted, 1);
+        }
+    }
+
+    #[test]
+    fn duplicate_card_in_replace_rolls_back() {
+        let mut engine = test_engine();
+        engine
+            .upsert_card(EntityCard::new("original", "Original"))
+            .unwrap();
+        let mut bundle: LibraryBundle =
+            serde_json::from_str(&engine.export_library(false).unwrap()).unwrap();
+        bundle.cards = vec![
+            EntityCard::new("a", "SharedTerm"),
+            EntityCard::new("b", "SharedTerm"),
+        ];
+        assert!(engine
+            .import_library(
+                &serde_json::to_string(&bundle).unwrap(),
+                ImportStrategy::Replace
+            )
+            .is_err());
+        let cards = engine.list_cards(CardQuery::all()).unwrap();
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].id, "original");
+    }
+
+    #[test]
     fn rejects_unsupported_version_and_bad_json() {
         let mut dst = test_engine();
-        assert!(dst.import_library("not-json", ImportStrategy::Merge).is_err());
+        assert!(dst
+            .import_library("not-json", ImportStrategy::Merge)
+            .is_err());
 
         let future = serde_json::json!({
             "format_version": 99,

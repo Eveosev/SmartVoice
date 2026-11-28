@@ -119,9 +119,7 @@ fn play_chime_blocking(preset: SoundPreset, cue: ChimeCue) -> Result<(), String>
     let Some(device) = host.default_output_device() else {
         return Ok(());
     };
-    let config = device
-        .default_output_config()
-        .map_err(|e| e.to_string())?;
+    let config = device.default_output_config().map_err(|e| e.to_string())?;
     let rate = config.sample_rate().0;
     let channels = config.channels() as usize;
     let mono = synthesize_chime(preset, cue, rate);

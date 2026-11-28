@@ -249,7 +249,8 @@ impl Engine {
             .map_err(|err| CoreError::Message(err.to_string()))?;
 
         let result_text = resp.text.trim().to_string();
-        let applied_cards: Vec<String> = assist_cards.iter().map(|card| card.name.clone()).collect();
+        let applied_cards: Vec<String> =
+            assist_cards.iter().map(|card| card.name.clone()).collect();
         let applied_ids: Vec<String> = assist_cards.iter().map(|card| card.id.clone()).collect();
         if !applied_ids.is_empty() {
             let _ = self.kb.record_applied(&applied_ids);

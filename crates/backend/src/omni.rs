@@ -299,6 +299,14 @@ pub fn resolve_binary(explicit: Option<&Path>) -> Result<PathBuf, String> {
     if let Some(path) = which_in_path(&["qwen3_asr_server", "sglang-omni"]) {
         return Ok(path);
     }
+    #[cfg(target_os = "macos")]
+    if let Some(home) = std::env::var_os("HOME") {
+        let path = PathBuf::from(home)
+            .join(".cache/smartvoice/runtimes/sglang-omni-ef37d93/bin/qwen3_asr_server");
+        if path.is_absolute() && path.is_file() {
+            return Ok(path);
+        }
+    }
     Err(
         "没有找到 sglang-omni 可执行文件。在 Mac 上把 SMARTVOICE_SGLANG_OMNI_BIN 指到 qwen3_asr_server 后再启动。听写会继续用本地 whisper。"
             .into(),
@@ -1483,6 +1491,13 @@ mod tests {
         let (path, name) = located_omni_model("qwen3-asr-0.6b", &search).unwrap();
         assert_eq!(path, folder);
         assert_eq!(name, "Qwen3-ASR-0.6B-hf");
+        let quantized = root.join("Qwen3-ASR-0.6B-4bit");
+        fs::create_dir_all(&quantized).unwrap();
+        fs::write(quantized.join("config.json"), b"{}").unwrap();
+        fs::write(quantized.join("model.safetensors"), b"weights").unwrap();
+        let (path, name) = located_omni_model("qwen3-asr-0.6b-q4", &search).unwrap();
+        assert_eq!(path, quantized);
+        assert_eq!(name, "Qwen3-ASR-0.6B-4bit");
         assert_eq!(fs::read(&loose).unwrap(), b"leave-me");
         let _ = fs::remove_dir_all(&root);
     }

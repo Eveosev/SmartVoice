@@ -843,8 +843,8 @@ impl BackendManager {
                 },
             }
         };
-        let client = OpenAiCompatClient::new(cfg)
-            .map_err(|info| LlmError::Request(info.message_zh))?;
+        let client =
+            OpenAiCompatClient::new(cfg).map_err(|info| LlmError::Request(info.message_zh))?;
         match client.chat_messages(messages) {
             Ok(done) => {
                 self.note_llm_success();

@@ -252,9 +252,7 @@ impl ActiveVad {
                 ) {
                     Ok(gate) => Self::Silero(gate),
                     Err(err) => {
-                        eprintln!(
-                            "smartvoice-audio: {err}; falling back to EnergyGate"
-                        );
+                        eprintln!("smartvoice-audio: {err}; falling back to EnergyGate");
                         Self::Energy(EnergyGate::new(
                             cfg.margin_db,
                             cfg.min_speech_ms,

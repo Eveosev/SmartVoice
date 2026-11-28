@@ -2,9 +2,18 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { bindAsyncUnlisten } from "../src/bindAsyncUnlisten.ts";
+import ts from "typescript";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+// The project supports Node 20, which cannot import a TypeScript file directly.
+const listenerSource = readFileSync(join(root, "src/bindAsyncUnlisten.ts"), "utf8");
+const { outputText } = ts.transpileModule(listenerSource, {
+  compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
+});
+const { bindAsyncUnlisten } = await import(
+  `data:text/javascript;base64,${Buffer.from(outputText).toString("base64")}`
+);
+
 const page = readFileSync(join(root, "src/windows/main/pages/settings/ModelBackend.tsx"), "utf8");
 const api = readFileSync(join(root, "src/api.ts"), "utf8");
 const tauri = readFileSync(join(root, "src-tauri/src/lib.rs"), "utf8");

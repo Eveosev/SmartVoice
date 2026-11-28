@@ -66,7 +66,7 @@ export function General() {
         `词典新增 ${report.cards_inserted} / 更新 ${report.cards_updated} / 跳过 ${report.cards_skipped}`,
         `历史新增 ${report.history_inserted}`,
       ].join("，");
-      toast(`导入完成：${summary}`);
+      toast([`导入完成，${summary}`, ...report.warnings].join("。"));
     } catch (err) {
       toast(formatError(err));
     } finally {

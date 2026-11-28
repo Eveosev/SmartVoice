@@ -30,7 +30,9 @@ impl OutputMuteControl for PlatformOutputMute {
             if !out.status.success() {
                 return None;
             }
-            let text = String::from_utf8_lossy(&out.stdout).trim().to_ascii_lowercase();
+            let text = String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .to_ascii_lowercase();
             match text.as_str() {
                 "true" => Some(true),
                 "false" => Some(false),
@@ -143,10 +145,7 @@ impl OutputMuteManager {
         Self::with_control(Arc::new(PlatformOutputMute), marker_path)
     }
 
-    pub fn with_control(
-        control: Arc<dyn OutputMuteControl>,
-        marker_path: Option<PathBuf>,
-    ) -> Self {
+    pub fn with_control(control: Arc<dyn OutputMuteControl>, marker_path: Option<PathBuf>) -> Self {
         Self {
             control,
             state: Arc::new(Mutex::new(MuteState {
@@ -158,19 +157,16 @@ impl OutputMuteManager {
 
     /// If a previous process crashed while output was muted by us, unmute now.
     pub fn recover_if_dirty(&self) -> bool {
-        let marker = {
-            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.marker_path.clone()
-        };
-        let Some(path) = marker else {
-            return false;
-        };
-        if !path.is_file() {
+        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        if !state
+            .marker_path
+            .as_ref()
+            .is_some_and(|path| path.is_file())
+        {
             return false;
         }
-        let _ = self.control.set_muted(false);
-        let _ = fs::remove_file(&path);
-        true
+        state.we_muted = true;
+        self.restore_locked(&mut state)
     }
 
     /// Mute system output if it is not already muted. Returns `true` if we
@@ -200,10 +196,17 @@ impl OutputMuteManager {
     /// Restore system output if we muted it for this recording.
     pub fn restore_after_recording(&self) -> bool {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.restore_locked(&mut guard)
+    }
+
+    fn restore_locked(&self, guard: &mut MuteState) -> bool {
         if !guard.we_muted {
             return false;
         }
-        let _ = self.control.set_muted(false);
+        if let Err(err) = self.control.set_muted(false) {
+            eprintln!("smartvoice: could not restore system output: {err}");
+            return false;
+        }
         if let Some(path) = guard.marker_path.as_deref() {
             let _ = fs::remove_file(path);
         }
@@ -234,6 +237,7 @@ mod tests {
     struct MockControl {
         muted: AtomicBool,
         set_calls: AtomicUsize,
+        fail_unmute: AtomicBool,
     }
 
     impl MockControl {
@@ -241,6 +245,7 @@ mod tests {
             Arc::new(Self {
                 muted: AtomicBool::new(initial),
                 set_calls: AtomicUsize::new(0),
+                fail_unmute: AtomicBool::new(false),
             })
         }
     }
@@ -252,6 +257,9 @@ mod tests {
 
         fn set_muted(&self, muted: bool) -> Result<(), String> {
             self.set_calls.fetch_add(1, Ordering::SeqCst);
+            if !muted && self.fail_unmute.load(Ordering::SeqCst) {
+                return Err("mixer unavailable".into());
+            }
             self.muted.store(muted, Ordering::SeqCst);
             Ok(())
         }
@@ -299,6 +307,30 @@ mod tests {
         assert!(!marker.exists());
         assert!(!mgr.restore_after_recording());
         assert!(ctrl.muted.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn failed_unmute_remains_recoverable_across_restart() {
+        let marker = temp_marker("retry");
+        let ctrl = MockControl::new(false);
+        let recording = OutputMuteManager::with_control(ctrl.clone(), Some(marker.clone()));
+        assert!(recording.mute_for_recording());
+
+        ctrl.fail_unmute.store(true, Ordering::SeqCst);
+        assert!(!recording.restore_after_recording());
+        assert!(recording.is_holding_mute());
+        assert!(ctrl.muted.load(Ordering::SeqCst));
+        assert!(marker.is_file());
+        drop(recording);
+
+        let restarted = OutputMuteManager::with_control(ctrl.clone(), Some(marker.clone()));
+        assert!(!restarted.recover_if_dirty());
+        assert!(restarted.is_holding_mute());
+        assert!(marker.is_file());
+        ctrl.fail_unmute.store(false, Ordering::SeqCst);
+        assert!(restarted.restore_after_recording());
+        assert!(!ctrl.muted.load(Ordering::SeqCst));
+        assert!(!marker.exists());
     }
 
     #[test]

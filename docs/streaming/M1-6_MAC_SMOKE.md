@@ -26,6 +26,7 @@ git pull
 2. 环境变量 `SMARTVOICE_SGLANG_OMNI_BIN`
 3. 和 SmartVoice 可执行文件放在一起的 `qwen3_asr_server` 或 `sglang-omni`
 4. `PATH` 里的同名命令
+5. macOS 上已安装的 `~/.cache/smartvoice/runtimes/sglang-omni-ef37d93/bin/qwen3_asr_server`
 
 上游二进制是 sglang-omni 的 `qwen3_asr_server`（协议钉在 `ef37d93`），不是 Python cookbook，也不是自写的 `smartvoice-asr-mlx`。
 
