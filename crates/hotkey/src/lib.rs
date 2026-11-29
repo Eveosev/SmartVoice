@@ -82,6 +82,8 @@ pub struct HotkeyEvent {
 pub struct HotkeyWatcher {
     bindings: Arc<Mutex<Vec<KeyBinding>>>,
     stop: Arc<AtomicBool>,
+    #[cfg(target_os = "macos")]
+    listening: Arc<AtomicBool>,
 }
 
 impl Default for HotkeyWatcher {
@@ -103,6 +105,8 @@ impl HotkeyWatcher {
         Self {
             bindings: Arc::new(Mutex::new(vec![KeyBinding::default_dictation()])),
             stop: Arc::new(AtomicBool::new(false)),
+            #[cfg(target_os = "macos")]
+            listening: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -130,6 +134,22 @@ impl HotkeyWatcher {
         platform::probe()
     }
 
+    pub fn is_listening(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.listening.load(Ordering::Acquire)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Self::probe().is_ok()
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn request_input_monitoring() -> bool {
+        platform::request_input_monitoring()
+    }
+
     pub fn poll(&self) -> Option<HotkeyEvent> {
         None
     }
@@ -142,6 +162,7 @@ impl HotkeyWatcher {
     where
         F: Fn(HotkeyEvent) + Send + Sync + 'static,
     {
+        #[cfg(not(target_os = "macos"))]
         platform::probe()?;
         self.stop.store(false, Ordering::Relaxed);
         let bindings = Arc::clone(&self.bindings);
@@ -160,9 +181,15 @@ impl HotkeyWatcher {
                 }
             })
             .expect("hotkey dispatch worker");
-        Ok(platform::spawn(bindings, stop, move |event| {
-            let _ = tx.send(event);
-        }))
+        Ok(platform::spawn(
+            bindings,
+            stop,
+            #[cfg(target_os = "macos")]
+            Arc::clone(&self.listening),
+            move |event| {
+                let _ = tx.send(event);
+            },
+        ))
     }
 }
 
@@ -460,6 +487,29 @@ mod macos_keys {
         })
     }
 
+    #[derive(Clone, Copy, Default, PartialEq, Eq)]
+    pub struct EventInterest {
+        pub modifiers: bool,
+        pub regular_keys: bool,
+    }
+
+    impl EventInterest {
+        pub fn for_bindings(bindings: &[KeyBinding]) -> Self {
+            let mut interest = Self::default();
+            for code in bindings
+                .iter()
+                .filter_map(|binding| virtual_keycode(&binding.key))
+            {
+                if modifier_bits(code).is_some() {
+                    interest.modifiers = true;
+                } else {
+                    interest.regular_keys = true;
+                }
+            }
+            interest
+        }
+    }
+
     fn modifier_bits(code: u16) -> Option<(u64, u64)> {
         match code {
             RIGHT_OPTION => Some((NX_DEVICERALT, FLAG_ALTERNATE)),
@@ -512,16 +562,10 @@ mod platform {
         CGEventTap, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CGEventType,
         CallbackResult, EventField,
     };
-    use std::collections::HashSet;
+    use std::collections::HashMap;
     use std::time::Duration;
 
-    fn event_types() -> Vec<CGEventType> {
-        vec![
-            CGEventType::KeyDown,
-            CGEventType::KeyUp,
-            CGEventType::FlagsChanged,
-        ]
-    }
+    use super::macos_keys::EventInterest;
 
     fn tap_was_disabled(etype: CGEventType) -> bool {
         matches!(
@@ -535,48 +579,35 @@ mod platform {
         fn CGEventTapEnable(tap: core_foundation::mach_port::CFMachPortRef, enable: bool);
     }
 
-    fn tap_available() -> bool {
-        first_working_location().is_some()
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGPreflightListenEventAccess() -> bool;
+        fn CGRequestListenEventAccess() -> bool;
+    }
+    #[link(name = "ApplicationServices", kind = "framework")]
+    extern "C" {
+        fn AXIsProcessTrusted() -> bool;
     }
 
+    fn keyboard_access() -> bool {
+        unsafe { CGPreflightListenEventAccess() || AXIsProcessTrusted() }
+    }
+    pub fn request_input_monitoring() -> bool {
+        unsafe { CGRequestListenEventAccess() }
+    }
     pub fn probe() -> Result<(), HotkeyError> {
-        use std::sync::Mutex;
-        use std::time::Instant;
-        static CACHE: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
-        let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((at, ok)) = *guard {
-            if at.elapsed() < Duration::from_secs(2) {
-                return if ok {
-                    Ok(())
-                } else {
-                    Err(HotkeyError::PermissionDenied)
-                };
-            }
-        }
-        let ok = tap_available();
-        *guard = Some((Instant::now(), ok));
-        if ok {
-            Ok(())
-        } else {
-            Err(HotkeyError::PermissionDenied)
-        }
-    }
-
-    fn run_loop_until(stop: &AtomicBool) {
-        while !stop.load(Ordering::Relaxed) {
-            let _ = CFRunLoop::run_in_mode(
-                unsafe { kCFRunLoopDefaultMode },
-                Duration::from_millis(250),
-                false,
-            );
-        }
+        keyboard_access()
+            .then_some(())
+            .ok_or(HotkeyError::PermissionDenied)
     }
 
     fn run_tap<F>(
         location: CGEventTapLocation,
+        interest: EventInterest,
         bindings: Arc<Mutex<Vec<KeyBinding>>>,
         stop: Arc<AtomicBool>,
-        on_event: F,
+        listening: &AtomicBool,
+        on_event: Arc<F>,
     ) -> Result<(), ()>
     where
         F: Fn(HotkeyEvent) + Send + Sync + 'static,
@@ -586,10 +617,20 @@ mod platform {
         use std::cell::Cell;
         use std::rc::Rc;
 
-        let held = std::cell::RefCell::new(HashSet::<u16>::new());
+        let held = Rc::new(std::cell::RefCell::new(HashMap::<u16, HotkeyAction>::new()));
+        let held_cb = Rc::clone(&held);
+        let send = Arc::clone(&on_event);
         let stop_cb = Arc::clone(&stop);
         let tap_port = Rc::new(Cell::new(None::<CFMachPortRef>));
         let tap_port_cb = Rc::clone(&tap_port);
+        let live_bindings = Arc::clone(&bindings);
+        let mut event_types = Vec::new();
+        if interest.modifiers {
+            event_types.push(CGEventType::FlagsChanged);
+        }
+        if interest.regular_keys {
+            event_types.extend([CGEventType::KeyDown, CGEventType::KeyUp]);
+        }
         // Same thread as the run loop (see CGEventTap::with_enabled). The tap
         // is dropped after `run_loop_until` returns.
         let tap = unsafe {
@@ -597,9 +638,15 @@ mod platform {
                 location,
                 CGEventTapPlacement::HeadInsertEventTap,
                 CGEventTapOptions::ListenOnly,
-                event_types(),
+                event_types,
                 move |_proxy, etype, event| {
                     if tap_was_disabled(etype) {
+                        for (_, action) in held_cb.borrow_mut().drain() {
+                            send(HotkeyEvent {
+                                action,
+                                kind: KeyEventKind::Release,
+                            });
+                        }
                         if let Some(port) = tap_port_cb.get() {
                             CGEventTapEnable(port, true);
                         }
@@ -610,38 +657,42 @@ mod platform {
                     }
                     let code =
                         event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE) as u16;
-                    let mut held = held.borrow_mut();
-                    let changed = match etype {
-                        CGEventType::KeyDown => held.insert(code),
-                        CGEventType::KeyUp => held.remove(&code),
+                    let kind = match etype {
+                        CGEventType::KeyDown => Some(KeyEventKind::Press),
+                        CGEventType::KeyUp => Some(KeyEventKind::Release),
                         CGEventType::FlagsChanged => {
-                            let flags = event.get_flags().bits();
-                            match macos_keys::kind_from_flags(code, flags) {
-                                Some(KeyEventKind::Press) => held.insert(code),
-                                Some(KeyEventKind::Release) => held.remove(&code),
-                                None => return CallbackResult::Keep,
+                            macos_keys::kind_from_flags(code, event.get_flags().bits())
+                        }
+                        _ => None,
+                    };
+                    let mut held = held_cb.borrow_mut();
+                    match kind {
+                        Some(KeyEventKind::Press) => {
+                            if let std::collections::hash_map::Entry::Vacant(entry) =
+                                held.entry(code)
+                            {
+                                let current =
+                                    live_bindings.lock().unwrap_or_else(|e| e.into_inner());
+                                if let Some(binding) = macos_keys::name_for_code(code, &current)
+                                    .and_then(|name| match_binding(&name, &current))
+                                {
+                                    entry.insert(binding.action);
+                                    send(HotkeyEvent {
+                                        action: binding.action,
+                                        kind: KeyEventKind::Press,
+                                    });
+                                }
                             }
                         }
-                        _ => return CallbackResult::Keep,
-                    };
-                    if !changed {
-                        return CallbackResult::Keep;
-                    }
-                    let kind = if held.contains(&code) {
-                        KeyEventKind::Press
-                    } else {
-                        KeyEventKind::Release
-                    };
-                    drop(held);
-                    let current = bindings.lock().map(|g| g.clone()).unwrap_or_default();
-                    if let Some(name) = macos_keys::name_for_code(code, &current) {
-                        if let Some(binding) = match_binding(&name, &current) {
-                            // Channel send only — never transcribe or paste here.
-                            on_event(HotkeyEvent {
-                                action: binding.action,
-                                kind,
-                            });
+                        Some(KeyEventKind::Release) => {
+                            if let Some(action) = held.remove(&code) {
+                                send(HotkeyEvent {
+                                    action,
+                                    kind: KeyEventKind::Release,
+                                });
+                            }
                         }
+                        None => {}
                     }
                     CallbackResult::Keep
                 },
@@ -654,35 +705,40 @@ mod platform {
             .expect("hotkey runloop source");
         CFRunLoop::get_current().add_source(&loop_source, unsafe { kCFRunLoopCommonModes });
         tap.enable();
-        run_loop_until(&stop);
-        Ok(())
-    }
-
-    fn first_working_location() -> Option<CGEventTapLocation> {
-        if tap_available_at(CGEventTapLocation::HID) {
-            Some(CGEventTapLocation::HID)
-        } else if tap_available_at(CGEventTapLocation::Session) {
-            Some(CGEventTapLocation::Session)
-        } else {
-            None
+        listening.store(true, Ordering::Release);
+        while !stop.load(Ordering::Relaxed) {
+            CFRunLoop::run_in_mode(
+                unsafe { kCFRunLoopDefaultMode },
+                Duration::from_millis(500),
+                false,
+            );
+            if EventInterest::for_bindings(&bindings.lock().unwrap_or_else(|e| e.into_inner()))
+                != interest
+            {
+                break;
+            }
+            if unsafe {
+                core_foundation::mach_port::CFMachPortIsValid(tap.mach_port().as_concrete_TypeRef())
+            } == 0
+            {
+                break;
+            }
         }
-    }
-
-    fn tap_available_at(location: CGEventTapLocation) -> bool {
-        CGEventTap::with_enabled(
-            location,
-            CGEventTapPlacement::HeadInsertEventTap,
-            CGEventTapOptions::ListenOnly,
-            event_types(),
-            |_proxy, _ty, _event| CallbackResult::Keep,
-            || (),
-        )
-        .is_ok()
+        listening.store(false, Ordering::Release);
+        for (_, action) in held.borrow_mut().drain() {
+            on_event(HotkeyEvent {
+                action,
+                kind: KeyEventKind::Release,
+            });
+        }
+        CFRunLoop::get_current().remove_source(&loop_source, unsafe { kCFRunLoopCommonModes });
+        Ok(())
     }
 
     pub fn spawn<F>(
         bindings: Arc<Mutex<Vec<KeyBinding>>>,
         stop: Arc<AtomicBool>,
+        listening: Arc<AtomicBool>,
         on_event: F,
     ) -> JoinHandle<()>
     where
@@ -691,10 +747,34 @@ mod platform {
         std::thread::Builder::new()
             .name("smartvoice-hotkey-macos".into())
             .spawn(move || {
-                let Some(loc) = first_working_location() else {
-                    return;
-                };
-                let _ = run_tap(loc, bindings, stop, on_event);
+                let callback = Arc::new(on_event);
+                while !stop.load(Ordering::Relaxed) {
+                    let interest = EventInterest::for_bindings(
+                        &bindings.lock().unwrap_or_else(|e| e.into_inner()),
+                    );
+                    // Quartz removes unauthorized events and refuses an empty mask.
+                    // For a modifier-only shortcut the flags tap is the definitive check.
+                    // A mixed tap could succeed with only flags, so check keyboard access too.
+                    if interest != EventInterest::default()
+                        && (!(interest.modifiers && interest.regular_keys) || keyboard_access())
+                        && [CGEventTapLocation::Session, CGEventTapLocation::HID]
+                            .into_iter()
+                            .any(|location| {
+                                run_tap(
+                                    location,
+                                    interest,
+                                    bindings.clone(),
+                                    stop.clone(),
+                                    &listening,
+                                    callback.clone(),
+                                )
+                                .is_ok()
+                            })
+                    {
+                        continue;
+                    }
+                    std::thread::sleep(Duration::from_secs(1));
+                }
             })
             .expect("spawn macOS hotkey thread")
     }
@@ -783,6 +863,22 @@ mod tests {
     #[test]
     fn known_keys_include_right_alt() {
         assert!(known_key_names().contains(&"RightAlt"));
+    }
+
+    #[test]
+    fn macos_subscribes_only_to_events_needed_by_the_bindings() {
+        use macos_keys::EventInterest;
+        let modifier = KeyBinding::default_dictation();
+        let f8 = KeyBinding {
+            key: "F8".into(),
+            ..modifier.clone()
+        };
+        let interest = EventInterest::for_bindings(std::slice::from_ref(&modifier));
+        assert!(interest.modifiers && !interest.regular_keys);
+        let interest = EventInterest::for_bindings(std::slice::from_ref(&f8));
+        assert!(!interest.modifiers && interest.regular_keys);
+        let interest = EventInterest::for_bindings(&[modifier, f8]);
+        assert!(interest.modifiers && interest.regular_keys);
     }
 
     #[test]

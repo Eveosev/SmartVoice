@@ -94,7 +94,7 @@ size_bytes = 165783878
 display_name = "SenseVoice-Small"
 variant = "普通话 / 粤语"
 lang_label = "普通话、粤语、英语、日语、韩语"
-capabilities = ["离线识别", "文本规整"]
+capabilities = ["离线识别", "实时草稿", "文本规整"]
 
 [[models]]
 id = "nemotron-3.5-asr-streaming-0.6b"

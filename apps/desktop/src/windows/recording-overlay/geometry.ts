@@ -2,7 +2,7 @@
 
 export const HUD_MARGIN = 80;
 
-export type HudMode = "dot" | "capsule" | "error" | "card" | "confirm";
+export type HudMode = "dot" | "capsule" | "error" | "card" | "draft" | "confirm";
 
 export type Point = { x: number; y: number };
 export type Size = { width: number; height: number };
@@ -15,6 +15,7 @@ export function windowSize(mode: HudMode): Size {
       return { width: 48, height: 48 };
     case "error":
       return { width: 392, height: 80 };
+    case "draft":
     case "card":
       return { width: 452, height: 132 };
     case "confirm":

@@ -150,7 +150,7 @@ Tauri commands（听写相关）：`begin_dictation`、`finish_dictation`、`get
 | LAN OpenAI 兼容 | `lan_server` | `POST …/v1/audio/transcriptions`（WAV multipart） | **否** |
 | 云 OpenAI 兼容 | `cloud_openai` | 同上；需 `allow_cloud_audio_upload` | **否** |
 
-桌面端的 SenseVoice 和 Nemotron 由 `crates/backend/src/sherpa` 实现。SenseVoice 在松键后整段识别，Nemotron 在录音中输出中间结果。旧的 `crates/asr::SenseVoiceBackend` 是兼容占位类型。
+桌面端的 SenseVoice 和 Nemotron 由 `crates/backend/src/sherpa` 实现。SenseVoice 在录音中按窗口识别草稿，松键后整段定稿，Nemotron 在录音中输出中间结果。旧的 `crates/asr::SenseVoiceBackend` 是兼容占位类型。
 
 ### 2.2 关键细节
 

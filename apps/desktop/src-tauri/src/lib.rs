@@ -48,6 +48,9 @@ struct AppState {
     phase: Arc<RwLock<DictationPhase>>,
     models_dir: std::path::PathBuf,
     hotkeys: HotkeyWatcher,
+    hotkey_presses: AtomicU64,
+    background_hotkey_presses: AtomicU64,
+    hotkey_releases: AtomicU64,
     level_epoch: AtomicU64,
     ask_init: Mutex<Option<AskCardInit>>,
 }
@@ -159,7 +162,7 @@ fn emit_state(app: &AppHandle, extra: Option<UiState>) {
     let state = extra.unwrap_or_else(|| {
         let guard = app.state::<AppState>();
         let phase = guard.control.phase();
-        ui(phase, None, None, HotkeyWatcher::probe().is_ok())
+        ui(phase, None, None, guard.hotkeys.is_listening())
     });
     *app.state::<AppState>()
         .phase
@@ -206,6 +209,101 @@ fn configure_overlay(app: &AppHandle) {
     let _ = overlay.set_visible_on_all_workspaces(true);
     let _ = overlay.set_skip_taskbar(true);
     let _ = overlay.set_shadow(false);
+}
+
+/// Order the HUD above the foreground app without making SmartVoice key.
+#[tauri::command]
+async fn show_recording_overlay(window: tauri::WebviewWindow) -> Result<(), String> {
+    if window.label() != "overlay" {
+        return Err("expected recording overlay".into());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let (done, mut result) = tauri::async_runtime::channel(1);
+        let hud = window.clone();
+        window
+            .run_on_main_thread(move || {
+                let _ = done.try_send(order_overlay_front(&hud));
+            })
+            .map_err(|e| e.to_string())?;
+        result.recv().await.ok_or("overlay closed")?
+    }
+    #[cfg(not(target_os = "macos"))]
+    window.show().map_err(|e| e.to_string())
+}
+
+#[cfg(target_os = "macos")]
+fn order_overlay_front(window: &tauri::WebviewWindow) -> Result<(), String> {
+    use objc2_app_kit::{NSStatusWindowLevel, NSWindow, NSWindowCollectionBehavior as Behavior};
+    // Called on the AppKit thread while the webview still owns this NSWindow.
+    let ptr = window.ns_window().map_err(|e| e.to_string())?;
+    let overlay = unsafe { (ptr as *const NSWindow).as_ref() }.ok_or("missing overlay window")?;
+    let mut behavior = overlay.collectionBehavior();
+    behavior.remove(
+        Behavior::MoveToActiveSpace | Behavior::FullScreenPrimary | Behavior::FullScreenNone,
+    );
+    behavior.insert(Behavior::CanJoinAllSpaces | Behavior::FullScreenAuxiliary);
+    overlay.setCollectionBehavior(behavior);
+    overlay.setHidesOnDeactivate(false);
+    overlay.setLevel(NSStatusWindowLevel);
+    overlay.orderFrontRegardless();
+    Ok(())
+}
+
+#[derive(serde::Serialize)]
+struct HotkeyStatus {
+    listener: &'static str,
+    key: Option<String>,
+    presses: u64,
+    background_presses: u64,
+    releases: u64,
+}
+
+#[tauri::command]
+async fn hotkey_status(state: State<'_, AppState>) -> Result<HotkeyStatus, String> {
+    let listener = match (
+        state.hotkeys.is_listening(),
+        cfg!(target_os = "macos") && HotkeyWatcher::probe().is_err(),
+    ) {
+        (true, true) => "access_unconfirmed",
+        (false, true) => "permission_required",
+        (true, false) => "listening",
+        (false, false) => "starting",
+    };
+    let key = state
+        .hotkeys
+        .bindings()
+        .into_iter()
+        .find(|binding| binding.action == HotkeyAction::Dictation)
+        .map(|binding| binding.key);
+    Ok(HotkeyStatus {
+        listener,
+        key,
+        presses: state.hotkey_presses.load(Ordering::Relaxed),
+        background_presses: state.background_hotkey_presses.load(Ordering::Relaxed),
+        releases: state.hotkey_releases.load(Ordering::Relaxed),
+    })
+}
+
+#[tauri::command]
+async fn request_hotkey_access() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        // Register SmartVoice with TCC even on a first install. A repeated
+        // request may return immediately without showing a system prompt.
+        HotkeyWatcher::request_input_monitoring();
+        let status = std::process::Command::new("/usr/bin/open")
+            .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent")
+            .status()
+            .map_err(|err| format!("无法打开系统设置（{err}）"))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("系统设置未打开（{status}）"))
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    Err("输入监控设置仅适用于 macOS".into())
 }
 
 fn desktop_ms() -> u128 {
@@ -266,7 +364,7 @@ fn begin_locked(app: &AppHandle) -> Result<(), String> {
                 DictationPhase::Recording,
                 None,
                 None,
-                HotkeyWatcher::probe().is_ok(),
+                state.hotkeys.is_listening(),
             ),
         );
         spawn_level_pump(app);
@@ -283,7 +381,7 @@ fn begin_locked(app: &AppHandle) -> Result<(), String> {
             state.control.phase(),
             None,
             Some(RECOVERY_NOTICE.into()),
-            HotkeyWatcher::probe().is_ok(),
+            state.hotkeys.is_listening(),
         )),
     );
     Err(RECOVERY_NOTICE.into())
@@ -397,7 +495,7 @@ fn spawn_final_watch(app: &AppHandle, epoch: u64) -> Arc<AtomicBool> {
                     abandoned.phase.clone(),
                     None,
                     Some(abandoned.error.to_string()),
-                    HotkeyWatcher::probe().is_ok(),
+                    state.hotkeys.is_listening(),
                 ),
             );
             spawn_recovery(&watch_app, abandoned);
@@ -472,8 +570,8 @@ fn publish_outcome(
 }
 
 fn finish_locked(app: &AppHandle) -> Result<DictationOutcome, String> {
-    let hotkey_ok = HotkeyWatcher::probe().is_ok();
     let state = app.state::<AppState>();
+    let hotkey_ok = state.hotkeys.is_listening();
     let epoch = state
         .control
         .claim_release(&state.capture_view)
@@ -602,20 +700,12 @@ fn finish_locked(app: &AppHandle) -> Result<DictationOutcome, String> {
 
 #[tauri::command(rename_all = "snake_case")]
 async fn get_settings(state: State<'_, AppState>) -> Result<Settings, String> {
-    let engine = Arc::clone(&state.engine);
-    let snap = Arc::clone(&state.settings);
-    let started = std::time::Instant::now();
-    let settings = tauri::async_runtime::spawn_blocking(move || {
-        if let Some(engine) = engine.try_lock("reader") {
-            engine.settings_view()
-        } else {
-            snap.read().unwrap_or_else(|err| err.into_inner()).clone()
-        }
-    })
-    .await
-    .map_err(|err| err.to_string())?;
-    log_cmd("get_settings", started);
-    Ok(settings)
+    // The engine publishes its sanitized snapshot on open and after each save.
+    Ok(state
+        .settings
+        .read()
+        .unwrap_or_else(|err| err.into_inner())
+        .clone())
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -667,10 +757,11 @@ fn list_hotkeys() -> Vec<String> {
 async fn get_phase(state: State<'_, AppState>) -> Result<UiState, String> {
     let control = Arc::clone(&state.control);
     let phase_snap = Arc::clone(&state.phase);
+    let hotkey_ok = state.hotkeys.is_listening();
     tauri::async_runtime::spawn_blocking(move || {
         let phase = control.phase();
         *phase_snap.write().unwrap_or_else(|err| err.into_inner()) = phase.clone();
-        Ok(ui(phase, None, None, HotkeyWatcher::probe().is_ok()))
+        Ok(ui(phase, None, None, hotkey_ok))
     })
     .await
     .map_err(|err| err.to_string())?
@@ -1715,7 +1806,29 @@ fn setup_hotkeys(app: &AppHandle) {
             let _ = finish_locked(&finish_app);
         },
     );
+    let event_app = app.clone();
     match state.hotkeys.spawn(move |event: HotkeyEvent| {
+        if event.action == HotkeyAction::Dictation {
+            let state = event_app.state::<AppState>();
+            let counter = match event.kind {
+                smartvoice_hotkey::KeyEventKind::Press => &state.hotkey_presses,
+                smartvoice_hotkey::KeyEventKind::Release => &state.hotkey_releases,
+            };
+            counter.fetch_add(1, Ordering::Relaxed);
+            #[cfg(target_os = "macos")]
+            if event.kind == smartvoice_hotkey::KeyEventKind::Press {
+                let foreground =
+                    objc2_app_kit::NSWorkspace::sharedWorkspace().frontmostApplication();
+                if foreground.is_some_and(|app| {
+                    app.processIdentifier() > 0
+                        && app.processIdentifier() as u32 != std::process::id()
+                }) {
+                    state
+                        .background_hotkey_presses
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
         eprintln!(
             "smartvoice: t={} step=hotkey-recv kind={:?} action={:?}",
             desktop_ms(),
@@ -1766,6 +1879,9 @@ pub fn run() {
             phase: Arc::new(RwLock::new(DictationPhase::Idle)),
             models_dir,
             hotkeys: HotkeyWatcher::new(),
+            hotkey_presses: AtomicU64::new(0),
+            background_hotkey_presses: AtomicU64::new(0),
+            hotkey_releases: AtomicU64::new(0),
             level_epoch: AtomicU64::new(0),
             ask_init: Mutex::new(None),
         })
@@ -1794,6 +1910,9 @@ pub fn run() {
             list_mics,
             list_models,
             list_hotkeys,
+            show_recording_overlay,
+            hotkey_status,
+            request_hotkey_access,
             get_phase,
             model_status,
             begin_dictation,

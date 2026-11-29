@@ -51,7 +51,7 @@ try {
             return new Promise((resolve) => registrations.push({ ...args, resolve }));
           }
           if (command === "plugin:event|unlisten") return null;
-          if (command === "get_settings") return { overlay_enabled: true, overlay_show_idle: false };
+          if (command === "get_settings") return { overlay_enabled: true, overlay_show_idle: false, show_partial_in_overlay: true };
           if (command === "get_phase") {
             return { phase: { kind: "idle" }, last_text: null, error: null, hotkey_ok: true, applied_cards: [] };
           }
@@ -92,6 +92,25 @@ try {
         }));
         await page.waitForSelector(".toast");
         assert.equal(await page.locator(".toast").count(), 1);
+      }
+      if (windowName === "recording-overlay") {
+        assert.equal(await page.evaluate(() => window.__eventTest.count("dictation-partial")), 1);
+        await page.evaluate(() => {
+          window.__eventTest.emit("dictation-state", { phase: { kind: "recording" } });
+          window.__eventTest.emit("dictation-partial", { locked: "欢迎", tentative: "大家", partial: "来" });
+        });
+        await page.waitForSelector(".hud-draft-text");
+        assert.equal(await page.locator(".hud-draft-text").textContent(), "欢迎大家来");
+        await page.evaluate(() => window.__eventTest.emit("overlay-prefs", { show_partial_in_overlay: false }));
+        await page.waitForSelector(".hud-draft-text", { state: "detached" });
+        await page.evaluate(() => {
+          window.__eventTest.emit("dictation-state", { phase: { kind: "idle" } });
+          window.__eventTest.emit("dictation-partial", { locked: "上一段", tentative: "", partial: "" });
+          window.__eventTest.emit("overlay-prefs", { show_partial_in_overlay: true });
+          window.__eventTest.emit("dictation-state", { phase: { kind: "recording" } });
+        });
+        await page.waitForSelector('.hud[data-mode="capsule"]');
+        assert.equal(await page.locator(".hud-draft-text").count(), 0);
       }
       assert.deepEqual(errors, [], `${windowName}: browser errors`);
     } catch (error) {

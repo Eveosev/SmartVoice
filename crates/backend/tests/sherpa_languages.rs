@@ -45,27 +45,37 @@ fn check(model: &str, language: &str, wav: &Path, expected: &str) {
         language_hint: Some(language.into()),
         ..Default::default()
     };
-    if model == NEMOTRON {
-        let mut stream = manager
-            .open_native_stream(StreamConfig {
-                language: Some(language.into()),
-                ..Default::default()
-            })
-            .unwrap();
-        let mut partials = Vec::new();
-        for (i, pcm) in audio.pcm.chunks(4480).enumerate() {
-            stream.push_pcm(pcm, i as u64 * 280).unwrap();
-            if let Some(h) = stream.poll_hyp().unwrap() {
-                assert!(!h.is_final);
-                partials.push(h.text);
-            }
+    let mut stream = manager
+        .open_native_stream(StreamConfig {
+            language: Some(language.into()),
+            ..Default::default()
+        })
+        .unwrap();
+    stream.set_speech(true);
+    let mut partials = Vec::new();
+    for (i, pcm) in audio.pcm.chunks(4480).enumerate() {
+        stream.push_pcm(pcm, i as u64 * 280).unwrap();
+        // SenseVoice windows decode on a background worker while capture continues.
+        if model == SENSEVOICE {
+            std::thread::sleep(Duration::from_millis(280));
         }
-        eprintln!("Nemotron partials: {partials:?}");
-        assert!(partials
-            .iter()
-            .any(|h| h.contains("大家") || h.contains("体验")));
-        assert!(partials.len() >= 2);
+        if let Some(h) = stream.poll_hyp().unwrap() {
+            assert!(!h.is_final);
+            partials.push(h.text);
+        }
     }
+    eprintln!("{model} {language} partials: {partials:?}");
+    assert!(
+        partials.len() >= 2,
+        "expected intermediate text before release"
+    );
+    let reference = if language == "yue" {
+        "企鹅"
+    } else {
+        "大家"
+    };
+    assert!(partials.iter().any(|text| text.contains(reference)));
+    drop(stream);
     let job = manager.local_capture_job().unwrap();
     let out = job
         .execute(&audio, &request, model, &search, &mut |_, _| {})

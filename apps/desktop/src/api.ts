@@ -371,7 +371,17 @@ async function saveSettings(settings: Settings): Promise<void> {
   }
 }
 
+export type HotkeyStatus = {
+  listener: "listening" | "access_unconfirmed" | "permission_required" | "starting";
+  key: string | null;
+  presses: number;
+  background_presses: number;
+  releases: number;
+};
+
 export const api = {
+  hotkeyStatus: () => invoke<HotkeyStatus>("hotkey_status"),
+  requestHotkeyAccess: () => invoke<void>("request_hotkey_access"),
   settings: () =>
     invoke<unknown>("get_settings")
       .then((raw) => hydrateSettings(raw))
@@ -612,6 +622,7 @@ export function normalizeStoredEndpoints(raw: unknown): StoredEndpoint[] {
 }
 
 export type OverlayPrefs = {
+  show_partial_in_overlay: boolean;
   overlay_enabled: boolean;
   overlay_show_idle: boolean;
   overlay_locked: boolean;
@@ -621,6 +632,7 @@ export type OverlayPrefs = {
 
 export async function publishOverlayPrefs(settings: Settings, extra?: { reset?: boolean }): Promise<void> {
   const payload: OverlayPrefs = {
+    show_partial_in_overlay: settings.show_partial_in_overlay,
     overlay_enabled: settings.overlay_enabled,
     overlay_show_idle: settings.overlay_show_idle,
     overlay_locked: settings.overlay_locked,

@@ -1,8 +1,10 @@
+import { invoke } from "@tauri-apps/api/core";
 import {
   LogicalPosition,
   LogicalSize,
-  Window,
   availableMonitors,
+  cursorPosition,
+  monitorFromPoint,
   currentMonitor,
   getCurrentWindow,
   primaryMonitor,
@@ -36,27 +38,13 @@ function logicalRect(
 }
 
 async function monitorForHud(): Promise<MonitorLike | null> {
-  const monitors = await availableMonitors().catch(() => []);
-  try {
-    const main = await Window.getByLabel("main");
-    if (main && monitors.length) {
-      const pos = await main.outerPosition();
-      const size = await main.outerSize();
-      const cx = pos.x + size.width / 2;
-      const cy = pos.y + size.height / 2;
-      const hit = monitors.find(
-        (monitor) =>
-          cx >= monitor.position.x &&
-          cy >= monitor.position.y &&
-          cx < monitor.position.x + monitor.size.width &&
-          cy < monitor.position.y + monitor.size.height,
-      );
-      if (hit) return hit;
-    }
-  } catch {
-    /* main window may not be on a display yet */
-  }
-  return (await currentMonitor()) ?? (await primaryMonitor()) ?? monitors[0] ?? null;
+  const pointer = await cursorPosition().catch(() => null);
+  // Tao reports macOS cursor coordinates in primary-display pixels, while its
+  // monitor lookup uses Core Graphics points. Other platforms use pixels.
+  const primary = await primaryMonitor().catch(() => null);
+  const point = pointer && navigator.platform.startsWith("Mac") ? pointer.toLogical(primary?.scaleFactor || 1) : pointer;
+  const active = point && await monitorFromPoint(point.x, point.y).catch(() => null);
+  return active || await currentMonitor().catch(() => null) || primary;
 }
 
 let placeGeneration = 0;
@@ -66,20 +54,10 @@ export function isPlacing(): boolean {
   return placing;
 }
 
-async function prepare(win: ReturnType<typeof getCurrentWindow>) {
-  await Promise.allSettled([
-    win.setFocusable(false),
-    win.setAlwaysOnTop(true),
-    win.setSkipTaskbar(true),
-    win.setShadow(false),
-    win.setVisibleOnAllWorkspaces(true),
-  ]);
-}
-
 export async function placeOverlay(options: {
   visible: boolean;
   mode: HudMode;
-  anchor: Anchor | null;
+  previousDisplay: string | null;
   positions: Record<string, Anchor>;
 }): Promise<{ key: string; anchor: Anchor } | null> {
   if (!inDesktop()) return null;
@@ -87,45 +65,29 @@ export async function placeOverlay(options: {
   placing = true;
   try {
     const win = getCurrentWindow();
-    await prepare(win);
     if (!options.visible) {
       await win.hide();
       return null;
     }
-    const monitor = await monitorForHud();
+    const previous = options.previousDisplay && (await availableMonitors().catch(() => []))
+      .find((item) => monitorKey(item) === options.previousDisplay);
+    const monitor = previous || await monitorForHud();
     if (!monitor || generation !== placeGeneration) return null;
     const scale = monitor.scaleFactor || 1;
     const bounds = logicalRect(monitor.position, monitor.size, scale);
     const work = logicalRect(monitor.workArea.position, monitor.workArea.size, scale);
     const key = monitorKey(monitor);
-    const anchor = options.anchor ?? options.positions[key] ?? defaultAnchor(work);
+    const anchor = options.positions[key] ?? defaultAnchor(work);
     const size = windowSize(options.mode);
-    let from = size;
-    try {
-      const outer = await win.outerSize();
-      const logical = outer.toLogical(scale);
-      if (logical.width > 1 && logical.height > 1) from = { width: logical.width, height: logical.height };
-    } catch {
-      /* first show */
-    }
-    const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    const frames = reduce ? 1 : 8;
-    for (let frame = 1; frame <= frames; frame += 1) {
-      if (generation !== placeGeneration) return null;
-      const t = 1 - (1 - frame / frames) ** 3;
-      const next = {
-        width: Math.max(1, Math.round(from.width + (size.width - from.width) * t)),
-        height: Math.max(1, Math.round(from.height + (size.height - from.height) * t)),
-      };
-      const origin = clampOrigin(windowOrigin(anchor, next), next, bounds);
-      await win.setSize(new LogicalSize(next.width, next.height));
-      await win.setPosition(new LogicalPosition(origin.x, origin.y));
-    }
-    if (generation !== placeGeneration) return null;
-    await win.show();
     const origin = clampOrigin(windowOrigin(anchor, size), size, bounds);
+    await win.setSize(new LogicalSize(size.width, size.height));
+    if (generation !== placeGeneration) return null;
+    await win.setPosition(new LogicalPosition(origin.x, origin.y));
+    if (generation !== placeGeneration) return null;
+    await invoke("show_recording_overlay");
     return { key, anchor: anchorFromOrigin(origin, size) };
-  } catch {
+  } catch (err) {
+    console.warn("SmartVoice overlay placement failed", err);
     return null;
   } finally {
     if (generation === placeGeneration) placing = false;

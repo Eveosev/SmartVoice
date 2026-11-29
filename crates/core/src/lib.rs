@@ -2135,12 +2135,12 @@ impl Engine {
         let omni_requested = self.settings.local_omni_enabled && kind == BackendKind::MlxSidecar;
         let (mode, notice) = if kind == BackendKind::SherpaOnnx {
             (
-                if self.settings.streaming_asr
-                    && self.settings.model_id == smartvoice_asr::sherpa::NEMOTRON
-                {
+                if !self.settings.streaming_asr {
+                    StreamMode::Batch
+                } else if self.settings.model_id == smartvoice_asr::sherpa::NEMOTRON {
                     StreamMode::Native
                 } else {
-                    StreamMode::Batch
+                    StreamMode::Rolling
                 },
                 None,
             )
@@ -2170,9 +2170,10 @@ impl Engine {
     fn start_rolling(&mut self) {
         self.configure_devices();
         let mode = self.session.as_ref().map(StreamSession::mode);
-        let native =
-            mode == Some(StreamMode::Native) && self.backends.asr_kind() == BackendKind::SherpaOnnx;
-        if (!native && mode != Some(StreamMode::Rolling)) || self.scripted.is_some() {
+        let sherpa = self.backends.asr_kind() == BackendKind::SherpaOnnx;
+        if (mode != Some(StreamMode::Rolling) && !(sherpa && mode == Some(StreamMode::Native)))
+            || self.scripted.is_some()
+        {
             return;
         }
         let cfg = StreamConfig {
@@ -2184,7 +2185,7 @@ impl Engine {
             lookback_ms: self.settings.stream_lookback_ms,
             min_speech_ms: self.settings.stream_min_speech_ms,
         };
-        let opened = if native {
+        let opened = if sherpa {
             self.backends.open_native_stream(cfg)
         } else {
             let Some(pick) = rolling::pick_draft_model(

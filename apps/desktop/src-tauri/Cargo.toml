@@ -29,3 +29,6 @@ smartvoice-storage.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tauri = { version = "2", features = ["tray-icon", "image-png", "macos-private-api"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSWindow", "NSWorkspace", "NSRunningApplication", "libc"] }

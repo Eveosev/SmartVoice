@@ -30,8 +30,10 @@ export function Home() {
         </p>
       </header>
       {!app.tauri ? <p className="banner">当前是浏览器预览，热键、录音和转写需要桌面外壳。</p> : null}
-      {!app.hotkeyOk ? (
-        <p className="banner">全局热键不可用（Linux 需 input 组）。请用下面的按钮。</p>
+      {app.tauri && !app.hotkeyOk ? (
+        <p className="banner">{navigator.platform.startsWith("Mac")
+          ? "跨应用热键尚未就绪。打开「热键」查看监听状态和输入监控权限，或用下方按钮录音。"
+          : "全局热键不可用（Linux 需 input 组）。请用下面的按钮。"}</p>
       ) : null}
       <div className="home-actions">
         <Button

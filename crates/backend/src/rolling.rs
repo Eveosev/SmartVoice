@@ -206,6 +206,7 @@ pub struct RollingStream {
     shared: Arc<Shared>,
     worker: Option<std::thread::JoinHandle<()>>,
     cfg: StreamConfig,
+    grow_to_lookback: bool,
     last_step_ms: Option<u64>,
     speech_ok: bool,
     lock_ms: u64,
@@ -276,9 +277,17 @@ impl RollingStream {
             worker: Some(worker),
             cfg,
             last_step_ms: None,
+            grow_to_lookback: false,
             speech_ok: false,
             lock_ms: 0,
         }
+    }
+
+    /// Start with the configured first window, then give offline recognizers
+    /// more sentence context as speech arrives, bounded by the lookback.
+    pub fn with_growing_context(mut self) -> Self {
+        self.grow_to_lookback = true;
+        self
     }
 
     pub fn decoded_windows(&self) -> Vec<(u64, u64)> {
@@ -299,13 +308,20 @@ impl RollingStream {
             .effective_hop_ms
             .load(Ordering::SeqCst)
             .max(self.cfg.hop_ms.max(1));
+        let window_ms = if self.grow_to_lookback {
+            self.cfg
+                .window_ms
+                .max(u64::from(self.cfg.lookback_ms).min(now_ms) as u32)
+        } else {
+            self.cfg.window_ms
+        };
         let plan = plan_window(&WindowInput {
             now_ms,
             last_step_ms: self.last_step_ms,
             speech_ok: self.speech_ok,
             lock_ms: self.lock_ms,
             hop_ms: hop,
-            window_ms: self.cfg.window_ms,
+            window_ms,
             lookback_ms: self.cfg.lookback_ms,
             min_speech_ms: self.cfg.min_speech_ms,
         });

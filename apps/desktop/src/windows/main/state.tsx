@@ -13,6 +13,7 @@ import {
   type EntityCard,
   type FallbackDecisionName,
   type HistoryRecord,
+  type HotkeyStatus,
   type MicInfo,
   type ModelSpec,
   type ModelStatus,
@@ -58,6 +59,8 @@ type AppStateValue = {
   keys: string[];
   phase: Phase;
   hotkeyOk: boolean;
+  hotkeyNeedsAccess: boolean;
+  hotkeyStatus: HotkeyStatus | null;
   tauri: boolean;
   modelStatus: ModelStatus | null;
   asrStatus: BackendStatus | null;
@@ -157,6 +160,8 @@ export function AppState({ children }: { children: ReactNode }) {
   const [keys, setKeys] = useState<string[]>([]);
   const [phase, setPhase] = useState<Phase>({ kind: "idle" });
   const [hotkeyOk, setHotkeyOk] = useState(false);
+  const [hotkeyNeedsAccess, setHotkeyNeedsAccess] = useState(false);
+  const [hotkeyStatus, setHotkeyStatus] = useState<HotkeyStatus | null>(null);
   const [tauri, setTauri] = useState(false);
   const [modelStatus, setModelStatus] = useState<ModelStatus | null>(null);
   const [asrStatus, setAsrStatus] = useState<BackendStatus | null>(previewAsrStatus);
@@ -182,36 +187,33 @@ export function AppState({ children }: { children: ReactNode }) {
   }, []);
 
   const loadSettings = useCallback(async () => {
-    const [next, mic, mods, ks, st] = await Promise.all([
-      api.settings(),
-      api.mics(),
-      api.models(),
-      api.hotkeys(),
-      api.phase(),
-    ]);
+    const next = await api.settings();
     setSettings(next);
     if (!themeLockedByQuery()) applyTheme(next.theme);
-    setMics(mic);
-    setModels(mods);
-    setKeys(ks);
-    setPhase(st.phase);
-    setHotkeyOk(st.hotkey_ok);
-    if (st.last_text) setLastText(st.last_text);
   }, []);
 
   useEffect(() => {
     let stopped = false;
     let stop = () => {};
     void inTauri().then(setTauri);
-    void (async () => {
-      try {
-        await Promise.all([loadSettings(), refreshHistory(), loadModel()]);
-      } finally {
-        setReady(true);
+    void loadSettings().then(() => { if (!stopped) setReady(true); });
+    // Device discovery, model checks and history can finish after the window opens.
+    void api.mics().then((rows) => { if (!stopped) setMics(rows); });
+    void api.models().then((rows) => { if (!stopped) setModels(rows); });
+    void api.hotkeys().then((rows) => { if (!stopped) setKeys(rows); });
+    void refreshHistory();
+    void loadModel();
+    let receivedState = false;
+    void api.phase().then((state) => {
+      if (!stopped && !receivedState) {
+        setPhase(state.phase);
+        setHotkeyOk(state.hotkey_ok);
+        if (state.last_text) setLastText(state.last_text);
       }
-    })();
+    });
     void listenState((state) => {
       if (stopped) return;
+      receivedState = true;
       setPhase(state.phase);
       setHotkeyOk(state.hotkey_ok);
       if (state.last_text) {
@@ -251,6 +253,26 @@ export function AppState({ children }: { children: ReactNode }) {
       stopBackend();
     };
   }, [loadModel, loadSettings, refreshHistory, toast]);
+
+  useEffect(() => {
+    if (!tauri || !navigator.platform.startsWith("Mac") || (page !== "home" && page !== "hotkey")) return;
+    let active = true;
+    const refresh = () => {
+      void api.hotkeyStatus().then((status) => {
+        if (active && status) {
+          setHotkeyOk(status.listener === "listening");
+          setHotkeyNeedsAccess(status.listener === "permission_required" || status.listener === "access_unconfirmed");
+          setHotkeyStatus(status);
+        }
+      }).catch(() => {});
+    };
+    void refresh();
+    const timer = window.setInterval(refresh, 2000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [tauri, page]);
 
   useEffect(() => {
     if (!ready) return;
@@ -430,7 +452,9 @@ export function AppState({ children }: { children: ReactNode }) {
       models,
       keys,
       phase,
-      hotkeyOk,
+      hotkeyOk: hotkeyStatus ? hotkeyStatus.listener === "listening" : hotkeyOk,
+      hotkeyNeedsAccess,
+      hotkeyStatus,
       tauri,
       modelStatus,
       asrStatus,
@@ -458,6 +482,8 @@ export function AppState({ children }: { children: ReactNode }) {
       keys,
       phase,
       hotkeyOk,
+      hotkeyNeedsAccess,
+      hotkeyStatus,
       tauri,
       modelStatus,
       asrStatus,

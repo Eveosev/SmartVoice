@@ -11,6 +11,7 @@ type Visual =
   | { mode: "hidden" }
   | { mode: "dot" }
   | { mode: "capsule"; kind: "recording" | "transcribing" | "downloading"; elapsed: number | null }
+  | { mode: "draft"; text: string; elapsed: number; finalizing: boolean }
   | { mode: "error"; message: string }
   | { mode: "card"; text: string; marks: string[] }
   | { mode: "confirm"; message: string };
@@ -100,6 +101,11 @@ function HudFace({
   onDrag: () => void;
 }) {
   const mode: HudMode = visual.mode === "capsule" ? "capsule" : visual.mode;
+  const textBox = useRef<HTMLParagraphElement>(null);
+  const text = visual.mode === "draft" ? visual.text : "";
+  useEffect(() => {
+    if (textBox.current) textBox.current.scrollTop = textBox.current.scrollHeight;
+  }, [text]);
   const fleeting = visual.mode === "error" && visual.message === "没听到说话";
   return (
     <div
@@ -131,6 +137,15 @@ function HudFace({
         <>
           <StatusDot tone="busy" pulse />
           <span className="hud-ellipsis">模型加载中，说完会自动识别</span>
+        </>
+      ) : visual.mode === "draft" ? (
+        <>
+          <div className="hud-row">
+            <StatusDot tone={visual.finalizing ? "busy" : "danger"} />
+            <span>{visual.finalizing ? "正在定稿…" : "实时草稿"}</span>
+            <span className="hud-hint">{visual.finalizing ? "" : clock(visual.elapsed)}</span>
+          </div>
+          <p className="hud-draft-text" ref={textBox}>{visual.text}</p>
         </>
       ) : visual.mode === "confirm" ? (
         <FallbackCard
@@ -197,6 +212,7 @@ const SHEET: { label: string; preview: Preview }[] = [
 function overlaySlice(settings: Settings) {
   return {
     overlay_enabled: settings.overlay_enabled,
+    show_partial_in_overlay: settings.show_partial_in_overlay,
     overlay_show_idle: settings.overlay_show_idle,
     overlay_locked: settings.overlay_locked,
     overlay_positions: settings.overlay_positions,
@@ -213,7 +229,10 @@ export function Overlay() {
   const [showIdle, setShowIdle] = useState(false);
   const [locked, setLocked] = useState(false);
   const [positions, setPositions] = useState<Record<string, Anchor>>({});
-  const [anchor, setAnchor] = useState<Anchor | null>(null);
+  const display = useRef<string | null>(null);
+  const activeRecording = useRef(false);
+  const [showPartial, setShowPartial] = useState(false);
+  const [draft, setDraft] = useState("");
   const [prefsReady, setPrefsReady] = useState(sheet || demo || Boolean(forced));
   const [level, setLevel] = useState<number | null>(null);
   const [elapsed, setElapsed] = useState(0);
@@ -238,20 +257,31 @@ export function Overlay() {
     let stop = () => {};
     void api.settings().then((settings) => {
       const slice = overlaySlice(settings);
+      if (stopped) return;
       setEnabled(slice.overlay_enabled);
+      setShowPartial(slice.show_partial_in_overlay);
       setShowIdle(slice.overlay_show_idle);
       setLocked(slice.overlay_locked);
       setPositions(slice.overlay_positions);
       setPrefsReady(true);
     });
-    void api.phase().then((state) => setPhase(state.phase));
+    let receivedState = false;
+    void api.phase().then((state) => {
+      if (stopped || receivedState) return;
+      activeRecording.current = state.phase.kind === "recording";
+      setPhase(state.phase);
+    });
     void listenState((state) => {
       if (stopped) return;
+      receivedState = true;
+      const wasRecording = activeRecording.current;
+      activeRecording.current = state.phase.kind === "recording";
+      if ((!wasRecording && activeRecording.current) || state.phase.kind === "idle") setDraft("");
       setPhase(state.phase);
       if (state.phase.kind === "recording" || state.phase.kind === "transcribing" || state.phase.kind === "downloading") {
         setDone(null);
         setError(null);
-        if (state.phase.kind === "recording") {
+        if (state.phase.kind === "recording" && !wasRecording) {
           started.current = Date.now();
           setElapsed(0);
         }
@@ -303,17 +333,19 @@ export function Overlay() {
         overlay_enabled?: boolean;
         overlay_show_idle?: boolean;
         overlay_locked?: boolean;
+        show_partial_in_overlay?: boolean;
         overlay_positions?: Record<string, Anchor>;
         reset?: boolean;
       }>("overlay-prefs", (event) => {
         const payload = event.payload;
         if (typeof payload.overlay_enabled === "boolean") setEnabled(payload.overlay_enabled);
         if (typeof payload.overlay_show_idle === "boolean") setShowIdle(payload.overlay_show_idle);
+        if (typeof payload.show_partial_in_overlay === "boolean") setShowPartial(payload.show_partial_in_overlay);
         if (typeof payload.overlay_locked === "boolean") setLocked(payload.overlay_locked);
         if (payload.overlay_positions && typeof payload.overlay_positions === "object") {
           setPositions(payload.overlay_positions);
         }
-        if (payload.reset) setAnchor(null);
+        if (payload.reset) display.current = null;
       });
       if (stopped) un();
       else stop = un;
@@ -329,12 +361,16 @@ export function Overlay() {
     let stop = () => {};
     let stopped = false;
     void import("@tauri-apps/api/event").then(async ({ listen }) => {
-      const un = await listen<number>("audio://level", (event) => {
-        const value = event.payload;
-        if (typeof value === "number" && Number.isFinite(value)) setLevel(Math.min(1, Math.max(0, value)));
-      });
-      if (stopped) un();
-      else stop = un;
+      const [unLevel, unDraft] = await Promise.all([
+        listen<number>("audio://level", ({ payload }) => {
+          if (!stopped && Number.isFinite(payload)) setLevel(Math.min(1, Math.max(0, payload)));
+        }),
+        listen<{ locked: string; tentative: string; partial: string }>("dictation-partial", ({ payload }) => {
+          if (!stopped && activeRecording.current) setDraft(payload.locked + payload.tentative + payload.partial);
+        }),
+      ]);
+      stop = () => { unLevel(); unDraft(); };
+      if (stopped) stop();
     });
     return () => {
       stopped = true;
@@ -363,6 +399,9 @@ export function Overlay() {
 
   const liveVisual = useMemo<Visual>(() => {
     if (!enabled) return { mode: "hidden" };
+    if (showPartial && draft && (phase.kind === "recording" || phase.kind === "transcribing")) {
+      return { mode: "draft", text: draft, elapsed, finalizing: phase.kind === "transcribing" };
+    }
     if (phase.kind === "recording") return { mode: "capsule", kind: "recording", elapsed };
     if (phase.kind === "transcribing") return { mode: "capsule", kind: "transcribing", elapsed };
     if (phase.kind === "downloading") return { mode: "capsule", kind: "downloading", elapsed: null };
@@ -371,24 +410,24 @@ export function Overlay() {
     if (done) return { mode: "card", text: done.text, marks: done.marks };
     if (showIdle) return { mode: "dot" };
     return { mode: "hidden" };
-  }, [confirm, done, elapsed, enabled, error, phase.kind, showIdle]);
+  }, [confirm, done, draft, elapsed, enabled, error, phase.kind, showIdle, showPartial]);
 
   const shown: Visual = forced ? previewVisual(forced, queryElapsed()) : demo ? previewVisual(demoPreview, null) : liveVisual;
   const placeMode: HudMode = shown.mode === "hidden" ? "capsule" : shown.mode === "capsule" ? "capsule" : shown.mode;
-  const anchorRef = useRef(anchor);
-  anchorRef.current = anchor;
+
 
   useEffect(() => {
     if (sheet || !prefsReady || !inDesktop()) return;
     let cancelled = false;
+    if (shown.mode === "hidden" || shown.mode === "dot") display.current = null;
     void placeOverlay({
       visible: shown.mode !== "hidden",
       mode: placeMode,
-      anchor: anchorRef.current,
+      previousDisplay: shown.mode === "dot" ? null : display.current,
       positions,
     }).then((placed) => {
       if (cancelled || !placed) return;
-      setAnchor((current) => current ?? placed.anchor);
+      if (shown.mode !== "dot") display.current = placed.key;
     });
     return () => {
       cancelled = true;
@@ -409,7 +448,7 @@ export function Overlay() {
           void (async () => {
             const next = await anchorAt(payload);
             if (!next || stopped) return;
-            setAnchor(next.anchor);
+            display.current = next.key;
             const settings = await api.settings();
             const merged = {
               ...settings,

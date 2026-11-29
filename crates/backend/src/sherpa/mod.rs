@@ -47,6 +47,27 @@ impl Drop for Loaded {
     }
 }
 impl Loaded {
+    fn decode_sense(&self, pcm: &[f32]) -> Result<String, BackendError> {
+        let Recognizer::Sense(rec) = self.rec else {
+            return Err(failure("当前模型不支持整段解码"));
+        };
+        let n = i32::try_from(pcm.len()).map_err(failure)?;
+        unsafe {
+            let stream = self.api.SherpaOnnxCreateOfflineStream(rec);
+            if stream.is_null() {
+                return Err(failure("SenseVoice 无法创建识别流"));
+            }
+            self.api
+                .SherpaOnnxAcceptWaveformOffline(stream, 16000, pcm.as_ptr(), n);
+            self.api.SherpaOnnxDecodeOfflineStream(rec, stream);
+            let out = read_text(
+                self.api.SherpaOnnxGetOfflineStreamResultAsJson(stream),
+                self.api.SherpaOnnxDestroyOfflineStreamResultJson,
+            );
+            self.api.SherpaOnnxDestroyOfflineStream(stream);
+            out
+        }
+    }
     fn open(model: &str, dir: &Path, language: &str) -> Result<Self, BackendError> {
         let lib = runtime_library()?;
         let api = unsafe { ffi::Api::new(&lib) }.map_err(|e| {
@@ -294,7 +315,7 @@ impl AsrBackend for Sherpa {
             stream: if self.model == NEMOTRON {
                 StreamCap::Native
             } else {
-                StreamCap::None
+                StreamCap::Rolling
             },
         }
     }
@@ -322,11 +343,32 @@ impl AsrBackend for Sherpa {
         self.loaded.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
     fn open_stream(&self, cfg: StreamConfig) -> Result<Box<dyn AsrStream>, BackendError> {
-        if self.model != NEMOTRON {
-            return Err(BackendError::unsupported("SenseVoice 实时草稿"));
-        }
         let lang = language_for(&self.model, cfg.language.as_deref().unwrap_or("auto"))?;
-        Ok(Box::new(NemoStream::new(self.load(lang)?, lang)?))
+        if self.model == NEMOTRON {
+            return Ok(Box::new(NemoStream::new(self.load(lang)?, lang)?));
+        }
+        let dir = self
+            .model_dir()
+            .ok_or_else(|| AsrError::ModelMissing(self.model.clone()))?;
+        // Keep draft inference on its worker, with a separate recognizer so a
+        // window already decoding cannot block the full utterance on release.
+        let mut recognizer = None;
+        Ok(Box::new(
+            crate::rolling::RollingStream::with_decoder(cfg, SENSEVOICE, move |pcm, _, _, _, _| {
+                let loaded = recognizer.get_or_insert_with(|| Loaded::open(SENSEVOICE, &dir, lang));
+                match loaded {
+                    Ok(rec) => rec.decode_sense(&samples(pcm)).unwrap_or_else(|err| {
+                        eprintln!("smartvoice: SenseVoice draft failed: {err}");
+                        String::new()
+                    }),
+                    Err(err) => {
+                        eprintln!("smartvoice: SenseVoice draft unavailable: {err}");
+                        String::new()
+                    }
+                }
+            })
+            .with_growing_context(),
+        ))
     }
     async fn transcribe(&self, req: AsrRequest) -> Result<AsrResult, BackendError> {
         if req.sample_rate != 16000 {
@@ -345,25 +387,7 @@ impl AsrBackend for Sherpa {
             stream.last.clone()
         } else {
             let r = owner.lock().unwrap_or_else(|e| e.into_inner());
-            let Recognizer::Sense(rec) = r.rec else {
-                unreachable!()
-            };
-            let n = i32::try_from(pcm.len()).map_err(failure)?;
-            unsafe {
-                let stream = r.api.SherpaOnnxCreateOfflineStream(rec);
-                if stream.is_null() {
-                    return Err(failure("SenseVoice 无法创建识别流"));
-                }
-                r.api
-                    .SherpaOnnxAcceptWaveformOffline(stream, 16000, pcm.as_ptr(), n);
-                r.api.SherpaOnnxDecodeOfflineStream(rec, stream);
-                let out = read_text(
-                    r.api.SherpaOnnxGetOfflineStreamResultAsJson(stream),
-                    r.api.SherpaOnnxDestroyOfflineStreamResultJson,
-                );
-                r.api.SherpaOnnxDestroyOfflineStream(stream);
-                out?
-            }
+            r.decode_sense(&pcm)?
         };
         Ok(AsrResult {
             text,
