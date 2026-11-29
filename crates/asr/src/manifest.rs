@@ -6,6 +6,8 @@ pub const MANIFEST_TOML: &str = include_str!("../../../models/manifest.toml");
 pub struct ManifestFile {
     #[allow(dead_code)]
     pub schema_version: u32,
+    #[serde(default)]
+    pub retired_dirs: Vec<String>,
     pub models: Vec<ModelSpec>,
 }
 
@@ -18,6 +20,9 @@ pub struct ModelSpec {
     pub filename: Option<String>,
     #[serde(default)]
     pub url: Option<String>,
+    /// Publisher page for installing a multi-file or service-managed model.
+    #[serde(default)]
+    pub download_page: Option<String>,
     #[serde(default)]
     pub sha1: Option<String>,
     #[serde(default)]
@@ -160,6 +165,21 @@ pub fn display_name_of(spec: &ModelSpec) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qwen_catalog_uses_only_quantized_releases() {
+        let models = catalog_specs();
+        for retired in ["qwen2.5-3b", "qwen3-asr-0.6b", "qwen3-asr-1.7b"] {
+            assert!(find_model(retired).is_none(), "{retired}");
+        }
+        for id in ["qwen3-asr-0.6b-q4", "qwen3-asr-1.7b-q4"] {
+            assert!(find_model(id).is_some(), "{id}");
+        }
+        for model in models.iter().filter(|model| model.id.starts_with("qwen")) {
+            assert!(model.id.contains("q4"), "{}", model.id);
+            assert!(model.download_page.is_some(), "{}", model.id);
+        }
+    }
 
     #[test]
     fn whisper_defaults_follow_the_catalog_table() {

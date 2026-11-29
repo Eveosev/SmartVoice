@@ -43,14 +43,14 @@ export function Hotkey() {
   return (
     <>
       <header className="page-head">
-        <h1>热键</h1>
+        <h1>听写热键</h1>
         <p className="sub">
           当前为 <Kbd>{hotkeyLabel(app.hotkeyStatus?.key ?? settings.hotkey)}</Kbd>
           {settings.hold_to_talk ? "，按住说话，松开结束" : "，点按开始和结束"}
         </p>
       </header>
       <SettingsGroup label="全局热键">
-        <SettingsRow title="热键" hint={hint}>
+        <SettingsRow title="听写快捷键" hint={hint}>
           <Select
             ariaLabel="热键"
             value={settings.hotkey}
@@ -58,13 +58,8 @@ export function Hotkey() {
             onChange={(hotkey) => app.patchSettings({ hotkey })}
           />
         </SettingsRow>
-        {mac && app.hotkeyStatus && (
-          <SettingsRow title="本次启动收到的听写热键" hint={app.hotkeyStatus.key !== settings.hotkey ? "保存设置后，新选择的热键才会生效。" : undefined}>
-            <span>按下 {app.hotkeyStatus.presses} 次，松开 {app.hotkeyStatus.releases} 次；其中在其他应用按下 {app.hotkeyStatus.background_presses} 次</span>
-          </SettingsRow>
-        )}
         {mac && (
-          <SettingsRow title="输入监控" hint={accessMessage}>
+          <SettingsRow title="输入监控" hint={accessMessage || "允许 SmartVoice 接收其他应用中的听写快捷键。"}>
             <Button disabled={opening} onClick={() => void openInputMonitoring()}>
               {opening ? "正在打开…" : "打开输入监控设置"}
             </Button>

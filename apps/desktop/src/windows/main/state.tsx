@@ -26,9 +26,9 @@ import { normalizeLogs, normalizeModelStatus } from "../../normalize";
 import { applyTheme, themeLockedByQuery, watchSystemTheme } from "../../theme";
 import { useToast } from "../../ui/Toast";
 
-export type PageId = "home" | "history" | "dict" | "general" | "model" | "hotkey" | "adv";
+export type PageId = "home" | "history" | "dict" | "general" | "model" | "backend" | "hotkey" | "adv";
 
-const PAGES: PageId[] = ["home", "history", "dict", "general", "model", "hotkey", "adv"];
+const PAGES: PageId[] = ["home", "history", "dict", "general", "model", "backend", "hotkey", "adv"];
 
 export function isPage(value: unknown): value is PageId {
   return typeof value === "string" && PAGES.includes(value as PageId);
@@ -36,7 +36,9 @@ export function isPage(value: unknown): value is PageId {
 
 export function pageFromLocation(): PageId {
   try {
-    const value = new URLSearchParams(location.search).get("page");
+    const query = new URLSearchParams(location.search);
+    const value = query.get("page");
+    if (value === "model" && ["svc", "src", "dialog", "down"].some((key) => query.has(key))) return "backend";
     return isPage(value) ? value : "home";
   } catch {
     return "home";
@@ -384,7 +386,7 @@ export function AppState({ children }: { children: ReactNode }) {
 
   const decideFallback = useCallback(
     async (decision: FallbackDecisionName, remember: boolean) => {
-      if (decision === "open_settings") setPage("model");
+      if (decision === "open_settings") setPage("backend");
       setBusy(true);
       try {
         await api.fallbackDecide(decision, remember);

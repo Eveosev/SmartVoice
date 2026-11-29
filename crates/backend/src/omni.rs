@@ -1297,14 +1297,14 @@ mod tests {
     #[test]
     fn parses_ready_failed_and_stopped_lines() {
         let ready = parse_supervised_line(
-            r#"{"event":"ready","host":"127.0.0.1","port":53817,"model_name":"Qwen3-ASR-0.6B-hf","server_pid":4,"startup_s":1.2}"#,
+            r#"{"event":"ready","host":"127.0.0.1","port":53817,"model_name":"Qwen3-ASR-0.6B-4bit","server_pid":4,"startup_s":1.2}"#,
         )
         .unwrap();
         assert_eq!(
             ready,
             SupervisedEvent::Ready {
                 port: 53817,
-                model_name: "Qwen3-ASR-0.6B-hf".into(),
+                model_name: "Qwen3-ASR-0.6B-4bit".into(),
             }
         );
         assert_eq!(endpoint_url(53817), "http://127.0.0.1:53817/v1");
@@ -1328,13 +1328,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "sv-omni-args-{}-{}",
             std::process::id(),
-            "qwen3-asr-0.6b"
+            "qwen3-asr-0.6b-q4"
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let marker = dir.join("config.json");
         fs::write(&marker, b"{}").unwrap();
-        let args = supervised_args(&dir, "Qwen3-ASR-0.6B-hf");
+        let args = supervised_args(&dir, "Qwen3-ASR-0.6B-4bit");
         assert!(args
             .windows(2)
             .any(|pair| pair[0] == "--model-directory" && pair[1] == dir.display().to_string()));
@@ -1358,13 +1358,13 @@ mod tests {
             || {
                 Ok(Box::new(ScriptIo::new(
                     vec![
-                        r#"{"event":"ready","host":"127.0.0.1","port":9,"model_name":"Qwen3-ASR-0.6B-hf","server_pid":1,"startup_s":0.1}"#,
+                        r#"{"event":"ready","host":"127.0.0.1","port":9,"model_name":"Qwen3-ASR-0.6B-4bit","server_pid":1,"startup_s":0.1}"#,
                     ],
                     false,
                 )))
             },
             |_endpoint, model| {
-                assert_eq!(model, "Qwen3-ASR-0.6B-hf");
+                assert_eq!(model, "Qwen3-ASR-0.6B-4bit");
                 let n = polls.fetch_add(1, Ordering::SeqCst);
                 if n < 2 {
                     HealthAnswer::Waiting
@@ -1442,7 +1442,7 @@ mod tests {
             || {
                 Ok(Box::new(ScriptIo::new(
                     vec![
-                        r#"{"event":"ready","host":"127.0.0.1","port":9,"model_name":"Qwen3-ASR-0.6B-hf"}"#,
+                        r#"{"event":"ready","host":"127.0.0.1","port":9,"model_name":"Qwen3-ASR-0.6B-4bit"}"#,
                     ],
                     false,
                 )))
@@ -1479,24 +1479,17 @@ mod tests {
             platform_dir: root.join("empty-platform"),
             xdg_dir: root.join("empty-xdg"),
         };
-        let err = located_omni_model("qwen3-asr-0.6b", &search).unwrap_err();
-        assert!(err.contains("Qwen3-ASR-0.6B-hf"));
+        let err = located_omni_model("qwen3-asr-0.6b-q4", &search).unwrap_err();
+        assert!(err.contains("Qwen3-ASR-0.6B-4bit"));
         assert!(err.contains("不会移动"));
         assert_eq!(fs::read(&loose).unwrap(), b"leave-me");
 
-        let folder = root.join("Qwen3-ASR-0.6B-hf");
+        let folder = root.join("Qwen3-ASR-0.6B-4bit");
         fs::create_dir_all(&folder).unwrap();
         fs::write(folder.join("config.json"), b"{}\n").unwrap();
         fs::write(folder.join("model.safetensors"), b"weights").unwrap();
-        let (path, name) = located_omni_model("qwen3-asr-0.6b", &search).unwrap();
-        assert_eq!(path, folder);
-        assert_eq!(name, "Qwen3-ASR-0.6B-hf");
-        let quantized = root.join("Qwen3-ASR-0.6B-4bit");
-        fs::create_dir_all(&quantized).unwrap();
-        fs::write(quantized.join("config.json"), b"{}").unwrap();
-        fs::write(quantized.join("model.safetensors"), b"weights").unwrap();
         let (path, name) = located_omni_model("qwen3-asr-0.6b-q4", &search).unwrap();
-        assert_eq!(path, quantized);
+        assert_eq!(path, folder);
         assert_eq!(name, "Qwen3-ASR-0.6B-4bit");
         assert_eq!(fs::read(&loose).unwrap(), b"leave-me");
         let _ = fs::remove_dir_all(&root);
@@ -1507,9 +1500,9 @@ mod tests {
         let sup = OmniSupervisor::new();
         let err = sup
             .start(OmniStart {
-                model_id: "qwen3-asr-0.6b".into(),
+                model_id: "qwen3-asr-0.6b-q4".into(),
                 model_dir: PathBuf::from("/tmp/does-not-matter"),
-                model_name: "Qwen3-ASR-0.6B-hf".into(),
+                model_name: "Qwen3-ASR-0.6B-4bit".into(),
                 binary: Some(PathBuf::from("/no/such/smartvoice-sglang-omni")),
                 warmup: false,
             })
@@ -1531,7 +1524,7 @@ mod tests {
         let script = root.join("qwen3_asr_server");
         fs::write(
             &script,
-            "#!/bin/sh\nprintf '%s\\n' '{\"event\":\"ready\",\"host\":\"127.0.0.1\",\"port\":9,\"model_name\":\"Qwen3-ASR-0.6B-hf\",\"server_pid\":1,\"startup_s\":0.01}'\nwhile IFS= read -r line; do\n  printf '%s\\n' '{\"event\":\"stopped\"}'\n  exit 0\ndone\n",
+            "#!/bin/sh\nprintf '%s\\n' '{\"event\":\"ready\",\"host\":\"127.0.0.1\",\"port\":9,\"model_name\":\"Qwen3-ASR-0.6B-4bit\",\"server_pid\":1,\"startup_s\":0.01}'\nwhile IFS= read -r line; do\n  printf '%s\\n' '{\"event\":\"stopped\"}'\n  exit 0\ndone\n",
         )
         .unwrap();
         #[cfg(unix)]
@@ -1541,17 +1534,17 @@ mod tests {
             perms.set_mode(0o755);
             fs::set_permissions(&script, perms).unwrap();
         }
-        let marker = root.join("Qwen3-ASR-0.6B-hf");
+        let marker = root.join("Qwen3-ASR-0.6B-4bit");
         fs::create_dir_all(&marker).unwrap();
         fs::write(marker.join("config.json"), b"{}\n").unwrap();
         let before = fs::read(marker.join("config.json")).unwrap();
         let mut crashes = Vec::new();
         let mut clock = RealClock::new();
         let outcome = run_supervised(
-            || spawn_process(&script, &supervised_args(&marker, "Qwen3-ASR-0.6B-hf")),
+            || spawn_process(&script, &supervised_args(&marker, "Qwen3-ASR-0.6B-4bit")),
             |endpoint, model| {
                 assert_eq!(endpoint, "http://127.0.0.1:9/v1");
-                assert_eq!(model, "Qwen3-ASR-0.6B-hf");
+                assert_eq!(model, "Qwen3-ASR-0.6B-4bit");
                 HealthAnswer::Ready
             },
             |_e, _m| Ok(()),
@@ -1586,7 +1579,7 @@ mod tests {
             &RunOutcome {
                 phase: OmniPhase::Ready,
                 endpoint: "http://127.0.0.1:9/v1".into(),
-                model_name: "Qwen3-ASR-0.6B-hf".into(),
+                model_name: "Qwen3-ASR-0.6B-4bit".into(),
                 message_zh: "就绪".into(),
                 detail: String::new(),
                 restarts: 0,
@@ -1608,7 +1601,7 @@ mod tests {
                     Vec::new()
                 } else {
                     vec![
-                        r#"{"event":"ready","host":"127.0.0.1","port":9,"model_name":"Qwen3-ASR-0.6B-hf"}"#,
+                        r#"{"event":"ready","host":"127.0.0.1","port":9,"model_name":"Qwen3-ASR-0.6B-4bit"}"#,
                     ]
                 };
                 Ok(Box::new(ScriptIo::new(lines, exit_before_ready)) as Box<dyn OmniIo>)
@@ -1661,7 +1654,7 @@ mod tests {
                     Vec::new()
                 } else {
                     vec![
-                        r#"{"event":"ready","host":"127.0.0.1","port":9,"model_name":"Qwen3-ASR-0.6B-hf"}"#,
+                        r#"{"event":"ready","host":"127.0.0.1","port":9,"model_name":"Qwen3-ASR-0.6B-4bit"}"#,
                     ]
                 };
                 Ok(Box::new(ScriptIo::new(lines, true)) as Box<dyn OmniIo>)

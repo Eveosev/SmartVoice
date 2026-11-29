@@ -1246,6 +1246,12 @@ async fn verify_model(app: AppHandle, id: String) -> Result<smartvoice_asr::Mode
 
 #[tauri::command(rename_all = "snake_case")]
 async fn download_model(app: AppHandle, id: String) -> Result<(), String> {
+    // Only manifest entries can supply a page; do not pass repository HTML to the file downloader.
+    if let Some(page) = smartvoice_asr::find_model(&id).and_then(|spec| spec.download_page) {
+        return tauri::async_runtime::spawn_blocking(move || open_model_download_page(&page))
+            .await
+            .map_err(|err| err.to_string())?;
+    }
     let engine = Arc::clone(&app.state::<AppState>().engine);
     tauri::async_runtime::spawn_blocking(move || {
         let engine = lock_for(&engine, "download_model")?;
@@ -1262,6 +1268,44 @@ async fn download_model(app: AppHandle, id: String) -> Result<(), String> {
     })
     .await
     .map_err(|err| err.to_string())?
+}
+
+#[tauri::command]
+async fn open_model_reference(id: String, quality: bool) -> Result<(), String> {
+    let entry = smartvoice_core::model_index().get(&id).ok_or("未知模型")?;
+    let page = if quality { &entry.quality_source } else { &entry.model_url };
+    tauri::async_runtime::spawn_blocking(move || open_model_download_page(page))
+        .await
+        .map_err(|err| err.to_string())?
+}
+
+fn open_model_download_page(page: &str) -> Result<(), String> {
+    if !page.starts_with("https://arxiv.org/")
+        && !page.starts_with("https://github.com/")
+        && !page.starts_with("https://huggingface.co/")
+        && !page.starts_with("https://ollama.com/library/")
+    {
+        return Err("模型下载页面地址无效".into());
+    }
+    #[cfg(target_os = "macos")]
+    let mut command = std::process::Command::new("open");
+    #[cfg(target_os = "linux")]
+    let mut command = std::process::Command::new("xdg-open");
+    #[cfg(target_os = "windows")]
+    let mut command = {
+        let mut command = std::process::Command::new("rundll32.exe");
+        command.arg("url.dll,FileProtocolHandler");
+        command
+    };
+    let status = command
+        .arg(page)
+        .status()
+        .map_err(|err| format!("无法打开模型下载页面：{err}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("无法打开模型下载页面：{status}"))
+    }
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1948,6 +1992,7 @@ pub fn run() {
             delete_model,
             verify_model,
             download_model,
+            open_model_reference,
             pause_download,
             partial_downloads,
             clear_partial_downloads,

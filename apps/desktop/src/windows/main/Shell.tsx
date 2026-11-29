@@ -7,6 +7,7 @@ import { ToastProvider } from "../../ui/Toast";
 import { Advanced } from "./pages/settings/Advanced";
 import { General } from "./pages/settings/General";
 import { Hotkey } from "./pages/settings/Hotkey";
+import { ModelSelection } from "./pages/settings/ModelSelection";
 import { ModelBackend } from "./pages/settings/ModelBackend";
 import { Dictionary } from "./pages/Dictionary";
 import { History } from "./pages/History";
@@ -21,7 +22,7 @@ const MAIN: { id: PageId; label: string; icon: typeof IconHome }[] = [
 
 const SETTINGS: { id: PageId; label: string; icon: typeof IconHome }[] = [
   { id: "general", label: "通用", icon: IconSliders },
-  { id: "model", label: "模型与后端", icon: IconCpu },
+  { id: "model", label: "模型选择", icon: IconCpu },
   { id: "hotkey", label: "热键", icon: IconKey },
   { id: "adv", label: "高级 / 实验", icon: IconFlask },
 ];
@@ -123,13 +124,13 @@ function Frame() {
           ))}
           <div className="nav-section">设置</div>
           {SETTINGS.map((item) => (
-            <NavButton key={item.id} {...item} current={app.page} onSelect={app.navigate} />
+            <NavButton key={item.id} {...item} current={app.page === "backend" ? "model" : app.page} onSelect={app.navigate} />
           ))}
         </nav>
         <StatusFoot />
       </aside>
-      <main className={app.page === "model" ? "shell-main is-flush" : "shell-main"} data-page={app.page}>
-        {app.page !== "model" && app.asrStatus?.state === "awaiting_fallback_confirm" ? (
+      <main className={app.page === "backend" ? "shell-main is-flush" : "shell-main"} data-page={app.page}>
+        {app.page !== "backend" && app.asrStatus?.state === "awaiting_fallback_confirm" ? (
           <FallbackCard
             showSettings
             busy={app.busy}
@@ -141,7 +142,8 @@ function Frame() {
         {app.page === "history" ? <History /> : null}
         {app.page === "dict" ? <Dictionary /> : null}
         {app.page === "general" ? <General /> : null}
-        {app.page === "model" ? <ModelBackend /> : null}
+        {app.page === "model" ? <ModelSelection /> : null}
+        {app.page === "backend" ? <ModelBackend /> : null}
         {app.page === "hotkey" ? <Hotkey /> : null}
         {app.page === "adv" ? <Advanced /> : null}
       </main>

@@ -156,7 +156,19 @@ export type EndpointView = StoredEndpoint & {
   last_check_text: string | null;
 };
 
+export type ModelIndexEntry = {
+  display_name: string;
+  upstream_languages: string;
+  quality_evidence: string;
+  quality_source: string;
+  model_url: string;
+  size_mb: number;
+  size_basis: string;
+};
+
 export type CatalogModel = {
+  info: ModelIndexEntry | null;
+  acquisition: "download" | "publisher" | "unavailable";
   id: string;
   service: ServiceId | string;
   display_name: string;
@@ -464,6 +476,7 @@ export const api = {
   hostInfo: () => invoke<unknown>("host_info").then(normalizeHost).catch(() => null),
   modelCatalog: () => invoke<unknown>("model_catalog").then(normalizeCatalog).catch(() => []),
   omniStatus: () => invoke<unknown>("omni_status").then(normalizeOmni).catch(() => STOPPED_OMNI),
+  openModelReference: (id: string, quality: boolean) => invoke<void>("open_model_reference", { id, quality }),
   startModel: (id: string) => invoke<void>("start_model", { id }),
   stopModel: (id: string) => invoke<void>("stop_model", { id }),
   reloadModel: (id: string) => invoke<void>("reload_model", { id }),
@@ -538,6 +551,8 @@ export function normalizeCatalog(raw: unknown): CatalogModel[] {
         id: row.id,
         service: row.service === "llm" || row.service === "tts" ? row.service : "asr",
         display_name: asText(row.display_name, row.id),
+        info: row.info ?? null,
+        acquisition: row.acquisition ?? "unavailable",
         variant: asText(row.variant),
         size_bytes: asNum(row.size_bytes),
         min_mem_gb: asNum(row.min_mem_gb),

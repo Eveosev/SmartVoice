@@ -4,6 +4,19 @@
 
 schema_version = 1
 
+# Superseded catalog folders stay on disk and are omitted from model discovery.
+retired_dirs = [
+  "Qwen2.5-3B",
+  "Qwen3-ASR-0.6B",
+  "Qwen3-ASR-0.6B-hf",
+  "Qwen3-ASR-1.7B",
+  "Qwen3-ASR-1.7B-hf",
+  "Qwen3-0.6B",
+  "Qwen3-1.7B",
+  "Qwen3-4B",
+  "Qwen3-8B",
+]
+
 [[models]]
 id = "whisper-tiny"
 family = "whisper.cpp"
@@ -75,7 +88,7 @@ size_bytes = 1624252416
 display_name = "whisper.cpp large-v3-turbo"
 variant = "均衡版"
 min_mem_gb = 6
-lang_label = "99 语种"
+lang_label = "100 个语言标记，含普通话、粤语"
 capabilities = ["离线兜底", "标点", "不依赖服务进程"]
 fallback = true
 notes = "Optional upgrade on Apple Silicon / GPU. Local fallback when a remote ASR endpoint is down."
@@ -113,26 +126,6 @@ lang_label = "普通话等多语种"
 capabilities = ["流式识别", "离线识别"]
 
 [[models]]
-id = "qwen2.5-3b"
-dir = "Qwen2.5-3B"
-family = "text-llm"
-role = "polish"
-service = "llm"
-engine = "ollama"
-tier = "cpu-gpu"
-format = "gguf"
-source = "https://huggingface.co/Qwen"
-sha1 = ""
-size_bytes = 2147483648
-display_name = "Qwen2.5-3B"
-variant = "均衡版"
-min_mem_gb = 6
-context_tokens = 32768
-lang_label = "32K 上下文"
-capabilities = ["润色", "标点修复", "词典改写"]
-notes = "Default small text model for polish/translate/ask (M2)."
-
-[[models]]
 id = "minicpm-o-4.5"
 dir = "MiniCPM-o-4.5"
 family = "omni"
@@ -147,24 +140,6 @@ Talk to a local server via OpenAI-compatible API.
 """
 
 [[models]]
-id = "qwen3-asr-0.6b"
-family = "sglang-omni"
-role = "asr"
-service = "asr"
-engine = "sglang-omni"
-format = "mlx"
-size_bytes = 1288490188
-display_name = "Qwen3-ASR-0.6B"
-variant = "极速版"
-min_mem_gb = 4
-lang_label = "中/英/粤 + 30 语种"
-capabilities = ["流式识别", "热词偏置", "标点", "时间戳"]
-dir = "Qwen3-ASR-0.6B-hf"
-layout = "directory"
-sglang_omni_direct = true
-notes = "Directory name matches the Hugging Face repo. That folder is the sglang-omni --model path and can be used as-is (confirmed on device). Weights are not in this repo."
-
-[[models]]
 id = "qwen3-asr-0.6b-q4"
 family = "sglang-omni"
 role = "asr"
@@ -173,28 +148,14 @@ engine = "sglang-omni"
 display_name = "Qwen3-ASR-0.6B"
 variant = "4-bit 量化"
 min_mem_gb = 4
-lang_label = "中/英/粤 + 30 语种"
 capabilities = ["标点"]
 dir = "Qwen3-ASR-0.6B-4bit"
 layout = "directory"
-notes = "MLX community 4-bit weights in the original model directory."
-
-[[models]]
-id = "qwen3-asr-1.7b"
-family = "sglang-omni"
-role = "asr"
-service = "asr"
-engine = "sglang-omni"
-format = "mlx"
-size_bytes = 3650722201
-display_name = "Qwen3-ASR-1.7B"
-variant = "高精度版"
-min_mem_gb = 8
-lang_label = "中/英/粤 + 30 语种"
-capabilities = ["长音频", "热词偏置", "标点", "噪声鲁棒"]
-dir = "Qwen3-ASR-1.7B"
-layout = "directory"
-notes = "Higher quality Qwen3-ASR. Folder name matches the upstream repo. Sidecar runtime is a later milestone."
+format = "mlx-4bit"
+size_bytes = 712781279
+lang_label = "30 种语言，含普通话、粤语、英语"
+download_page = "https://huggingface.co/mlx-community/Qwen3-ASR-0.6B-4bit/tree/main"
+notes = "Import the complete MLX 4-bit repository and use a compatible local sglang-omni runtime."
 
 [[models]]
 id = "qwen3-asr-1.7b-q4"
@@ -202,85 +163,90 @@ family = "sglang-omni"
 role = "asr"
 service = "asr"
 engine = "sglang-omni"
-format = "mlx"
-size_bytes = 1181116006
 display_name = "Qwen3-ASR-1.7B"
 variant = "4-bit 量化"
 min_mem_gb = 6
-lang_label = "中/英/粤 + 30 语种"
 capabilities = ["长音频", "热词偏置"]
 dir = "Qwen3-ASR-1.7B-4bit"
 layout = "directory"
-notes = "Quantized Qwen3-ASR. No download URL in this repo yet."
+format = "mlx-4bit"
+size_bytes = 1610000000
+lang_label = "30 种语言，含普通话、粤语、英语"
+download_page = "https://huggingface.co/mlx-community/Qwen3-ASR-1.7B-4bit/tree/main"
+notes = "Import the complete MLX 4-bit repository and use a compatible local sglang-omni runtime."
 
 [[models]]
-id = "qwen3-1.7b"
-dir = "Qwen3-1.7B"
+id = "qwen3:1.7b-q4_K_M"
+dir = "Qwen3-1.7B-Q4_K_M"
 family = "text-llm"
 role = "polish"
 service = "llm"
-engine = "sglang-omni"
-format = "mlx"
-size_bytes = 1181116006
+engine = "ollama"
+format = "gguf-q4_k_m"
+size_bytes = 1400000000
 display_name = "Qwen3-1.7B"
-variant = "极速版"
+variant = "Q4_K_M"
 min_mem_gb = 6
 context_tokens = 32768
 lang_label = "32K 上下文"
 capabilities = ["润色", "标点修复", "词典改写"]
 fallback = true
-notes = "Small local polish model. Runtime packaging is deferred."
+notes = "Use this exact quantized tag with the local Ollama service."
+download_page = "https://ollama.com/library/qwen3:1.7b-q4_K_M"
 
 [[models]]
-id = "qwen3-4b"
-dir = "Qwen3-4B"
+id = "qwen3:4b-q4_K_M"
+dir = "Qwen3-4B-Q4_K_M"
 family = "text-llm"
 role = "polish"
 service = "llm"
-engine = "sglang-omni"
-format = "mlx"
-size_bytes = 2576980377
+engine = "ollama"
+format = "gguf-q4_k_m"
+size_bytes = 2600000000
 display_name = "Qwen3-4B"
-variant = "均衡版"
+variant = "Q4_K_M"
 min_mem_gb = 8
 context_tokens = 32768
 lang_label = "32K 上下文"
 capabilities = ["润色", "改写语气", "翻译", "指令模式"]
-notes = "Balanced local polish model."
+notes = "Use this exact quantized tag with the local Ollama service."
+download_page = "https://ollama.com/library/qwen3:4b-q4_K_M"
 
 [[models]]
-id = "qwen3-8b"
-dir = "Qwen3-8B"
+id = "qwen3:8b-q4_K_M"
+dir = "Qwen3-8B-Q4_K_M"
 family = "text-llm"
 role = "polish"
 service = "llm"
-engine = "sglang-omni"
-format = "mlx"
-size_bytes = 5046586572
+engine = "ollama"
+format = "gguf-q4_k_m"
+size_bytes = 5200000000
 display_name = "Qwen3-8B"
-variant = "高精度版"
+variant = "Q4_K_M"
 min_mem_gb = 16
 context_tokens = 32768
 lang_label = "32K 上下文"
 capabilities = ["润色", "长文改写", "翻译"]
-notes = "Larger local polish model."
+notes = "Use this exact quantized tag with the local Ollama service."
+download_page = "https://ollama.com/library/qwen3:8b-q4_K_M"
 
 [[models]]
-id = "qwen3-0.6b"
-dir = "Qwen3-0.6B"
+id = "qwen3:0.6b-q4_K_M"
+dir = "Qwen3-0.6B-Q4_K_M"
 family = "text-llm"
 role = "polish"
 service = "llm"
-engine = "sglang-omni"
-format = "mlx"
-size_bytes = 536870912
+engine = "ollama"
+format = "gguf-q4_k_m"
+size_bytes = 523000000
 display_name = "Qwen3-0.6B"
-variant = "极速版"
+variant = "Q4_K_M"
 min_mem_gb = 4
 context_tokens = 32768
 lang_label = "32K 上下文"
 capabilities = ["标点修复", "轻量润色"]
-notes = "Smallest local polish model."
+notes = "Use this exact quantized tag with the local Ollama service."
+download_page = "https://ollama.com/library/qwen3:0.6b-q4_K_M"
 
 [[models]]
 id = "cosyvoice2-0.5b"

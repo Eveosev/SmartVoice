@@ -16,6 +16,7 @@ mod stream;
 
 pub use assist::{AssistMode, AssistRequest, AssistResponse, AssistTurn};
 pub use catalog::{
+    model_index,
     build_catalog, catalog_query_offline, CatalogModel, CatalogQuery, DownloadSnap, EndpointProbe,
     EndpointView, VerifyTarget,
 };
@@ -995,6 +996,7 @@ impl Engine {
     }
 
     pub fn save_settings(&mut self, mut settings: AppSettings) -> Result<(), CoreError> {
+        settings.migrate_catalog_models();
         self.absorb_secret(&mut settings.asr_api_key, ASR_KEY_ACCOUNT)?;
         self.absorb_secret(&mut settings.llm_api_key, LLM_KEY_ACCOUNT)?;
         settings.asr_has_key = self.load_secret(ASR_KEY_ACCOUNT).is_some();
@@ -3306,7 +3308,7 @@ mod tests {
         assert_eq!(asr.kind, BackendKind::WhisperInproc);
         assert_eq!(asr.model.as_deref(), Some("whisper-base"));
         assert_eq!(llm.kind, BackendKind::Ollama);
-        assert_eq!(llm.model.as_deref(), Some("qwen2.5:3b"));
+        assert_eq!(llm.model.as_deref(), Some("qwen3:1.7b-q4_K_M"));
         assert_eq!(llm.state, smartvoice_backend::BackendState::Unconfigured);
         assert!(llm.error.is_none());
         assert!(!engine.settings.llm_enabled);
@@ -3340,6 +3342,24 @@ mod tests {
                     .join("ggml-base.bin")
             );
             assert_eq!(st.source, smartvoice_asr::ModelSource::Missing);
+        }
+    }
+
+    #[test]
+    fn every_catalog_release_has_indexed_details() {
+        let engine = Engine::open_with_paths(unique_paths(), None).unwrap();
+        for model in engine.model_catalog().into_iter().filter(|row| !row.custom) {
+            let info = model.info.expect("catalog release missing from models/index.csv");
+            assert_eq!(info.model_id, model.id);
+            assert!(info.size_mb > 0.0 && !info.size_basis.is_empty());
+            assert!(!info.upstream_languages.is_empty() && !info.model_url.is_empty());
+            if model.service == "asr" {
+                assert!(!info.quality_evidence.is_empty() && !info.quality_source.is_empty());
+            }
+            if model.engine == "sglang-omni" {
+                assert_eq!(model.acquisition, "publisher");
+                assert!(info.display_name.contains("4-bit"));
+            }
         }
     }
 
@@ -3406,7 +3426,7 @@ mod tests {
             .any(|row| row.service == "tts" && row.planned));
         let info = engine.host_info();
         assert!(!info.chip.is_empty());
-        let missing = engine.start_model("qwen3-asr-0.6b").unwrap_err();
+        let missing = engine.start_model("qwen3-asr-0.6b-q4").unwrap_err();
         assert!(missing.to_string().contains("没找到模型目录"), "{missing}");
         assert!(missing.to_string().contains("不会移动"));
     }
@@ -3415,7 +3435,7 @@ mod tests {
     fn incomplete_omni_model_keeps_scripted_dictation_on_whisper() {
         let paths = unique_paths();
         std::fs::create_dir_all(&paths.models_dir).unwrap();
-        let folder = paths.models_dir.join("Qwen3-ASR-0.6B-hf");
+        let folder = paths.models_dir.join("Qwen3-ASR-0.6B-4bit");
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("config.json"), b"{}\n").unwrap();
         let loose = paths.models_dir.join("loose.bin");
@@ -3425,7 +3445,7 @@ mod tests {
         settings.models_dir = Some(engine.paths.models_dir.display().to_string());
         settings.asr_warmup = false;
         engine.save_settings(settings).unwrap();
-        let err = engine.start_model("qwen3-asr-0.6b").unwrap_err();
+        let err = engine.start_model("qwen3-asr-0.6b-q4").unwrap_err();
         assert!(err.to_string().contains("没找到模型目录"), "{err}");
         assert_eq!(std::fs::read(&loose).unwrap(), b"stay");
         assert!(folder.join("config.json").is_file());
@@ -3456,9 +3476,9 @@ mod tests {
         engine
             .backends
             .start_omni(smartvoice_backend::OmniStart {
-                model_id: "qwen3-asr-0.6b".into(),
+                model_id: "qwen3-asr-0.6b-q4".into(),
                 model_dir: root,
-                model_name: "Qwen3-ASR-0.6B-hf".into(),
+                model_name: "Qwen3-ASR-0.6B-4bit".into(),
                 binary: Some(script),
                 warmup: false,
             })
@@ -3485,7 +3505,7 @@ mod tests {
         engine.arm_session();
         let mut on = engine.settings.clone();
         on.local_omni_enabled = true;
-        on.local_omni_model = "qwen3-asr-0.6b".into();
+        on.local_omni_model = "qwen3-asr-0.6b-q4".into();
         on.asr_backend = "mlx_sidecar".into();
         engine.save_settings(on).unwrap();
         assert_eq!(engine.backends.omni_snapshot().phase, OmniPhase::Stopped);
@@ -3517,9 +3537,9 @@ mod tests {
         engine
             .backends
             .start_omni(smartvoice_backend::OmniStart {
-                model_id: "qwen3-asr-0.6b".into(),
+                model_id: "qwen3-asr-0.6b-q4".into(),
                 model_dir: root,
-                model_name: "Qwen3-ASR-0.6B-hf".into(),
+                model_name: "Qwen3-ASR-0.6B-4bit".into(),
                 binary: Some(script),
                 warmup: false,
             })

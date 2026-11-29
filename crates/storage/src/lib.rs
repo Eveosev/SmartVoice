@@ -17,7 +17,7 @@ fn default_llm_base_url() -> String {
 }
 
 fn default_llm_model() -> String {
-    "qwen2.5:3b".into()
+    "qwen3:1.7b-q4_K_M".into()
 }
 
 fn default_asr_backend() -> String {
@@ -89,7 +89,7 @@ fn default_polish_mode() -> String {
 }
 
 fn default_local_omni_model() -> String {
-    "qwen3-asr-0.6b".into()
+    "qwen3-asr-0.6b-q4".into()
 }
 
 fn default_recording_sound() -> String {
@@ -346,10 +346,30 @@ impl Default for AppSettings {
 
 impl AppSettings {
     pub fn load(path: &Path) -> Self {
-        fs::read_to_string(path)
+        let mut settings: Self = fs::read_to_string(path)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        settings.migrate_catalog_models();
+        settings
+    }
+
+    /// Upgrade only product-owned model selections. Remote endpoint model names are opaque.
+    pub fn migrate_catalog_models(&mut self) {
+        for id in [&mut self.local_omni_model, &mut self.model_id] {
+            if matches!(id.as_str(), "qwen3-asr-0.6b" | "qwen3-asr-1.7b") {
+                id.push_str("-q4");
+            }
+        }
+        if self.llm_backend == "ollama" {
+            self.llm_model = match self.llm_model.as_str() {
+                "qwen2.5:3b" | "qwen2.5-3b" | "qwen3-1.7b" | "qwen3:1.7b" => default_llm_model(),
+                "qwen3-0.6b" | "qwen3:0.6b" => "qwen3:0.6b-q4_K_M".into(),
+                "qwen3-4b" | "qwen3:4b" => "qwen3:4b-q4_K_M".into(),
+                "qwen3-8b" | "qwen3:8b" => "qwen3:8b-q4_K_M".into(),
+                _ => return,
+            };
+        }
     }
 
     pub fn save(&self, path: &Path) -> Result<(), StorageError> {
@@ -615,6 +635,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn retired_local_models_migrate_without_rewriting_remote_names() {
+        let mut settings = AppSettings {
+            local_omni_model: "qwen3-asr-1.7b".into(),
+            model_id: "qwen3-asr-0.6b".into(),
+            llm_model: "qwen2.5:3b".into(),
+            ..AppSettings::default()
+        };
+        settings.migrate_catalog_models();
+        assert_eq!(settings.local_omni_model, "qwen3-asr-1.7b-q4");
+        assert_eq!(settings.model_id, "qwen3-asr-0.6b-q4");
+        assert_eq!(settings.llm_model, "qwen3:1.7b-q4_K_M");
+        for size in ["0.6b", "1.7b", "4b", "8b"] {
+            settings.llm_model = format!("qwen3:{size}");
+            settings.migrate_catalog_models();
+            assert_eq!(settings.llm_model, format!("qwen3:{size}-q4_K_M"));
+        }
+        settings.llm_backend = "lan_server".into();
+        settings.llm_model = "qwen2.5:3b".into();
+        settings.migrate_catalog_models();
+        assert_eq!(settings.llm_model, "qwen2.5:3b");
+    }
+
+    #[test]
     fn migrate_sets_version() {
         let db = Database::open_in_memory().unwrap();
         assert_eq!(db.schema_version(), SCHEMA_VERSION);
@@ -682,7 +725,7 @@ mod tests {
         let loaded = AppSettings::load(&path);
         assert!(!loaded.llm_enabled);
         assert_eq!(loaded.llm_base_url, "http://127.0.0.1:11434/v1");
-        assert_eq!(loaded.llm_model, "qwen2.5:3b");
+        assert_eq!(loaded.llm_model, "qwen3:1.7b-q4_K_M");
         assert!(!loaded.llm_enabled);
         assert_eq!(loaded.asr_backend, "whisper_inproc");
         assert_eq!(loaded.fallback_policy, "ask");
@@ -716,7 +759,7 @@ mod tests {
         assert_eq!(loaded.polish_mode, "end_only");
         assert!(loaded.model_devices.is_empty());
         assert!(!loaded.local_omni_enabled);
-        assert_eq!(loaded.local_omni_model, "qwen3-asr-0.6b");
+        assert_eq!(loaded.local_omni_model, "qwen3-asr-0.6b-q4");
         let _ = std::fs::remove_file(&path);
     }
 

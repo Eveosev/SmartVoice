@@ -7,6 +7,7 @@ import { Chip } from "../../../ui/Chip";
 import { Kbd } from "../../../ui/Kbd";
 import { StatCard } from "../../../ui/StatCard";
 import { EmptyState } from "../../../ui/EmptyState";
+import { HomeDictationModel } from "./settings/CurrentDictationModel";
 import { useApp } from "../state";
 
 export function Home() {
@@ -48,6 +49,7 @@ export function Home() {
         </Button>
         {app.lastText ? <span className="muted">{displayText(app.lastText, "")}</span> : null}
       </div>
+      <HomeDictationModel />
       <div className="stat-grid">
         <StatCard label="今日听写" value={duration.value} unit={duration.unit} />
         <StatCard label="今日字数" value={formatCount(stats.chars)} unit="字" />

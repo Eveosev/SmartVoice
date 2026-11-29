@@ -45,8 +45,35 @@ pub(crate) struct EndpointHealth {
     pub text: String,
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ModelIndexEntry {
+    pub model_id: String,
+    pub display_name: String,
+    pub upstream_languages: String,
+    pub quality_evidence: String,
+    pub quality_source: String,
+    pub model_url: String,
+    pub size_mb: f64,
+    pub size_basis: String,
+}
+
+pub fn model_index() -> &'static BTreeMap<String, ModelIndexEntry> {
+    static INDEX: std::sync::OnceLock<BTreeMap<String, ModelIndexEntry>> = std::sync::OnceLock::new();
+    INDEX.get_or_init(|| {
+        csv::Reader::from_reader(include_bytes!("../../../models/index.csv").as_slice())
+            .deserialize::<ModelIndexEntry>()
+            .map(|row| {
+                let entry = row.expect("invalid bundled models/index.csv");
+                (entry.model_id.clone(), entry)
+            })
+            .collect()
+    })
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct CatalogModel {
+    pub info: Option<&'static ModelIndexEntry>,
+    pub acquisition: &'static str,
     pub id: String,
     pub service: String,
     pub display_name: String,
@@ -974,11 +1001,19 @@ fn catalog_row(spec: ModelSpec, service: String, query: &CatalogQuery) -> Catalo
     let is_default = if omni_asr {
         query.omni_enabled && query.omni_model == spec.id
     } else {
-        (service == "asr" && query.asr_model == spec.id)
+        (service == "asr" && !query.omni_enabled && query.asr_local && query.asr_model == spec.id)
             || (service == "llm" && query.llm_model == spec.id)
     };
     let is_fallback = service == "asr" && query.fallback_model == spec.id;
     CatalogModel {
+        info: model_index().get(&spec.id),
+        acquisition: if spec.download_page.is_some() {
+            "publisher"
+        } else if spec.url.as_deref().is_some_and(|url| !url.is_empty()) {
+            "download"
+        } else {
+            "unavailable"
+        },
         running,
         is_default,
         is_fallback,
@@ -1017,6 +1052,8 @@ fn custom_rows(query: &CatalogQuery) -> Vec<CatalogModel> {
                 CustomKind::HuggingFace => "Hugging Face",
             };
             CatalogModel {
+                info: None,
+                acquisition: "unavailable",
                 id: format!("local:{}", item.folder_name),
                 service: "asr".into(),
                 display_name: item.folder_name.clone(),

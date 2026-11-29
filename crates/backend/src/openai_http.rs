@@ -26,7 +26,7 @@ impl Default for ClientConfig {
     fn default() -> Self {
         Self {
             endpoint: "http://127.0.0.1:11434/v1".into(),
-            model: "qwen2.5:3b".into(),
+            model: "qwen3:1.7b-q4_K_M".into(),
             api_key: None,
             timeout: Duration::from_secs(3),
             temperature: 0.2,

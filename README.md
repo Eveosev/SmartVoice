@@ -58,6 +58,19 @@ SMARTVOICE_WHISPER_MODEL=$HOME/.cache/smartvoice/models/whisper-tiny/ggml-tiny.b
 
 按住全局热键说话。Linux 需 `input` 组（`scripts/setup-linux-input.sh`）。macOS 需在「系统设置 → 隐私与安全性」里打开 **辅助功能** 和 **输入监控**（热键只认 keycode，不走 TSM）。没有热键权限时用主窗口按钮。松开后转写并尝试粘贴到当前输入框。
 
+## macOS 测试版
+
+在 [GitHub Releases](https://github.com/Eveosev/SmartVoice/releases) 下载与芯片架构对应的 DMG。打开后把 SmartVoice 拖入 Applications，从「应用程序」启动。在「模型选择」里下载听写模型，完成后点「使用」。普通话和粤语可先试 SenseVoice-Small。跨应用按键需要输入监控，自动粘贴需要辅助功能，录音需要麦克风权限。
+
+本机构建 Apple Silicon 内测包时，在仓库根目录执行以下命令。版本号示例与测试标签对应。
+
+```sh
+npm ci
+SMARTVOICE_VERSION=0.1.0-beta.1 npm run package:dmg
+```
+
+产物和 SHA-256 校验文件位于 `target/release/bundle/dmg/`。打包器也可接受已构建的 `.app` 路径及输出目录。
+
 ## 文档 / Docs
 
 - [架构总览](docs/architecture.md)

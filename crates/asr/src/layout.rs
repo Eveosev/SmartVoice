@@ -165,7 +165,13 @@ pub fn remove_installed(path: &Path) -> Result<(), String> {
 }
 
 fn known_dir_names() -> BTreeSet<String> {
-    load_manifest().models.iter().map(model_dir_name).collect()
+    let manifest = load_manifest();
+    manifest
+        .models
+        .iter()
+        .map(model_dir_name)
+        .chain(manifest.retired_dirs)
+        .collect()
 }
 
 fn custom_in_root(root: &Path, known: &BTreeSet<String>) -> Vec<CustomModel> {
@@ -351,7 +357,7 @@ mod tests {
     }
 
     fn qwen_small() -> ModelSpec {
-        find_model("qwen3-asr-0.6b").unwrap()
+        find_model("qwen3-asr-0.6b-q4").unwrap()
     }
 
     #[test]
@@ -396,7 +402,7 @@ mod tests {
     #[test]
     fn named_hf_dir_is_usable_without_renaming_or_model_json() {
         let root = scratch();
-        let folder = root.join("Qwen3-ASR-0.6B-hf");
+        let folder = root.join("Qwen3-ASR-0.6B-4bit");
         fs::create_dir_all(folder.join(".git").join("objects")).unwrap();
         fs::write(folder.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
         fs::write(
@@ -413,8 +419,8 @@ mod tests {
         assert!(!folder.join(MODEL_META_FILE).exists());
         let hit = find_in_root(&qwen_small(), &root).unwrap();
         assert_eq!(hit.path, folder);
-        assert_eq!(hit.folder_name, "Qwen3-ASR-0.6B-hf");
-        assert!(hit.sglang_omni_direct);
+        assert_eq!(hit.folder_name, "Qwen3-ASR-0.6B-4bit");
+        assert!(!hit.sglang_omni_direct);
         assert_eq!(
             hit.bytes,
             "safetensors-bytes".len() as u64
@@ -422,7 +428,7 @@ mod tests {
         );
         assert!(hit.bytes < 4000, "git objects must not count");
         assert!(!root.join(".smartvoice-layout.json").exists());
-        assert_eq!(folder.file_name().unwrap(), "Qwen3-ASR-0.6B-hf");
+        assert_eq!(folder.file_name().unwrap(), "Qwen3-ASR-0.6B-4bit");
     }
 
     #[test]

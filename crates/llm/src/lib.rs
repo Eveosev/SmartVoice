@@ -74,7 +74,7 @@ impl Default for OpenAiCompatibleBackend {
     fn default() -> Self {
         Self {
             base_url: "http://127.0.0.1:11434/v1".into(),
-            model: "qwen2.5:3b".into(),
+            model: "qwen3:1.7b-q4_K_M".into(),
             timeout: Duration::from_secs(3),
         }
     }
@@ -305,7 +305,7 @@ impl Default for OllamaBackend {
     fn default() -> Self {
         Self {
             host: "http://127.0.0.1:11434".into(),
-            model: "qwen2.5:3b".into(),
+            model: "qwen3:1.7b-q4_K_M".into(),
         }
     }
 }
@@ -382,7 +382,7 @@ mod tests {
     fn polish_failure_is_an_error() {
         let llm = OpenAiCompatibleBackend {
             base_url: "http://127.0.0.1:1/v1".into(),
-            model: "qwen2.5:3b".into(),
+            model: "qwen3:1.7b-q4_K_M".into(),
             timeout: Duration::from_millis(200),
         };
         let err = llm

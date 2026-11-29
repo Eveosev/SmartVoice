@@ -586,7 +586,7 @@ export function ModelBackend() {
                   const partial: Partial<Settings> = value
                     ? {
                         local_omni_enabled: true,
-                        local_omni_model: settings.local_omni_model || "qwen3-asr-0.6b",
+                        local_omni_model: settings.local_omni_model || "qwen3-asr-0.6b-q4",
                         asr_backend: "mlx_sidecar",
                         asr_enabled: true,
                       }
@@ -686,7 +686,7 @@ export function ModelBackend() {
       </aside>
       <section className="models-main">
         <div className="models-top">
-          <h1>模型与后端</h1>
+          <h1>端点与服务</h1>
           <div className="m-seg svc" role="radiogroup" aria-label="服务">
             {(
               [
@@ -1152,6 +1152,15 @@ function ModelCard({
               <IconDown /> 下载
             </button>
             <span className="m-meta">TTS 尚未接入产品</span>
+          </>
+        ) : model.engine === "ollama" ? (
+          <>
+            <button type="button" className="m-btn" onClick={onDownload}>安装说明</button>
+            {model.running ? (
+              <button type="button" className="m-btn" onClick={onStop}>停止</button>
+            ) : (
+              <button type="button" className="m-btn is-primary" onClick={onStart}>使用此模型</button>
+            )}
           </>
         ) : downloading ? (
           <>
