@@ -1,5 +1,7 @@
 # SmartVoice 架构总览
 
+0.1.0 已交付能力和待实现项见[功能现状](FEATURE_STATUS.md)。
+
 本文是对 `docs/design/` 三份设计文档的工程落地说明。实现以本仓库代码为准；设计文档描述目标行为，不绑定任何专有实现。
 
 ## 定位
@@ -31,7 +33,7 @@ Rust 侧按 crate 拆分，全部在同一进程（后续 sidecar 仅用于常�
 | `smartvoice-asr` | ASR trait：whisper.cpp；流式主路径是 sglang-omni MLX 上的 Qwen3-ASR | M1，流式见下文 |
 | `smartvoice-llm` | OpenAI 兼容 + Ollama；自写 prompt | M2 / M3 |
 | `smartvoice-kb` | 实体卡片、匹配、两阶段检索、自动学习 | M2 |
-| `smartvoice-storage` | SQLCipher、迁移 | M0–M2 |
+| `smartvoice-storage` | 本地 SQLite、迁移；SQLCipher 待接入 | M0–M2 |
 | `smartvoice-inject` | IBus/Fcitx5 / 剪贴板粘贴 / AX / SendInput | M1 / M4 |
 | `smartvoice-context` | 按应用、默认关的上下文 | M4 |
 | `smartvoice-sync` | E2E 同步 stub | M5 |
@@ -50,13 +52,13 @@ Rust 侧按 crate 拆分，全部在同一进程（后续 sidecar 仅用于常�
 2. 松手后：全量再匹配、丢弃失效命中、消歧、Top-N 卡片注入润色 prompt。
 3. 低端设备降级为结束时单阶段检索。
 
-数据用 SQLCipher；学习闭环只写本地 `misrecognitions`。
+本版数据写入本地 SQLite，学习结果写入本地 `misrecognitions`。
 
 ## 数据与隐私
 
 - 库表见 `crates/storage/schema/0001_init.sql`。
 - 上下文、截图、同步、遥测默认关闭。
-- 密码框不采集、不插入。
+- 默认剪贴板写入器尚不能识别密码框；用户应在普通文本框听写。
 - 首次下载模型、检查更新、用户自带云端 API Key 是仅有的可选联网点。
 
 ## 边说边出字

@@ -141,7 +141,7 @@ export function General() {
             </Button>
           </div>
         </SettingsRow>
-        <SettingsRow title="自动粘贴" hint="转写完成后写入当前光标。密码框会自动跳过。">
+        <SettingsRow title="自动粘贴" hint="转写完成后粘贴到光标处。听写前请把光标放在普通文本框中。">
           <Chip tone="accent">已开启</Chip>
         </SettingsRow>
         <SettingsRow
