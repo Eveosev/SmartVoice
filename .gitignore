@@ -62,3 +62,6 @@ __pycache__/
 *.pyc
 .venv/
 venv/
+
+/apps/desktop/src-tauri/resources/punctuation/model.int8.onnx
+/apps/desktop/src-tauri/resources/punctuation/.download-*/

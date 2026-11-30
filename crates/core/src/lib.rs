@@ -11,6 +11,7 @@ mod align;
 mod assist;
 mod catalog;
 mod library;
+mod punctuation;
 mod rolling;
 mod stream;
 
@@ -786,6 +787,7 @@ pub struct Engine {
     pub settings: AppSettings,
     pub paths: Paths,
     kb: KbStore,
+    punctuation_model: Option<punctuation::Model>,
     capture: Arc<Mutex<AudioCapture>>,
     injector: Box<dyn Injector>,
     /// Shared with the hotkey pump and the watchdog. Not guarded by [`EngineLock`].
@@ -835,6 +837,23 @@ impl Drop for Engine {
 }
 
 impl Engine {
+    pub fn load_punctuation_model(&mut self, path: &std::path::Path) -> Result<(), CoreError> {
+        self.punctuation_model = Some(
+            punctuation::Model::load(path).map_err(|err| CoreError::Message(err.to_string()))?,
+        );
+        Ok(())
+    }
+
+    fn punctuate(&mut self, text: String, detected_language: Option<&str>) -> String {
+        if !self.settings.auto_punctuation || text.is_empty() {
+            return text;
+        }
+        let language = detected_language
+            .filter(|s| !s.is_empty() && *s != "auto")
+            .or(self.settings.language.as_deref());
+        punctuation::restore(&text, language, self.punctuation_model.as_mut())
+    }
+
     pub fn open() -> Result<Self, CoreError> {
         let paths = Paths::resolve();
         Self::open_with_paths(paths, None)
@@ -872,6 +891,7 @@ impl Engine {
             settings,
             paths,
             kb,
+            punctuation_model: None,
             capture: Arc::new(Mutex::new(AudioCapture::new())),
             injector: default_injector(),
             control: SessionControl::shared(),
@@ -1826,6 +1846,7 @@ impl Engine {
                 let paste_started = std::time::Instant::now();
                 self.claim_result()?;
                 self.mark_dropped(&dropped_history_ids);
+                let refined = self.punctuate_saved(&transcript, refined);
                 let rec = HistoryRecord {
                     id: job.history_id,
                     mode: "voice_transcript".into(),
@@ -1905,6 +1926,17 @@ impl Engine {
         transcript: smartvoice_asr::Transcript,
     ) -> Result<DictationOutcome, CoreError> {
         let (ctx, _) = self.hotwords_for_turn()?;
+        self.commit_with_context(history_id, model_id, duration_ms, transcript, &ctx)
+    }
+
+    fn commit_with_context(
+        &mut self,
+        history_id: String,
+        model_id: String,
+        duration_ms: u64,
+        transcript: smartvoice_asr::Transcript,
+        ctx: &ContextSnapshot,
+    ) -> Result<DictationOutcome, CoreError> {
         let raw = transcript.text.trim().to_string();
         if stream::is_hallucination_phrase(&raw) {
             return Ok(self.no_speech_outcome(duration_ms));
@@ -1915,13 +1947,14 @@ impl Engine {
                 detected_language: transcript.detected_language.clone(),
                 token_conf: Vec::new(),
             },
-            &ctx,
+            ctx,
         )?;
         let mut text = if raw.is_empty() {
             String::new()
         } else {
             apply_rewrite(&raw, &outcome.rewrite)
         };
+        text = self.punctuate(text, transcript.detected_language.as_deref());
         if self.polish_this_turn() && !text.is_empty() {
             text = self.polish_or_keep(&text, &outcome);
         }
@@ -2033,6 +2066,7 @@ impl Engine {
                         return Ok(self.no_speech_outcome(chunk.duration_ms()));
                     }
                     self.mark_dropped(&dropped_history_ids);
+                    let refined = self.punctuate_saved(&transcript, refined);
                     let rec = HistoryRecord {
                         id: history_id,
                         mode: "voice_transcript".into(),
@@ -2052,62 +2086,7 @@ impl Engine {
                 }
             }
         };
-        let raw = transcript.text.trim().to_string();
-        if stream::is_hallucination_phrase(&raw) {
-            return Ok(self.no_speech_outcome(chunk.duration_ms()));
-        }
-        let outcome = self.kb.retrieve(
-            &smartvoice_kb::Transcript {
-                text: raw.clone(),
-                detected_language: transcript.detected_language.clone(),
-                token_conf: Vec::new(),
-            },
-            &ctx,
-        )?;
-        let mut text = if raw.is_empty() {
-            String::new()
-        } else {
-            apply_rewrite(&raw, &outcome.rewrite)
-        };
-        if self.polish_this_turn() && !text.is_empty() {
-            text = self.polish_or_keep(&text, &outcome);
-        }
-        let password = matches!(self.injector.probe_focus(), Ok(FocusKind::Password));
-        let injected = if text.is_empty() || password {
-            false
-        } else {
-            self.injector.insert_text(&text).is_ok()
-        };
-        let applied: Vec<String> = outcome
-            .log
-            .iter()
-            .filter(|row| row.action == "rewrite" || row.action == "inject")
-            .map(|row| row.card_id.clone())
-            .collect();
-        if !applied.is_empty() {
-            let _ = self.kb.record_applied(&applied);
-        }
-        let rec = HistoryRecord {
-            id: Uuid::new_v4().to_string(),
-            mode: "voice_transcript".into(),
-            transcript: raw,
-            refined_text: text,
-            duration_ms: chunk.duration_ms(),
-            audio_path: None,
-            model: Some(model_id),
-            created_at: now_secs(),
-        };
-        self.kb.db().insert_history(&rec)?;
-        let mut log = outcome.log;
-        for row in &mut log {
-            row.history_id = rec.id.clone();
-        }
-        self.kb.insert_retrieval_log(&log)?;
-        Ok(self.attach_stream_notice(DictationOutcome {
-            record: rec,
-            injected,
-            notice: None,
-        }))
+        self.commit_with_context(history_id, model_id, chunk.duration_ms(), transcript, &ctx)
     }
 
     fn is_recognition_timeout(err: &CoreError) -> bool {
@@ -2381,12 +2360,22 @@ impl Engine {
         outcome
     }
 
+    fn punctuate_saved(&mut self, raw: &str, refined: String) -> String {
+        // A held recording can contain a status message in the refined field.
+        if !raw.is_empty() && raw == refined {
+            self.punctuate(refined, None)
+        } else {
+            refined
+        }
+    }
+
     fn apply_recovered(&mut self, items: &[smartvoice_backend::RecoveredAudio]) {
         for item in items {
+            let refined = self.punctuate(item.transcript.clone(), None);
             let _ = self.kb.db().update_history_body(
                 &item.history_id,
                 &item.transcript,
-                &item.transcript,
+                &refined,
                 &item.model,
             );
         }
@@ -3165,6 +3154,110 @@ mod tests {
         }
     }
 
+    struct RecordingSink(Arc<Mutex<String>>);
+
+    impl Injector for RecordingSink {
+        fn kind(&self) -> smartvoice_inject::InjectBackendKind {
+            smartvoice_inject::InjectBackendKind::ClipboardPaste
+        }
+        fn probe_focus(&self) -> Result<FocusKind, smartvoice_inject::InjectError> {
+            Ok(FocusKind::Editable)
+        }
+        fn insert_text(&self, text: &str) -> Result<(), smartvoice_inject::InjectError> {
+            *self.0.lock().unwrap() = text.to_owned();
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn punctuation_switch_controls_paste_and_history() {
+        let mut engine = scripted(unique_paths(), "你准备好了吗");
+        let pasted = Arc::new(Mutex::new(String::new()));
+        engine.injector = Box::new(RecordingSink(pasted.clone()));
+        for (enabled, expected) in [(true, "你准备好了吗？"), (false, "你准备好了吗")]
+        {
+            let mut settings = engine.settings.clone();
+            settings.auto_punctuation = enabled;
+            engine.save_settings(settings).unwrap();
+            assert_eq!(
+                Settings::load(&engine.paths.settings_path).auto_punctuation,
+                enabled
+            );
+            let out = engine.transcribe_chunk(chunk(), |_, _| {}).unwrap();
+            assert!(out.injected);
+            assert_eq!(out.record.transcript, "你准备好了吗");
+            assert_eq!(&*pasted.lock().unwrap(), expected);
+            assert_eq!(out.record.refined_text, expected);
+            assert_eq!(
+                engine
+                    .kb
+                    .db()
+                    .get_history(&out.record.id)
+                    .unwrap()
+                    .unwrap()
+                    .refined_text,
+                expected
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the bundled punctuation model, installed ASR weights, and SMARTVOICE_TEST_MANDARIN_WAV"]
+    fn punctuation_on_real_mandarin_and_cantonese_audio() {
+        use smartvoice_asr::sherpa::{NEMOTRON, SENSEVOICE};
+        let search = ModelSearch::from_env(None);
+        let model_dir =
+            smartvoice_asr::file_present(&smartvoice_asr::find_model(SENSEVOICE).unwrap(), &search)
+                .unwrap()
+                .0;
+        let cantonese = model_dir.join("test_wavs/yue-0.wav");
+        let mandarin = PathBuf::from(std::env::var_os("SMARTVOICE_TEST_MANDARIN_WAV").unwrap());
+        let mut engine = Engine::open_with_secrets(
+            unique_paths(),
+            None,
+            Arc::new(smartvoice_backend::MemorySecretStore::new()),
+        )
+        .unwrap();
+        engine
+            .load_punctuation_model(
+                &Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../apps/desktop/src-tauri/resources/punctuation/model.int8.onnx"),
+            )
+            .unwrap();
+        let pasted = Arc::new(Mutex::new(String::new()));
+        engine.injector = Box::new(RecordingSink(pasted.clone()));
+        for (id, lang, wav, raw) in [
+            (
+                SENSEVOICE,
+                "zh",
+                &mandarin,
+                "欢迎大家来体验达摩院推出的语音识别模型",
+            ),
+            (SENSEVOICE, "yue", &cantonese, "两只小企鹅都有嘢食"),
+            (
+                NEMOTRON,
+                "zh",
+                &mandarin,
+                "欢迎大家来体验达摩院推出的语音识别模型",
+            ),
+        ] {
+            let mut settings = engine.settings.clone();
+            settings.models_dir = Some(model_dir.parent().unwrap().display().to_string());
+            settings.model_id = id.into();
+            settings.asr_backend = "sherpa_onnx".into();
+            settings.language = Some(lang.into());
+            engine.save_settings(settings).unwrap();
+            let out = engine
+                .transcribe_chunk(smartvoice_audio::load_wav(wav).unwrap(), |_, _| {})
+                .unwrap();
+            assert!(out.injected);
+            assert_eq!(out.record.transcript, raw);
+            assert_eq!(out.record.refined_text, format!("{raw}。"));
+            assert_eq!(*pasted.lock().unwrap(), out.record.refined_text);
+            eprintln!("{id} / {lang}: {}", out.record.refined_text);
+        }
+    }
+
     #[test]
     fn scripted_pipeline_rewrites_misrecognition_and_biases_prompt() {
         let paths = unique_paths();
@@ -3189,7 +3282,7 @@ mod tests {
         };
         let out = engine.transcribe_chunk(chunk, |_, _| {}).unwrap();
         assert_eq!(out.record.transcript, "明天和通付微电开会");
-        assert_eq!(out.record.refined_text, "明天和通富微电开会");
+        assert_eq!(out.record.refined_text, "明天和通富微电开会。");
         let prompt = engine
             .last_asr
             .as_ref()

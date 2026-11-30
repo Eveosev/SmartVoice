@@ -4,9 +4,9 @@
   "version": "0.1.0",
   "identifier": "dev.smartvoice.app",
   "build": {
-    "beforeDevCommand": "npm run dev -w @smartvoice/desktop",
+    "beforeDevCommand": "npm run dev:desktop -w @smartvoice/desktop",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "npm run build -w @smartvoice/desktop",
+    "beforeBuildCommand": "npm run build:desktop -w @smartvoice/desktop",
     "frontendDist": "../dist"
   },
   "app": {
@@ -61,6 +61,7 @@
   },
   "bundle": {
     "active": true,
+    "resources": { "resources/punctuation/": "punctuation/" },
     "targets": ["deb", "appimage", "dmg", "msi"],
     "icon": [
       "icons/32x32.png",

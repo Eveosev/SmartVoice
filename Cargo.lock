@@ -4124,6 +4124,7 @@ version = "0.1.0"
 dependencies = [
  "csv",
  "dirs 5.0.1",
+ "ort",
  "serde",
  "serde_json",
  "smartvoice-asr",

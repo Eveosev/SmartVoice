@@ -81,6 +81,7 @@ export type Settings = {
   /** Auto-unload local sglang-omni after idle seconds (0 = disabled). */
   omni_idle_unload_secs: number;
   /** Mute system audio output while recording dictation. */
+  auto_punctuation: boolean;
   mute_output_while_recording: boolean;
   /** Synthesized recording cue preset. */
   recording_sound: "off" | "soft" | "kalimba" | "wood";

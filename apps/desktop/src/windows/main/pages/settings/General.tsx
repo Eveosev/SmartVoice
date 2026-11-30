@@ -94,6 +94,10 @@ export function General() {
             onChange={(language) => app.patchSettings({ language })}
           />
         </SettingsRow>
+        <SettingsRow title="听写自动标点" hint="松开听写键后，在本机为中文和英文补全标点。">
+          <Switch label="听写自动标点" checked={settings.auto_punctuation}
+            onChange={(auto_punctuation) => app.patchSettings({ auto_punctuation })} />
+        </SettingsRow>
         <SettingsRow title="麦克风" hint="留空则使用系统默认输入设备">
           <Select
             ariaLabel="麦克风"

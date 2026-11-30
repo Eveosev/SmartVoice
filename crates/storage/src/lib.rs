@@ -270,6 +270,8 @@ pub struct AppSettings {
     /// Unload idle local sglang-omni after N seconds (0 = disabled).
     #[serde(default)]
     pub omni_idle_unload_secs: u64,
+    #[serde(default = "default_true")]
+    pub auto_punctuation: bool,
     /// Automatically mute system audio output while recording and restore after.
     #[serde(default)]
     pub mute_output_while_recording: bool,
@@ -336,6 +338,7 @@ impl Default for AppSettings {
             local_omni_enabled: false,
             local_omni_model: default_local_omni_model(),
             omni_idle_unload_secs: 0,
+            auto_punctuation: true,
             mute_output_while_recording: false,
             recording_sound: default_recording_sound(),
             vad_engine: default_vad_engine(),

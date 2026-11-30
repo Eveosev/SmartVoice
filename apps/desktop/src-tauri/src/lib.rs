@@ -1939,6 +1939,18 @@ pub fn run() {
             }
         })
         .setup(|app| {
+            let model = app
+                .path()
+                .resource_dir()?
+                .join("punctuation/model.int8.onnx");
+            if let Err(err) = app
+                .state::<AppState>()
+                .engine
+                .lock_traced("load punctuation")
+                .load_punctuation_model(&model)
+            {
+                eprintln!("smartvoice: local punctuation model unavailable: {err}");
+            }
             setup_tray(app.handle())?;
             configure_overlay(app.handle());
             setup_hotkeys(app.handle());

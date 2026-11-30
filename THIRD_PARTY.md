@@ -26,3 +26,7 @@ are used or optionally invoked; their licenses apply to those components.
 Other Rust/npm crates keep their own license files in the dependency tree
 (`cargo license` / `npm license`). Do not vendor proprietary voice-typing
 code or assets; see [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Dictation punctuation
+
+Desktop builds bundle the Alibaba / DAMO Academy FunASR CT-Transformer Chinese/English punctuation weights in sherpa-onnx INT8 ONNX format. The model notice and Apache License 2.0 accompany the weights in the application resources. [Original model](https://modelscope.cn/models/iic/punc_ct-transformer_zh-cn-common-vocab272727-pytorch) · [ONNX distribution](https://github.com/k2-fsa/sherpa-onnx/releases/tag/punctuation-models)

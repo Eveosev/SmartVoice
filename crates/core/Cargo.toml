@@ -8,6 +8,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+ort = "=2.0.0-rc.10"
 csv = "1.4.0"
 serde.workspace = true
 serde_json.workspace = true

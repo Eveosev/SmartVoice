@@ -16,6 +16,14 @@
 
 自定义端点由用户提供模型名。扫描到的自定义目录、本机已有的模型文件和已经启用的后端是三种不同状态。[后端接入实现（本机版本）](https://github.com/Eveosev/SmartVoice/blob/e4a808e/crates/core/src/catalog.rs) · [批量定稿与回退](https://github.com/Eveosev/SmartVoice/blob/e4a808e/crates/backend/src/manager.rs)
 
+## 随桌面应用附带的标点模型
+
+| 模型 | 用途 | 语言与验证范围 | 权重 |
+| --- | --- | --- | ---: |
+| FunASR CT-Transformer INT8 | 在听写最终文本中预测断句和标点 | 上游为中文与英文。SmartVoice 另以普通话、粤语样例验证；尚无独立的粤语标点评测分数。 | 75.5 MB |
+
+该模型在「通用 → 听写自动标点」启用，适用于不同的语音识别后端。[上游模型](https://modelscope.cn/models/iic/punc_ct-transformer_zh-cn-common-vocab272727-pytorch) · [ONNX 量化包](https://github.com/k2-fsa/sherpa-onnx/releases/tag/punctuation-models)
+
 ## 读懂语言、质量和大小
 
 **语言。** CSV 中的 `asr_language_codes` 是上游列出的语言代码或语言地区代码，用 `|` 分隔。前三个 Whisper 有 99 个语言标记，其中 `zh` 覆盖中文，未单列 `yue`；Turbo 的 100 个标记含 `yue`。Qwen3-ASR 的 30 种语言已经包括普通话和粤语。Nemotron 的 40 项按语言地区统计，普通话列在 NVIDIA 的 broad-coverage 组。桌面通用设置提供普通话、粤语（SenseVoice）、英语和自动检测；Nemotron 后端可显式指定普通话或英语，也可自动检测。MiniCPM 的语言信息限于来源明确公布的识别评测。文本和合成模型的语言写在 `upstream_languages`。 [Whisper 标记](https://github.com/openai/whisper/blob/main/whisper/tokenizer.py) · [Turbo 配置](https://huggingface.co/openai/whisper-large-v3-turbo/blob/main/generation_config.json) · [Qwen 语种](https://huggingface.co/Qwen/Qwen3-ASR-1.7B) · [NVIDIA 语种分层](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b) · [SmartVoice 语言设置](https://github.com/Eveosev/SmartVoice/blob/e4a808e/apps/desktop/src/windows/main/pages/settings/General.tsx)

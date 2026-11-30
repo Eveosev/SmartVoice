@@ -5,6 +5,8 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "dev:desktop": "node ../../scripts/prepare-punctuation-model.mjs && vite",
+    "build:desktop": "node ../../scripts/prepare-punctuation-model.mjs && npm run build",
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",
     "lint": "tsc --noEmit",

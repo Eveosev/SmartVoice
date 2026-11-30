@@ -42,7 +42,7 @@ export function History() {
   const rows = app.history.filter((item) => {
     const logs = app.logs[item.id] ?? [];
     const replaced = hasReplacement(item, logs);
-    const manual = edited[item.id] || (item.transcript !== item.refined_text && replacementCount(logs) === 0);
+    const manual = edited[item.id] || (replaced && replacementCount(logs) === 0);
     if (filter === "replaced" && !replaced) return false;
     if (filter === "edited" && !manual) return false;
     const haystack = `${item.transcript} ${item.refined_text} ${item.model ?? ""}`.toLowerCase();

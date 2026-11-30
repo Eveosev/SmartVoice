@@ -1,0 +1,6 @@
+FunASR CT-Transformer punctuation model (INT8)
+Original model: Alibaba / DAMO Academy, iic/punc_ct-transformer_zh-cn-common-vocab272727-pytorch
+https://modelscope.cn/models/iic/punc_ct-transformer_zh-cn-common-vocab272727-pytorch
+ONNX conversion and quantization distributed by the sherpa-onnx project:
+https://github.com/k2-fsa/sherpa-onnx/releases/tag/punctuation-models
+License: Apache License, Version 2.0 (see LICENSE.txt).

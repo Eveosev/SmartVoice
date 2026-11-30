@@ -68,8 +68,18 @@ export function summarizeToday(
   return { durationMs, chars, speed, hits };
 }
 
+// A punctuation-only insertion changes the displayed text without correcting a word.
+function sameWords(before: string, after: string): boolean {
+  let offset = 0;
+  for (const char of after) {
+    if (before.startsWith(char, offset)) offset += char.length;
+    else if (!"，。？、,.?".includes(char)) return false;
+  }
+  return offset === before.length;
+}
+
 export function spanDiff(before: string, after: string): { wrong: string; right: string } | null {
-  if (!before || !after || before === after) return null;
+  if (!before || !after || sameWords(before, after)) return null;
   let start = 0;
   const limit = Math.min(before.length, after.length);
   while (start < limit && before[start] === after[start]) start += 1;
@@ -103,7 +113,7 @@ export function replacementMarks(
 }
 
 export function hasReplacement(item: HistoryRecord, logs: RetrievalLogEntry[]): boolean {
-  return item.transcript !== item.refined_text || keptRewrites(logs).length > 0;
+  return keptRewrites(logs).length > 0 || !sameWords(item.transcript, item.refined_text);
 }
 
 export function recentCorrections(
