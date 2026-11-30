@@ -45,6 +45,17 @@ npm run dev
 
 模型权重不要提交。清单在 `models/manifest.toml`，下载脚本见 `scripts/download-models.sh`。全局热键：Linux 需要 `input` 组；macOS 需要辅助功能 + 输入监控（实现只读 keycode，避免 TSM 主线程断言）。
 
+## 从源码打包 macOS 测试版
+
+在 Apple Silicon Mac 上安装依赖后，执行以下命令。首次构建会下载并校验随应用附带的标点模型。
+
+```sh
+npm ci
+SMARTVOICE_VERSION=0.1.0-beta.2 npm run package:dmg
+```
+
+DMG 和 SHA-256 校验文件位于 `target/release/bundle/dmg/`。系统设计见[架构说明](docs/architecture.md)，语音评估见[评估说明](eval/README.md)。
+
 ## 提交约定
 
 - 一个 PR 做一件事，并标明对应里程碑（M0–M5）。
