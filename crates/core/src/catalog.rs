@@ -58,7 +58,8 @@ pub struct ModelIndexEntry {
 }
 
 pub fn model_index() -> &'static BTreeMap<String, ModelIndexEntry> {
-    static INDEX: std::sync::OnceLock<BTreeMap<String, ModelIndexEntry>> = std::sync::OnceLock::new();
+    static INDEX: std::sync::OnceLock<BTreeMap<String, ModelIndexEntry>> =
+        std::sync::OnceLock::new();
     INDEX.get_or_init(|| {
         csv::Reader::from_reader(include_bytes!("../../../models/index.csv").as_slice())
             .deserialize::<ModelIndexEntry>()

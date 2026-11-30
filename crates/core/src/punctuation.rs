@@ -127,7 +127,7 @@ fn supported(line: &str, language: Option<&str>) -> bool {
     }
     !line.chars().any(|c| {
         matches!(c, '\u{3040}'..='\u{30ff}' | '\u{ac00}'..='\u{d7af}')
-            || (c.is_alphabetic() && !han(c) && !c.is_ascii() && !(c as u32 <= 0x024f))
+            || (c.is_alphabetic() && !han(c) && !c.is_ascii() && c as u32 > 0x024f)
     })
 }
 

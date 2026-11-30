@@ -1273,7 +1273,11 @@ async fn download_model(app: AppHandle, id: String) -> Result<(), String> {
 #[tauri::command]
 async fn open_model_reference(id: String, quality: bool) -> Result<(), String> {
     let entry = smartvoice_core::model_index().get(&id).ok_or("未知模型")?;
-    let page = if quality { &entry.quality_source } else { &entry.model_url };
+    let page = if quality {
+        &entry.quality_source
+    } else {
+        &entry.model_url
+    };
     tauri::async_runtime::spawn_blocking(move || open_model_download_page(page))
         .await
         .map_err(|err| err.to_string())?

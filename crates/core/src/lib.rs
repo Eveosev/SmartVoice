@@ -17,9 +17,8 @@ mod stream;
 
 pub use assist::{AssistMode, AssistRequest, AssistResponse, AssistTurn};
 pub use catalog::{
-    model_index,
-    build_catalog, catalog_query_offline, CatalogModel, CatalogQuery, DownloadSnap, EndpointProbe,
-    EndpointView, VerifyTarget,
+    build_catalog, catalog_query_offline, model_index, CatalogModel, CatalogQuery, DownloadSnap,
+    EndpointProbe, EndpointView, VerifyTarget,
 };
 pub use library::{ImportStrategy, LibraryBundle, LibraryImportReport, LIBRARY_FORMAT_VERSION};
 
@@ -3442,7 +3441,9 @@ mod tests {
     fn every_catalog_release_has_indexed_details() {
         let engine = Engine::open_with_paths(unique_paths(), None).unwrap();
         for model in engine.model_catalog().into_iter().filter(|row| !row.custom) {
-            let info = model.info.expect("catalog release missing from models/index.csv");
+            let info = model
+                .info
+                .expect("catalog release missing from models/index.csv");
             assert_eq!(info.model_id, model.id);
             assert!(info.size_mb > 0.0 && !info.size_basis.is_empty());
             assert!(!info.upstream_languages.is_empty() && !info.model_url.is_empty());
