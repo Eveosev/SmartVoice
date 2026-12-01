@@ -165,6 +165,9 @@ impl SileroVadGate {
         let is_speech = prob >= active_threshold;
 
         if is_speech {
+            // A short pause closes the feeder's speech gate while Silero
+            // keeps this utterance active until the long-pause threshold.
+            let resumed = self.in_speech && self.emitted_short;
             self.silence_ms = 0;
             self.emitted_short = false;
             self.emitted_long = false;
@@ -173,7 +176,7 @@ impl SileroVadGate {
             if self.speech_run_ms > self.peak_run_ms {
                 self.peak_run_ms = self.speech_run_ms;
             }
-            if !self.in_speech && self.speech_run_ms >= self.min_speech_ms {
+            if resumed || (!self.in_speech && self.speech_run_ms >= self.min_speech_ms) {
                 self.in_speech = true;
                 self.saw_speech = true;
                 return Some(VadEvent::SpeechStart { t_ms });
@@ -407,6 +410,40 @@ mod tests {
                 .iter()
                 .any(|ev| matches!(ev, VadEvent::SpeechStart { .. })),
             "expected SpeechStart event, got {events:?}"
+        );
+    }
+
+    #[test]
+    fn silero_reopens_live_dictation_after_each_short_pause() {
+        let wav = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../eval/fixtures/hello_smartvoice.wav");
+        let clip = load_wav(&wav).unwrap();
+        let speech = &clip.pcm[..28_000]; // skip the fixture's trailing silence
+        let mut pcm = Vec::new();
+        for gap_ms in [800, 800, 1_800, 1_800] {
+            pcm.extend_from_slice(speech);
+            pcm.resize(pcm.len() + 16 * gap_ms, 0);
+        }
+        let mut gate = SileroVadGate::new(0.5, 280, 450, 1_200).unwrap();
+        let events = feed(&mut gate, &pcm);
+        let sequence: Vec<_> = events
+            .iter()
+            .map(|event| match event {
+                VadEvent::SpeechStart { .. } => "start",
+                VadEvent::SpeechEnd {
+                    long_pause: false, ..
+                } => "short",
+                VadEvent::SpeechEnd {
+                    long_pause: true, ..
+                } => "long",
+            })
+            .collect();
+        assert_eq!(
+            sequence,
+            [
+                "start", "short", "start", "short", "start", "short", "long", "start", "short",
+                "long"
+            ]
         );
     }
 

@@ -4514,6 +4514,75 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires installed SenseVoice weights and a minute-long SMARTVOICE_TEST_LONG_WAV with SMARTVOICE_TEST_LAST_PHRASE spoken only at the end"]
+    fn sensevoice_live_preview_reaches_last_phrase_before_release() {
+        let model = smartvoice_asr::sherpa::SENSEVOICE;
+        let root = smartvoice_asr::file_present(
+            &smartvoice_asr::find_model(model).unwrap(),
+            &ModelSearch::from_env(None),
+        )
+        .unwrap()
+        .0;
+        let pcm = smartvoice_audio::load_wav(&PathBuf::from(
+            std::env::var_os("SMARTVOICE_TEST_LONG_WAV").unwrap(),
+        ))
+        .unwrap();
+        let phrase = std::env::var("SMARTVOICE_TEST_LAST_PHRASE").unwrap();
+        assert!(pcm.duration_ms() >= 60_000 && !phrase.is_empty());
+        let mut engine = Engine::open_with_secrets(
+            unique_paths(),
+            None,
+            Arc::new(smartvoice_backend::MemorySecretStore::new()),
+        )
+        .unwrap();
+        let mut settings = engine.settings.clone();
+        settings.models_dir = Some(root.parent().unwrap().display().to_string());
+        settings.model_id = model.into();
+        settings.asr_backend = "sherpa_onnx".into();
+        settings.language = Some("zh".into());
+        settings.streaming_asr = true;
+        engine.save_settings(settings).unwrap();
+        engine
+            .capture_mut()
+            .set_vad_config(vad_config_from_settings(&engine.settings));
+        engine.capture_mut().set_running_for_test(true);
+        engine.arm_session();
+        engine.start_rolling();
+        engine.launch_rolling();
+
+        let mut seen = [false; 3];
+        let mut tail_at = None;
+        let mut last = String::new();
+        let started = Instant::now();
+        for (i, frame) in pcm.pcm.chunks(1_600).enumerate() {
+            engine.capture_mut().inject_16k_for_test(frame);
+            let due = started + Duration::from_millis((i as u64 + 1) * 100);
+            std::thread::sleep(due.saturating_duration_since(Instant::now()));
+            for event in engine.take_partials() {
+                let text = event.locked + &event.tentative + &event.partial;
+                if text != last {
+                    seen[(event.elapsed_ms * 3 / pcm.duration_ms()).min(2) as usize] = true;
+                    if text.contains(&phrase) {
+                        tail_at.get_or_insert(event.elapsed_ms);
+                    }
+                    last = text;
+                }
+            }
+        }
+        engine.detach_rolling();
+        engine.capture_mut().set_running_for_test(false);
+        eprintln!(
+            "preview during {} ms of speech: thirds={seen:?}, closing phrase at {tail_at:?} ms",
+            pcm.duration_ms()
+        );
+        assert_eq!(seen, [true; 3], "live text stopped advancing");
+        assert!(
+            tail_at.is_some_and(|t| t >= pcm.duration_ms() * 2 / 3),
+            "closing phrase missing from late drafts"
+        );
+    }
+
+    #[test]
     fn silero_vad_config_detects_real_speech_fixture_in_core() {
         let mut engine = scripted(unique_paths(), "你好 SmartVoice");
         engine.settings.vad_engine = "auto".into();
