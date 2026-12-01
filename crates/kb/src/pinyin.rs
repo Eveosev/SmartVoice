@@ -17,6 +17,30 @@ pub fn pinyin_key(surface: &str) -> String {
     syllables.join(" ")
 }
 
+/// Tone-bearing default reading from Unicode 17 Unihan kCantonese.
+pub(crate) fn cantonese_key(surface: &str) -> Option<String> {
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+    static READINGS: OnceLock<HashMap<char, &'static str>> = OnceLock::new();
+    if surface.is_empty() || !surface.chars().all(is_han) {
+        return None;
+    }
+    let readings = READINGS.get_or_init(|| {
+        include_str!("../data/cantonese.tsv")
+            .lines()
+            .filter_map(|row| {
+                let (ch, reading) = row.split_once('\t')?;
+                Some((ch.chars().next()?, reading))
+            })
+            .collect()
+    });
+    let mut sounds = Vec::new();
+    for ch in surface.chars() {
+        sounds.push(*readings.get(&ch)?);
+    }
+    (sounds.len() >= 2).then(|| sounds.join(" "))
+}
+
 /// Fold confusable initials/finals. `zh/z`, `ch/c`, `sh/s`, `ang/an`, `eng/en`,
 /// `ing/in`, plus optional `n/l` and `f/h` (both on by default).
 pub fn normalize_confused(pinyin_key: &str) -> String {

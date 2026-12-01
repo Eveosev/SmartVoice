@@ -432,6 +432,7 @@ export const api = {
   deleteCard: (id: string) => invoke<void>("delete_card", { id }),
   importCardsCsv: (csv: string) => invoke<ImportReport>("import_cards_csv", { csv }),
   exportCardsCsv: () => invoke<string>("export_cards_csv"),
+  confirmCorrection: (id: number) => invoke<void>("confirm_correction", { id }),
   updateHistoryText: (historyId: string, newText: string) =>
     invoke<CorrectionEvent | null>("update_history_text", {
       history_id: historyId,

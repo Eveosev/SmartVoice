@@ -9,13 +9,14 @@ export type Size = { width: number; height: number };
 export type Rect = Point & Size;
 export type Anchor = Point;
 
-export function windowSize(mode: HudMode): Size {
+export function windowSize(mode: HudMode, draftHeight = 100): Size {
   switch (mode) {
     case "dot":
       return { width: 48, height: 48 };
     case "error":
       return { width: 392, height: 80 };
     case "draft":
+      return { width: 452, height: draftHeight };
     case "card":
       return { width: 452, height: 132 };
     case "confirm":

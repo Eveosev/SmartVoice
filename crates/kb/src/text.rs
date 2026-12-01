@@ -33,12 +33,19 @@ pub struct NormalizedText {
 
 pub fn normalize_text(raw: &str) -> NormalizedText {
     let mut norm = String::new();
-    let mut align = Vec::new();
+    let mut align: Vec<AlignMap> = Vec::new();
     for (raw_i, ch) in raw.chars().enumerate() {
         let folded = to_halfwidth(ch);
         let mut c = simplify_char(folded);
         if c.is_ascii() {
             c = c.to_ascii_lowercase();
+        }
+        if c == '\t' || c == '\u{a0}' {
+            c = ' ';
+        }
+        if c == ' ' && norm.ends_with(' ') {
+            align.last_mut().unwrap().raw_end = raw_i + 1;
+            continue;
         }
         let norm_i = align.len();
         norm.push(c);

@@ -3,7 +3,7 @@
 //! Capture never calls into whisper. `push_pcm` only appends samples and, when
 //! the hop is due, leaves the newest window in a one-deep queue. A worker
 //! thread decodes that window; a newer step replaces the queued one, and an
-//! in-flight result is dropped when a later step has already been scheduled.
+//! fast superseded results can be skipped, while a slow decoder still emits progress.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -423,10 +423,15 @@ fn worker_loop(shared: Arc<Shared>, mut decoder: Decoder) {
         note_step_pace(&shared, step_ms, job.end_ms);
         let stale = shared.latest_gen.load(Ordering::SeqCst) != job.gen;
         let trimmed = text.trim().to_string();
-        let published = !stale && !trimmed.is_empty();
+        // A serial decoder that takes longer than a hop will always have newer
+        // audio queued. Its completed view is still newer than any published view.
+        let behind = step_ms >= u64::from(shared.base_hop_ms);
+        let published = (!stale || behind) && !trimmed.is_empty()
+            && !shared.cancel.load(Ordering::SeqCst) && !shared.stop.load(Ordering::SeqCst);
         if published {
             *shared.hyp.lock().unwrap_or_else(|err| err.into_inner()) = Some(Hypothesis {
                 region_start_ms: job.start_ms,
+                region_end_ms: Some(job.end_ms),
                 text: trimmed,
                 is_final: false,
                 model: shared.model.clone(),
@@ -440,7 +445,7 @@ fn worker_loop(shared: Arc<Shared>, mut decoder: Decoder) {
         if published {
             stats.steps += 1;
         }
-        if stale {
+        if stale && !published {
             stats.dropped += 1;
         }
     }
@@ -799,6 +804,29 @@ mod tests {
         assert!(stream.poll_hyp().unwrap().is_none());
         assert_eq!(stream.decoded_windows(), vec![(0, 1_200), (400, 1_600)]);
         stream.shutdown();
+    }
+
+    #[test]
+    fn slow_completed_window_is_visible_while_the_next_one_decodes() {
+        let (start_tx, start_rx) = mpsc::channel();
+        let (finish_tx, finish_rx) = mpsc::channel();
+        let mut config = cfg();
+        config.hop_ms = 20;
+        let mut stream = RollingStream::with_decoder(config, "script", move |_, _, end, _, _| {
+            start_tx.send(end).unwrap();
+            let _ = finish_rx.recv_timeout(Duration::from_secs(2));
+            end.to_string()
+        });
+        stream.set_speech(true);
+        stream.push_pcm(&pcm_ms(1200), 0).unwrap();
+        assert_eq!(start_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1200);
+        stream.push_pcm(&pcm_ms(400), 1200).unwrap();
+        std::thread::sleep(Duration::from_millis(35));
+        finish_tx.send(()).unwrap();
+        assert_eq!(wait_hyp(&mut stream).text, "1200");
+        assert_eq!(start_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1600);
+        finish_tx.send(()).unwrap();
+        assert_eq!(wait_hyp(&mut stream).text, "1600");
     }
 
     #[test]

@@ -49,6 +49,7 @@ async function monitorForHud(): Promise<MonitorLike | null> {
 
 let placeGeneration = 0;
 let placing = false;
+let lastPlacement: { key: string; x: number; y: number; topAnchored: boolean; height: number } | null = null;
 
 export function isPlacing(): boolean {
   return placing;
@@ -57,6 +58,7 @@ export function isPlacing(): boolean {
 export async function placeOverlay(options: {
   visible: boolean;
   mode: HudMode;
+  draftHeight?: number;
   previousDisplay: string | null;
   positions: Record<string, Anchor>;
 }): Promise<{ key: string; anchor: Anchor } | null> {
@@ -78,8 +80,14 @@ export async function placeOverlay(options: {
     const work = logicalRect(monitor.workArea.position, monitor.workArea.size, scale);
     const key = monitorKey(monitor);
     const anchor = options.positions[key] ?? defaultAnchor(work);
-    const size = windowSize(options.mode);
-    const origin = clampOrigin(windowOrigin(anchor, size), size, bounds);
+    const desired = windowSize(options.mode, options.draftHeight);
+    const size = { width: Math.min(desired.width, work.width), height: Math.min(desired.height, work.height) };
+    const originAtAnchor = windowOrigin(anchor, size);
+    const topAnchored = options.mode === "draft" && anchor.y < work.y + work.height / 2;
+    const reference = windowSize("capsule").height;
+    if (topAnchored) originAtAnchor.y = anchor.y - reference;
+    const origin = clampOrigin(originAtAnchor, size, options.mode === "draft" ? work : bounds);
+    lastPlacement = { key, ...origin, topAnchored, height: size.height };
     await win.setSize(new LogicalSize(size.width, size.height));
     if (generation !== placeGeneration) return null;
     await win.setPosition(new LogicalPosition(origin.x, origin.y));
@@ -104,10 +112,13 @@ export async function anchorAt(
     if (!monitor) return null;
     const scale = monitor.scaleFactor || 1;
     const origin = payload.toLogical(scale);
+    const key = monitorKey(monitor);
+    if (key === lastPlacement?.key && Math.abs(origin.x - lastPlacement.x) <= 1 && Math.abs(origin.y - lastPlacement.y) <= 1) return null;
     const outer = (await win.outerSize()).toLogical(scale);
     return {
-      key: monitorKey(monitor),
-      anchor: anchorFromOrigin(origin, { width: outer.width, height: outer.height }),
+      key,
+      anchor: anchorFromOrigin(origin, { width: outer.width, height:
+        lastPlacement?.topAnchored && Math.abs(outer.height - lastPlacement.height) <= 1 ? windowSize("capsule").height : outer.height }),
     };
   } catch {
     return null;

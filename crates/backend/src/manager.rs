@@ -304,7 +304,7 @@ impl LocalCaptureJob {
         }
         let result = block_on(
             self.asr
-                .transcribe(AsrRequest::from_capture(audio, request)),
+                .transcribe(AsrRequest::from_capture(audio, request).for_capabilities(&self.asr.capabilities())),
         );
         self.finish(result, search.candidates().len())
     }
@@ -774,7 +774,7 @@ impl BackendManager {
         }
         let design = AsrRequest::from_capture(audio, legacy);
         let asr = self.lock().asr.clone();
-        let result = match block_on(asr.transcribe(design)) {
+        let result = match block_on(asr.transcribe(design.for_capabilities(&asr.capabilities()))) {
             Ok(result) => result,
             Err(err) => {
                 return Err(self.note_transcribe_error(err, search.candidates().len()));
@@ -956,6 +956,10 @@ impl BackendManager {
         cfg: crate::stream::StreamConfig,
     ) -> Result<Box<dyn crate::stream::AsrStream>, BackendError> {
         let asr = self.lock().asr.clone();
+        let mut cfg = cfg;
+        let caps = asr.capabilities();
+        if !caps.hotwords { cfg.hotwords.clear(); }
+        if !caps.prompt { cfg.prompt_suffix.clear(); }
         asr.open_stream(cfg)
     }
 
@@ -1876,7 +1880,7 @@ impl BackendManager {
                 ..Default::default()
             };
             if let Ok(transcript) =
-                block_on(fallback.transcribe(AsrRequest::from_capture(audio, &request)))
+                block_on(fallback.transcribe(AsrRequest::from_capture(audio, &request).for_capabilities(&fallback.capabilities())))
                     .map(to_transcript)
             {
                 let path = outcome.push.item.path.clone();
@@ -1919,7 +1923,7 @@ impl BackendManager {
             initial_prompt: None,
         };
         let design = AsrRequest::from_capture(audio, &legacy);
-        block_on(asr.transcribe(design)).map(to_transcript)
+        block_on(asr.transcribe(design.for_capabilities(&asr.capabilities()))).map(to_transcript)
     }
 
     fn transcribe_pending_locally(

@@ -194,6 +194,16 @@ pub struct AsrRequest {
 }
 
 impl AsrRequest {
+    pub(crate) fn for_capabilities(mut self, caps: &crate::traits::AsrCaps) -> Self {
+        if !caps.hotwords {
+            self.hotwords.clear();
+        }
+        if !caps.prompt {
+            self.initial_prompt = None;
+        }
+        self
+    }
+
     pub fn from_capture(
         audio: &smartvoice_audio::AudioChunk,
         legacy: &smartvoice_asr::AsrRequest,

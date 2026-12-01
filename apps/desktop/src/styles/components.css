@@ -1248,8 +1248,41 @@ mark {
 .hud-draft-text {
   margin: 0;
   line-height: 1.45;
-  max-height: 2.9em;
-  overflow: hidden;
+
   overflow-wrap: anywhere;
   white-space: pre-wrap;
+}
+
+.hud[data-mode="draft"] {
+  width: min(420px, calc(100vw - 32px));
+  min-height: 0;
+  max-height: calc(100vh - 32px);
+  transition: none;
+}
+
+.hud[data-mode="draft"] .hud-row {
+  flex: none;
+}
+
+.hud-draft-viewport {
+  overflow: auto;
+  min-height: 0;
+  overscroll-behavior: contain;
+  overflow-anchor: none;
+  cursor: default;
+  scrollbar-width: thin;
+}
+
+.hud-action {
+  background: transparent;
+  color: inherit;
+  border: 0;
+  padding: 2px 5px;
+  font: inherit;
+  font-size: var(--text-xs);
+  cursor: pointer;
+}
+
+.hud-action:hover {
+  text-decoration: underline;
 }

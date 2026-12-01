@@ -20,7 +20,11 @@ pub enum MatchKind {
     ExactName,
     ExactAlias,
     ExactMisrec,
+    WordShape,
+    MarkedWordShape,
+    SpelledInitials,
     Pinyin,
+    Cantonese,
     Metaphone,
 }
 
@@ -33,16 +37,19 @@ impl MatchKind {
         match self {
             Self::ExactMisrec => 0.95,
             Self::ExactName | Self::ExactAlias => 1.0,
-            Self::Pinyin | Self::Metaphone => 0.0,
+            Self::WordShape | Self::MarkedWordShape | Self::SpelledInitials => 0.99,
+            Self::Cantonese | Self::Pinyin | Self::Metaphone => 0.0,
         }
     }
 
-    fn rank(self) -> u8 {
+    pub(crate) fn rank(self) -> u8 {
         match self {
-            Self::ExactName => 5,
-            Self::ExactAlias => 4,
-            Self::ExactMisrec => 3,
-            Self::Pinyin => 2,
+            Self::ExactName => 7,
+            Self::ExactAlias => 6,
+            Self::ExactMisrec => 5,
+            Self::SpelledInitials | Self::MarkedWordShape => 4,
+            Self::WordShape => 3,
+            Self::Cantonese | Self::Pinyin => 2,
             Self::Metaphone => 1,
         }
     }
@@ -217,6 +224,7 @@ struct InvEntry {
 pub struct MatcherIndex {
     ac: Option<AhoCorasick>,
     patterns: Vec<SurfacePat>,
+    cantonese: HashMap<String, Vec<usize>>,
     pinyin_exact: HashMap<String, Vec<InvEntry>>,
     /// syllable → entries that contain it (fuzzy candidate generator).
     pinyin_syl: HashMap<String, Vec<usize>>,
@@ -241,6 +249,15 @@ impl MatcherIndex {
                 &card.name,
                 MatchKind::ExactName,
             );
+            // An ASR may split a written identifier at its case changes or spell its capitals.
+            for (norm, kind) in spoken_spellings(&card.name) {
+                patterns.push(SurfacePat {
+                    card_id: card.id.clone(),
+                    surface: card.name.clone(),
+                    norm,
+                    kind,
+                });
+            }
             for alias in &card.aliases {
                 let kind = if alias.is_misrecognition() {
                     MatchKind::ExactMisrec
@@ -277,7 +294,18 @@ impl MatcherIndex {
             AhoCorasick::new(needles).ok()
         };
 
+        let mut cantonese: HashMap<String, Vec<usize>> = HashMap::new();
+        for (i, pattern) in patterns
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.kind.is_exact())
+        {
+            if let Some(key) = crate::pinyin::cantonese_key(&pattern.norm) {
+                cantonese.entry(key).or_default().push(i);
+            }
+        }
         Self {
+            cantonese,
             ac,
             patterns,
             pinyin_exact,
@@ -305,7 +333,7 @@ fn push_surface(
     if norm.chars().count() >= 2
         && !patterns
             .iter()
-            .any(|p| p.card_id == card_id && p.norm == norm)
+            .any(|p| p.card_id == card_id && p.norm == norm && p.kind.is_exact())
     {
         patterns.push(SurfacePat {
             card_id: card_id.to_string(),
@@ -334,6 +362,67 @@ fn push_surface(
             syllables: Vec::new(),
         });
     }
+}
+
+/// Generate only boundaries evidenced by the spelling supplied by the user.
+fn spoken_spellings(name: &str) -> Vec<(String, MatchKind)> {
+    if !name.bytes().all(|b| b.is_ascii_alphanumeric()) || name.len() < 2 {
+        return Vec::new();
+    }
+    let chars = name.as_bytes();
+    let mut words = Vec::new();
+    let mut start = 0;
+    for i in 1..chars.len() {
+        let prev = chars[i - 1];
+        let curr = chars[i];
+        let next_lower = chars.get(i + 1).is_some_and(u8::is_ascii_lowercase);
+        if (curr.is_ascii_uppercase() && (prev.is_ascii_lowercase() || next_lower))
+            || (curr.is_ascii_digit() != prev.is_ascii_digit())
+        {
+            words.push(&name[start..i]);
+            start = i;
+        }
+    }
+    words.push(&name[start..]);
+    let mut variants = Vec::new();
+    if words.len() > 1 {
+        variants.push((words.join(" ").to_ascii_lowercase(), MatchKind::WordShape));
+    }
+    if words
+        .iter()
+        .any(|w| w.len() >= 2 && w.bytes().all(|b| b.is_ascii_uppercase()))
+    {
+        let spelled = words
+            .iter()
+            .map(|w| {
+                if w.bytes().all(|b| b.is_ascii_uppercase()) {
+                    w.chars()
+                        .map(|c| c.to_ascii_lowercase().to_string())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                } else {
+                    w.to_ascii_lowercase()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        variants.push((spelled, MatchKind::SpelledInitials));
+    }
+    variants
+}
+
+fn identifier_char(c: char) -> bool {
+    c == '_'
+        || (!is_han(c) && c.is_alphanumeric())
+        || unicode_normalization::char::is_combining_mark(c)
+}
+
+fn at_word_boundaries(before: &str, span: &str, after: &str) -> bool {
+    let joined = |left: Option<char>, right: Option<char>| {
+        left.is_some_and(identifier_char) && right.is_some_and(identifier_char)
+    };
+    !joined(before.chars().next_back(), span.chars().next())
+        && !joined(span.chars().next_back(), after.chars().next())
 }
 
 fn non_empty_pinyin(surface: &str) -> Option<String> {
@@ -406,6 +495,13 @@ impl Matcher {
             if start_b >= byte_to_char.len() || end_b > byte_to_char.len() {
                 continue;
             }
+            if !at_word_boundaries(
+                &norm.norm[..start_b],
+                &norm.norm[start_b..end_b],
+                &norm.norm[end_b..],
+            ) {
+                continue;
+            }
             let cs = byte_to_char[start_b];
             let ce = if end_b == norm.norm.len() {
                 norm.align.len()
@@ -415,14 +511,31 @@ impl Matcher {
             let Some((start, end)) = norm_span_to_raw(&norm.align, cs, ce) else {
                 continue;
             };
-            if !self.eligible(&pat.card_id) {
+            let Some(card) = self.card(&pat.card_id) else {
                 continue;
-            }
+            };
+            let before = &norm.norm[..start_b];
+            let after = &norm.norm[end_b..];
+            let kind = if pat.kind == MatchKind::WordShape
+                && ((before.ends_with('`') && after.starts_with('`'))
+                    || card.project_tags.iter().any(|tag| {
+                        let key = normalize_text(tag.trim()).norm;
+                        key.chars().count() >= 2
+                            && [before, after].iter().any(|part| {
+                                part.match_indices(&key).any(|(i, _)| {
+                                    at_word_boundaries(&part[..i], &key, &part[i + key.len()..])
+                                })
+                            })
+                    })) {
+                MatchKind::MarkedWordShape
+            } else {
+                pat.kind
+            };
             hits.push(MatchHit {
                 card_id: pat.card_id.clone(),
                 surface: pat.surface.clone(),
-                match_kind: pat.kind,
-                match_score: pat.kind.base_score(),
+                match_kind: kind,
+                match_score: kind.base_score(),
                 start,
                 end,
                 asr_conf: None,
@@ -432,10 +545,49 @@ impl Matcher {
     }
 
     pub fn find_fuzzy(&self, windows: &[Window]) -> Vec<MatchHit> {
+        self.find_fuzzy_for_language(windows, None)
+    }
+
+    pub fn find_fuzzy_for_language(
+        &self,
+        windows: &[Window],
+        language: Option<&str>,
+    ) -> Vec<MatchHit> {
+        let lang = language
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .replace('_', "-");
+        let cantonese = lang == "cantonese"
+            || lang.starts_with("yue")
+            || matches!(lang.as_str(), "zh-yue" | "zh-hk" | "zh-mo");
+        let use_pinyin = lang.is_empty()
+            || lang == "auto"
+            || lang == "chinese"
+            || lang == "mandarin"
+            || lang.starts_with("zh")
+            || lang.starts_with("cmn");
         let mut hits = Vec::new();
         for win in windows {
             if win.surface.chars().any(is_han) {
-                self.fuzzy_pinyin(win, &mut hits);
+                if cantonese {
+                    if let Some(entries) = crate::pinyin::cantonese_key(&win.surface)
+                        .and_then(|k| self.index.cantonese.get(&k))
+                    {
+                        for &index in entries {
+                            let p = &self.index.patterns[index];
+                            self.push_fuzzy(
+                                &mut hits,
+                                win,
+                                &p.card_id,
+                                &p.surface,
+                                MatchKind::Cantonese,
+                                1.0,
+                            );
+                        }
+                    }
+                } else if use_pinyin {
+                    self.fuzzy_pinyin(win, &mut hits);
+                }
             } else if win.surface.chars().any(|c| c.is_ascii_alphabetic()) {
                 self.fuzzy_meta(win, &mut hits);
             }
@@ -724,6 +876,28 @@ fn classify(hit: &ScoredHit, cfg: &TierConfig) -> Tier {
         }
         return Tier::Low;
     }
+    if matches!(hit.match_kind, MatchKind::WordShape | MatchKind::Cantonese) {
+        // Two ordinary words can have exactly the same spelling as a project name.
+        return if hit.match_kind == MatchKind::WordShape && hit.ctx_score > 0.0 {
+            Tier::High
+        } else {
+            Tier::Mid
+        };
+    }
+    if matches!(
+        hit.match_kind,
+        MatchKind::SpelledInitials | MatchKind::MarkedWordShape
+    ) {
+        return Tier::High;
+    }
+    if matches!(
+        hit.match_kind,
+        MatchKind::Cantonese | MatchKind::Pinyin | MatchKind::Metaphone
+    ) && hit.ctx_score == 0.0
+        && hit.score >= cfg.high
+    {
+        return Tier::Mid;
+    }
     if hit.score >= cfg.high || hit.match_kind.is_exact() {
         return Tier::High;
     }
@@ -898,7 +1072,7 @@ pub fn windows_for(norm: &NormalizedText) -> Vec<Window> {
                         k += 1;
                     }
                     words.push((ws, k));
-                } else if chars[k].is_whitespace() || chars[k] == '-' {
+                } else if chars[k] == ' ' {
                     k += 1;
                 } else {
                     break;
@@ -910,7 +1084,10 @@ pub fn windows_for(norm: &NormalizedText) -> Vec<Window> {
                     let ce = words[b].1;
                     if let Some((raw_s, raw_e)) = norm_span_to_raw(&norm.align, cs, ce) {
                         let surface: String = chars[cs..ce].iter().collect();
-                        if surface.chars().any(|c| c.is_ascii_alphabetic()) {
+                        if surface.chars().any(|c| c.is_ascii_alphabetic())
+                            && !(cs > 0 && identifier_char(chars[cs - 1]))
+                            && !(ce < chars.len() && identifier_char(chars[ce]))
+                        {
                             out.push(Window {
                                 start: raw_s,
                                 end: raw_e,

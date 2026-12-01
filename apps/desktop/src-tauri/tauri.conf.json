@@ -34,6 +34,7 @@
         "skipTaskbar": true,
         "focus": false,
         "focusable": false,
+        "acceptFirstMouse": true,
         "visible": false,
         "visibleOnAllWorkspaces": true,
         "backgroundThrottling": "disabled",
@@ -61,7 +62,10 @@
   },
   "bundle": {
     "active": true,
-    "resources": { "resources/punctuation/": "punctuation/" },
+    "resources": {
+      "resources/punctuation/": "punctuation/",
+      "../../../crates/kb/data/UNICODE-LICENSE.txt": "licenses/Unicode.txt"
+    },
     "targets": ["deb", "appimage", "dmg", "msi"],
     "icon": [
       "icons/32x32.png",

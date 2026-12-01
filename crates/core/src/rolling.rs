@@ -200,7 +200,12 @@ fn run_feeder(
             Ok(Some(hyp)) => {
                 step_ms = hyp.decode_ms;
                 model = hyp.model;
-                aligner.update(tokenize(&hyp.text), hyp.region_start_ms);
+                let units = tokenize(&hyp.text);
+                if let Some(end) = hyp.region_end_ms {
+                    aligner.update_window(units, hyp.region_start_ms, end);
+                } else {
+                    aligner.update(units, hyp.region_start_ms);
+                }
             }
             Ok(None) => {}
             Err(err) => eprintln!("smartvoice: draft poll skipped ({err})"),

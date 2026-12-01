@@ -167,7 +167,10 @@ impl RetrievalPipeline {
         let norm = normalize_text(&transcript.text);
         let mut hits = self.matcher.find_exact(&norm);
         let windows = windows_for(&norm);
-        hits.extend(self.matcher.find_fuzzy(&windows));
+        hits.extend(
+            self.matcher
+                .find_fuzzy_for_language(&windows, transcript.detected_language.as_deref()),
+        );
         hits = dedup_hits(hits);
         let mut cfg = self.tiers;
         cfg.inject_n = self.inject_n;
@@ -176,7 +179,14 @@ impl RetrievalPipeline {
             .matcher
             .score(hits, ctx, &transcript.token_conf, &self.weights);
         let resolved = self.matcher.resolve_conflicts(scored, AMB_EPS);
-        let tiered = self.matcher.tier(&resolved, &cfg);
+        let mut tiered = self.matcher.tier(&resolved, &cfg);
+        let chars: Vec<_> = transcript.text.chars().collect();
+        tiered.rewrite.ops.retain(|op| {
+            !chars[op.start..op.end]
+                .iter()
+                .copied()
+                .eq(op.replacement.chars())
+        });
         let rewritten = apply_rewrite(&transcript.text, &tiered.rewrite);
         let prompt_block = prompt_block(&tiered.inject_cards);
         let now = now_secs();
@@ -190,7 +200,18 @@ impl RetrievalPipeline {
                 score: hit.score,
                 tier: hit.tier.as_str().into(),
                 kept: hit.kept,
-                action: action_for(hit).as_str().into(),
+                action: if action_for(hit) == RetrievalAction::Rewrite
+                    && self.matcher.card(&hit.card_id).is_some_and(|card| {
+                        chars[hit.start..hit.end]
+                            .iter()
+                            .copied()
+                            .eq(card.name.chars())
+                    }) {
+                    "unchanged"
+                } else {
+                    action_for(hit).as_str()
+                }
+                .into(),
                 surface: hit.surface.clone(),
                 start: hit.start,
                 end: hit.end,
@@ -228,8 +249,8 @@ fn dedup_hits(mut hits: Vec<crate::matcher::MatchHit>) -> Vec<crate::matcher::Ma
             .then(a.end.cmp(&b.end))
             .then(
                 b.match_kind
-                    .is_exact()
-                    .cmp(&a.match_kind.is_exact())
+                    .rank()
+                    .cmp(&a.match_kind.rank())
                     .then(b.match_score.total_cmp(&a.match_score)),
             )
     });

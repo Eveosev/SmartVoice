@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api, listenBackendStatus, listenState, publishOverlayPrefs, type Phase, type Settings } from "../../api";
 import { displayText } from "../../format";
 import { FallbackCard } from "../../ui/FallbackCard";
@@ -89,23 +89,99 @@ function Waveform({ level }: { level: number | null }) {
   );
 }
 
+function LiveDraft({ visual, onHeight }: {
+  visual: Extract<Visual, { mode: "draft" }>;
+  onHeight?: (height: number) => void;
+}) {
+  const header = useRef<HTMLDivElement>(null);
+  const box = useRef<HTMLDivElement>(null);
+  const content = useRef<HTMLParagraphElement>(null);
+  const following = useRef(true);
+  const manualScroll = useRef(false);
+  const tallest = useRef(0);
+  const [expanded, setExpanded] = useState(false);
+  const [paused, setPaused] = useState(false);
+  const [canExpand, setCanExpand] = useState(false);
+
+  useLayoutEffect(() => {
+    const viewport = box.current;
+    const body = content.current;
+    const row = header.current;
+    if (!viewport || !body || !row || !row.parentElement) return;
+    const panel = row.parentElement;
+    const layout = () => {
+      const line = parseFloat(getComputedStyle(body).lineHeight);
+      const natural = body.getBoundingClientRect().height;
+      const cap = (expanded ? 10 : 4) * line;
+      const height = Math.min(cap, Math.max(tallest.current, natural));
+      tallest.current = height;
+      viewport.style.height = `${height}px`;
+      setCanExpand(natural > 4 * line + 0.5 || expanded);
+      const style = getComputedStyle(panel);
+      const chrome = row.offsetHeight + parseFloat(style.paddingTop) + parseFloat(style.paddingBottom) + parseFloat(style.rowGap);
+      onHeight?.(Math.ceil(chrome + height + 32));
+      if (following.current) viewport.scrollTop = viewport.scrollHeight;
+    };
+    layout();
+    const observer = new ResizeObserver(layout);
+    observer.observe(body);
+    observer.observe(row);
+    observer.observe(viewport);
+    return () => observer.disconnect();
+  }, [expanded, visual.text, onHeight]);
+
+  function followLatest() {
+    following.current = true;
+    manualScroll.current = false;
+    setPaused(false);
+    if (box.current) box.current.scrollTop = box.current.scrollHeight;
+  }
+
+  return <>
+    <div className="hud-row" ref={header}>
+      <StatusDot tone={visual.finalizing ? "busy" : "danger"} />
+      <span>{visual.finalizing ? "正在定稿…" : "实时草稿"}</span>
+      <span className="hud-hint">{visual.finalizing ? "" : clock(visual.elapsed)}</span>
+      {paused && <button type="button" className="hud-action" onMouseDown={e => e.preventDefault()} onClick={followLatest}>回到最新</button>}
+      {canExpand && <button type="button" className="hud-action" aria-expanded={expanded} onMouseDown={e => e.preventDefault()}
+        onClick={() => setExpanded(value => !value)}>{expanded ? "收起" : "展开"}</button>}
+    </div>
+    <div className="hud-draft-viewport" ref={box}
+      onWheel={e => {
+        manualScroll.current = true;
+        if (e.deltaY < 0 && (box.current?.scrollTop ?? 0) > 0) {
+          following.current = false;
+          setPaused(true);
+        }
+      }}
+      onPointerDown={() => { manualScroll.current = true; }}
+      onKeyDown={() => { manualScroll.current = true; }}
+      onScroll={() => {
+      const el = box.current;
+      if (!el || !manualScroll.current) return;
+      following.current = el.scrollHeight - el.clientHeight - el.scrollTop <= 2;
+      if (following.current) manualScroll.current = false;
+      setPaused(!following.current);
+    }}>
+      <p className="hud-draft-text" ref={content}>{visual.text}</p>
+    </div>
+  </>;
+}
+
 function HudFace({
   visual,
   level,
   locked,
   onDrag,
+  onDraftHeight,
 }: {
   visual: Exclude<Visual, { mode: "hidden" }>;
   level: number | null;
   locked: boolean;
   onDrag: () => void;
+  onDraftHeight?: (height: number) => void;
 }) {
   const mode: HudMode = visual.mode === "capsule" ? "capsule" : visual.mode;
-  const textBox = useRef<HTMLParagraphElement>(null);
-  const text = visual.mode === "draft" ? visual.text : "";
-  useEffect(() => {
-    if (textBox.current) textBox.current.scrollTop = textBox.current.scrollHeight;
-  }, [text]);
   const fleeting = visual.mode === "error" && visual.message === "没听到说话";
   return (
     <div
@@ -116,7 +192,7 @@ function HudFace({
       aria-live="polite"
       aria-label={visual.mode === "dot" ? "SmartVoice 空闲" : undefined}
       onMouseDown={(event) => {
-        if (locked || event.button !== 0) return;
+        if (locked || event.button !== 0 || (event.target as Element).closest("button, .hud-draft-viewport")) return;
         onDrag();
       }}
     >
@@ -139,14 +215,7 @@ function HudFace({
           <span className="hud-ellipsis">模型加载中，说完会自动识别</span>
         </>
       ) : visual.mode === "draft" ? (
-        <>
-          <div className="hud-row">
-            <StatusDot tone={visual.finalizing ? "busy" : "danger"} />
-            <span>{visual.finalizing ? "正在定稿…" : "实时草稿"}</span>
-            <span className="hud-hint">{visual.finalizing ? "" : clock(visual.elapsed)}</span>
-          </div>
-          <p className="hud-draft-text" ref={textBox}>{visual.text}</p>
-        </>
+        <LiveDraft visual={visual} onHeight={onDraftHeight} />
       ) : visual.mode === "confirm" ? (
         <FallbackCard
           compact
@@ -233,6 +302,7 @@ export function Overlay() {
   const activeRecording = useRef(false);
   const [showPartial, setShowPartial] = useState(false);
   const [draft, setDraft] = useState("");
+  const [draftHeight, setDraftHeight] = useState(100);
   const [prefsReady, setPrefsReady] = useState(sheet || demo || Boolean(forced));
   const [level, setLevel] = useState<number | null>(null);
   const [elapsed, setElapsed] = useState(0);
@@ -423,6 +493,7 @@ export function Overlay() {
     void placeOverlay({
       visible: shown.mode !== "hidden",
       mode: placeMode,
+      draftHeight,
       previousDisplay: shown.mode === "dot" ? null : display.current,
       positions,
     }).then((placed) => {
@@ -432,7 +503,7 @@ export function Overlay() {
     return () => {
       cancelled = true;
     };
-  }, [placeMode, positions, prefsReady, sheet, shown.mode]);
+  }, [draftHeight, placeMode, positions, prefsReady, sheet, shown.mode]);
 
   useEffect(() => {
     if (sheet || demo || forced || !inDesktop()) return;
@@ -495,6 +566,7 @@ export function Overlay() {
     <div className="hud-stage">
       <HudFace
         visual={shown}
+        onDraftHeight={setDraftHeight}
         level={level}
         locked={locked}
         onDrag={() => {

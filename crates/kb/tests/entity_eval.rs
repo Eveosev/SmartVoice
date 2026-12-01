@@ -70,3 +70,75 @@ fn fixture_entity_accuracy() {
     assert_eq!(LEARN_THRESHOLD, 2);
     let _ = CardQuery::all();
 }
+
+#[test]
+fn shape_matches_respect_evidence_boundaries_and_original_offsets() {
+    use smartvoice_kb::{EntityCard, MatchKind};
+    let mut compound = EntityCard::new("map", "AmberAtlas");
+    compound.project_tags.push("Voyager".into());
+    let pipe = RetrievalPipeline::from_cards(
+        vec![compound, EntityCard::new("api", "RPCGate")],
+        Default::default(),
+    );
+    for (raw, expected) in [
+        (
+            "Voyager 里打开 amber   atlas！",
+            "Voyager 里打开 AmberAtlas！",
+        ),
+        ("preVoyager 里有 amber atlas", "preVoyager 里有 amber atlas"),
+        ("an amber atlas", "an amber atlas"),
+        ("运行 R P C Gate", "运行 RPCGate"),
+        ("运行 amberatlas后退出", "运行 AmberAtlas后退出"),
+        ("完整 ＲＰＣＧＡＴＥ！", "完整 RPCGate！"),
+        (
+            "preamberatlassuffix rpcgate_2",
+            "preamberatlassuffix rpcgate_2",
+        ),
+        ("R P.C Gate", "R P.C Gate"),
+    ] {
+        let out = pipe.retrieve(
+            &Transcript {
+                text: raw.into(),
+                ..Default::default()
+            },
+            &ContextSnapshot::default(),
+        );
+        assert_eq!(out.rewritten_preview, expected, "{raw}");
+    }
+    let ordinary = pipe.retrieve(
+        &Transcript {
+            text: "an amber atlas".into(),
+            ..Default::default()
+        },
+        &ContextSnapshot::default(),
+    );
+    assert!(ordinary
+        .hits
+        .iter()
+        .any(|h| h.match_kind == MatchKind::WordShape));
+    assert_eq!(ordinary.inject_cards[0].name, "AmberAtlas");
+}
+
+#[test]
+fn cantonese_homophones_are_candidates_and_use_the_selected_language() {
+    use smartvoice_kb::{EntityCard, MatchKind};
+    let pipe =
+        RetrievalPipeline::from_cards(vec![EntityCard::new("verse", "詩詞")], Default::default());
+    for (language, should_find) in [("yue-Hant-HK", true), ("zh", false), ("ja", false)] {
+        let out = pipe.retrieve(
+            &Transcript {
+                text: "司池".into(),
+                detected_language: Some(language.into()),
+                ..Default::default()
+            },
+            &Default::default(),
+        );
+        assert_eq!(
+            out.hits
+                .iter()
+                .any(|h| h.match_kind == MatchKind::Cantonese),
+            should_find
+        );
+        assert_eq!(out.rewritten_preview, "司池");
+    }
+}

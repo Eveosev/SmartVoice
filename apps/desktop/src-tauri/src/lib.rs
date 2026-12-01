@@ -916,6 +916,16 @@ async fn export_cards_csv(state: State<'_, AppState>) -> Result<String, String> 
     .await
 }
 
+#[tauri::command]
+async fn confirm_correction(app: AppHandle, id: i64) -> Result<(), String> {
+    let engine = Arc::clone(&app.state::<AppState>().engine);
+    with_engine(engine, "confirm_correction", move |engine| {
+        engine.confirm_correction(id).map_err(|err| err.to_string())
+    }).await?;
+    emit_kb(&app, "learn");
+    Ok(())
+}
+
 #[tauri::command(rename_all = "snake_case")]
 async fn update_history_text(
     app: AppHandle,
@@ -1985,6 +1995,7 @@ pub fn run() {
             import_cards_csv,
             export_cards_csv,
             update_history_text,
+            confirm_correction,
             add_term_to_dictionary,
             retrieval_debug,
             reject_retrieval,

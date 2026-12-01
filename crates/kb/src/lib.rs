@@ -51,6 +51,12 @@ pub enum KbError {
     },
 }
 
+impl From<rusqlite::Error> for KbError {
+    fn from(err: rusqlite::Error) -> Self {
+        Self::Storage(err.to_string())
+    }
+}
+
 /// Wire shape for Tauri `upsert_card` / `add_term_to_dictionary`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]

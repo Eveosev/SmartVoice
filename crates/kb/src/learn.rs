@@ -4,7 +4,6 @@
 use serde::{Deserialize, Serialize};
 
 use crate::card::EntityCard;
-use crate::pinyin::{normalize_confused, pinyin_key};
 
 pub const LEARN_THRESHOLD: u32 = 2;
 
@@ -61,108 +60,64 @@ impl AutoLearn {
     }
 }
 
-/// Word-level pairs. Card names in `after` anchor a pinyin-similar window in `before`.
-/// Otherwise consecutive changed tokens (Latin words, CJK characters) coalesce into one span.
+/// Anchor a single corrected term to the unchanged surrounding text. An ASR
+/// spelling can contain several tokens even when the corrected term is one word.
 pub fn diff_pairs(before: &str, after: &str, cards: &[EntityCard]) -> Vec<(String, String)> {
     if before == after {
         return Vec::new();
     }
-    let mut pairs = anchored_pairs(before, after, cards);
-    if pairs.is_empty() {
-        pairs = coalesced_token_diff(before, after);
+    let mut anchored = Vec::new();
+    for surface in cards
+        .iter()
+        .flat_map(EntityCard::surfaces)
+        .filter(|s| !s.is_empty())
+    {
+        for (start, _) in after.match_indices(surface) {
+            let Some(wrong) = before
+                .strip_prefix(&after[..start])
+                .and_then(|tail| tail.strip_suffix(&after[start + surface.len()..]))
+            else {
+                continue;
+            };
+            let wrong = wrong.trim_matches(|ch: char| {
+                ch.is_whitespace()
+                    || matches!(ch, '。' | '！' | '？' | ',' | '，' | '!' | '?' | '.')
+            });
+
+            if wrong != surface && plausible_term(wrong, surface) {
+                anchored.push((wrong.to_owned(), surface.to_owned()));
+            }
+        }
     }
-    pairs
+    anchored.sort();
+    anchored.dedup();
+    // A short alias within the corrected full name describes the same edit.
+    if let Some((wrong, right)) = anchored.iter().max_by_key(|(_, r)| r.len()) {
+        if anchored
+            .iter()
+            .all(|(w, r)| wrong.contains(w.as_str()) && right.contains(r.as_str()))
+        {
+            return vec![(wrong.clone(), right.clone())];
+        }
+    }
+    coalesced_token_diff(before, after)
         .into_iter()
-        .filter(|(w, r)| !w.is_empty() && !r.is_empty() && w != r)
+        .map(|(w, r)| (w.trim().to_owned(), r.trim().to_owned()))
+        .filter(|(w, r)| w != r && plausible_term(w, r) && r.chars().any(char::is_alphanumeric))
         .collect()
 }
 
-fn anchored_pairs(before: &str, after: &str, cards: &[EntityCard]) -> Vec<(String, String)> {
-    let mut pairs = Vec::new();
-    let before_chars: Vec<char> = before.chars().collect();
-    for card in cards {
-        if !after.contains(&card.name) || before.contains(&card.name) {
-            continue;
-        }
-        let n = card.name.chars().count();
-        if n < 2 || before_chars.len() < n {
-            continue;
-        }
-        let target = normalize_confused(&pinyin_key(&card.name));
-        if target.is_empty() {
-            // Latin name: look for a metaphone or case-insensitive window of the same length.
-            if let Some(wrong) = best_latin_window(before, &card.name) {
-                pairs.push((wrong, card.name.clone()));
-            }
-            continue;
-        }
-        let mut best: Option<(f32, String)> = None;
-        for i in 0..=before_chars.len().saturating_sub(n) {
-            let window: String = before_chars[i..i + n].iter().collect();
-            if !window.chars().any(crate::pinyin::is_han) {
-                continue;
-            }
-            let key = normalize_confused(&pinyin_key(&window));
-            if key.is_empty() {
-                continue;
-            }
-            let sim = if key == target {
-                1.0
-            } else {
-                syl_sim(&key, &target)
-            };
-            if sim + f32::EPSILON >= 0.75 && best.as_ref().map(|(s, _)| sim > *s).unwrap_or(true) {
-                best = Some((sim, window));
-            }
-        }
-        if let Some((_, wrong)) = best {
-            pairs.push((wrong, card.name.clone()));
-        }
-    }
-    pairs
-}
-
-fn syl_sim(a: &str, b: &str) -> f32 {
-    let aa: Vec<&str> = a.split_whitespace().collect();
-    let bb: Vec<&str> = b.split_whitespace().collect();
-    if aa.len() != bb.len() || aa.is_empty() {
-        return 0.0;
-    }
-    let dist = aa.iter().zip(bb.iter()).filter(|(x, y)| x != y).count();
-    1.0 - dist as f32 / aa.len() as f32
-}
-
-fn best_latin_window(before: &str, name: &str) -> Option<String> {
-    let want = name.to_ascii_lowercase();
-    let chars: Vec<char> = before.chars().collect();
-    let n = name.chars().count();
-    if chars.len() < n {
-        return None;
-    }
-    let mut best: Option<(usize, String)> = None;
-    for i in 0..=chars.len() - n {
-        let window: String = chars[i..i + n].iter().collect();
-        if !window.chars().all(|c| c.is_ascii_alphanumeric()) {
-            continue;
-        }
-        let dist = window
-            .to_ascii_lowercase()
-            .chars()
-            .zip(want.chars())
-            .filter(|(a, b)| a != b)
-            .count();
-        if dist > 0 && dist * 4 <= n && best.as_ref().map(|(d, _)| dist < *d).unwrap_or(true) {
-            best = Some((dist, window));
-        }
-    }
-    best.map(|(_, w)| w)
+fn plausible_term(wrong: &str, right: &str) -> bool {
+    wrong.chars().any(char::is_alphanumeric)
+        && !wrong.contains(['\n', '。', '！', '？', '!', '?'])
+        && wrong.chars().count() <= 3 * right.chars().count().max(2)
 }
 
 #[derive(Clone, PartialEq, Eq)]
 enum Tok {
     Word(String),
     Han(char),
-    Sep,
+    Sep(char),
 }
 
 fn tokenize(s: &str) -> Vec<Tok> {
@@ -181,7 +136,7 @@ fn tokenize(s: &str) -> Vec<Tok> {
             buf.push(ch);
         } else {
             flush(&mut buf, &mut out);
-            out.push(Tok::Sep);
+            out.push(Tok::Sep(ch));
         }
     }
     flush(&mut buf, &mut out);
@@ -199,7 +154,7 @@ fn tok_text(toks: &[Tok]) -> String {
                 s.push_str(w);
             }
             Tok::Han(c) => s.push(*c),
-            Tok::Sep => {}
+            Tok::Sep(ch) => s.push(*ch),
         }
     }
     s
@@ -211,7 +166,7 @@ fn coalesced_token_diff(before: &str, after: &str) -> Vec<(String, String)> {
     let n = a.len();
     let m = b.len();
     if n * m > 250_000 {
-        return vec![(before.to_string(), after.to_string())];
+        return Vec::new();
     }
     let mut dp = vec![vec![0u32; m + 1]; n + 1];
     for (i, row) in dp.iter_mut().enumerate() {

@@ -30,3 +30,7 @@ code or assets; see [CONTRIBUTING.md](CONTRIBUTING.md).
 ## Dictation punctuation
 
 Desktop builds bundle the Alibaba / DAMO Academy FunASR CT-Transformer Chinese/English punctuation weights in sherpa-onnx INT8 ONNX format. The model notice and Apache License 2.0 accompany the weights in the application resources. [Original model](https://modelscope.cn/models/iic/punc_ct-transformer_zh-cn-common-vocab272727-pytorch) · [ONNX distribution](https://github.com/k2-fsa/sherpa-onnx/releases/tag/punctuation-models)
+
+## Unicode Unihan
+
+The local Cantonese pronunciation index uses the default tone-bearing readings from the Unicode 17.0.0 Unihan kCantonese field. [Source data](https://www.unicode.org/Public/17.0.0/ucd/Unihan.zip) · [Unicode license](crates/kb/data/UNICODE-LICENSE.txt)

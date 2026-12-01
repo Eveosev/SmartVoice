@@ -443,7 +443,11 @@ impl KbStore {
             let count = self.count_pair(&wrong, &right)?;
             let mut stored = ev;
             stored.id = Some(id);
-            if count >= LEARN_THRESHOLD {
+            let available = card_id.as_ref().is_some_and(|cid| {
+                self.surface_owner(&wrong, None)
+                    .is_none_or(|owner| owner.existing_id == *cid)
+            });
+            if count >= LEARN_THRESHOLD && available {
                 if let Some(cid) = &card_id {
                     self.add_misrecognition(cid, &wrong)?;
                     self.db
@@ -465,6 +469,43 @@ impl KbStore {
             self.reload()?;
         }
         Ok(first)
+    }
+
+    /// Confirm a specific history edit without waiting for a second occurrence.
+    pub fn confirm_correction(&self, id: i64) -> Result<(), KbError> {
+        let tx = self.db.conn().unchecked_transaction()?;
+        let (card_id, wrong, right, status): (Option<String>, String, String, String) = tx
+            .query_row(
+                "SELECT card_id, wrong, right, status FROM correction_event WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?;
+        if status == "accepted" {
+            return Ok(());
+        }
+        let card_id = card_id.ok_or_else(|| KbError::Invalid("纠正未关联词条".into()))?;
+        let target = self.get_card(&card_id)?;
+        if status != "pending" || !target.surfaces().any(|s| s == right) {
+            return Err(KbError::Invalid("词条已变更，请重新确认".into()));
+        }
+        if let Some(owner) = self.surface_owner(&wrong, None) {
+            if owner.existing_id != card_id {
+                return Err(KbError::DuplicateSurface {
+                    existing_id: owner.existing_id,
+                    name: owner.name,
+                    surface: wrong,
+                });
+            }
+        } else {
+            self.add_misrecognition(&card_id, &wrong)?;
+        }
+        tx.execute(
+            "UPDATE correction_event SET status = 'accepted' WHERE id = ?1",
+            [id],
+        )?;
+        tx.commit()?;
+        self.reload()?;
+        Ok(())
     }
 
     pub fn add_term(&self, surface: &str, card_id: Option<&str>) -> Result<EntityCard, KbError> {
@@ -674,7 +715,7 @@ impl KbStore {
             .db
             .conn()
             .query_row(
-                "SELECT COUNT(*) FROM correction_event
+                "SELECT COUNT(DISTINCT history_id) FROM correction_event
                  WHERE wrong = ?1 AND right = ?2 AND status != 'rejected'",
                 params![wrong, right],
                 |row| row.get(0),
@@ -1346,6 +1387,40 @@ PilotDeck,,,用户的项目代号,PilotDeck,en,global
             .unwrap();
         assert_eq!(mis.kind, "misrecognition");
         assert_eq!(mis.source, "auto_learn");
+    }
+
+    #[test]
+    fn confirm_history_edit_preserves_spaces_and_is_idempotent() {
+        let kb = store();
+        let card = kb.upsert_card(EntityCard::new("", "AmberAtlas")).unwrap();
+        let event = kb
+            .learn_from_edit(
+                "h1",
+                "open amber atlas today",
+                "open AmberAtlas today",
+                None,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(event.wrong, "amber atlas");
+        assert_eq!(event.card_id.as_deref(), Some(card.id.as_str()));
+        let id = event.id.unwrap();
+        kb.confirm_correction(id).unwrap();
+        kb.confirm_correction(id).unwrap();
+        let learned = kb.get_card(&card.id).unwrap();
+        assert_eq!(learned.aliases.len(), 1);
+        assert_eq!(learned.aliases[0].surface, "amber atlas");
+        let out = kb
+            .retrieve(
+                &crate::Transcript {
+                    text: "open amber atlas".into(),
+                    ..Default::default()
+                },
+                &Default::default(),
+            )
+            .unwrap();
+        assert_eq!(out.rewritten_preview, "open AmberAtlas");
     }
 
     #[test]

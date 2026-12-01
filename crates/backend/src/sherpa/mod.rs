@@ -47,7 +47,7 @@ impl Drop for Loaded {
     }
 }
 impl Loaded {
-    fn decode_sense(&self, pcm: &[f32]) -> Result<String, BackendError> {
+    fn decode_sense(&self, pcm: &[f32]) -> Result<Recognition, BackendError> {
         let Recognizer::Sense(rec) = self.rec else {
             return Err(failure("当前模型不支持整段解码"));
         };
@@ -187,21 +187,30 @@ fn language_for(model: &str, lang: &str) -> Result<&'static str, BackendError> {
 fn samples(pcm: &[i16]) -> Vec<f32> {
     pcm.iter().map(|&x| f32::from(x) / 32768.0).collect()
 }
+#[derive(serde::Deserialize)]
+struct Recognition {
+    text: String,
+    #[serde(default, alias = "language")]
+    lang: Option<String>,
+}
+
 fn read_text(
     ptr: *const std::ffi::c_char,
     free: unsafe extern "C" fn(*const std::ffi::c_char),
-) -> Result<String, BackendError> {
+) -> Result<Recognition, BackendError> {
     if ptr.is_null() {
         return Err(failure("识别引擎没有返回结果"));
     }
     let data = unsafe { CStr::from_ptr(ptr) }.to_bytes();
-    #[derive(serde::Deserialize)]
-    struct Output {
-        text: String,
-    }
-    let parsed = serde_json::from_slice::<Output>(data);
+    let parsed = serde_json::from_slice::<Recognition>(data);
     unsafe { free(ptr) };
-    Ok(parsed.map_err(failure)?.text.trim().to_owned())
+    let mut result = parsed.map_err(failure)?;
+    result.text = result.text.trim().to_owned();
+    result.lang = result
+        .lang
+        .map(|v| v.trim_matches(['<', '>', '|']).to_ascii_lowercase())
+        .filter(|v| !v.is_empty() && v != "auto");
+    Ok(result)
 }
 struct NemoStream {
     owner: Shared,
@@ -261,10 +270,12 @@ impl NemoStream {
                     r.api.SherpaOnnxGetOnlineStreamResultAsJson(rec, self.ptr),
                     r.api.SherpaOnnxDestroyOnlineStreamResultJson,
                 )?;
+                let text = text.text;
                 if text != self.last {
                     self.last = text.clone();
                     self.latest = Some(Hypothesis {
                         region_start_ms: 0,
+                        region_end_ms: None,
                         text,
                         is_final: finish,
                         model: NEMOTRON.into(),
@@ -357,10 +368,13 @@ impl AsrBackend for Sherpa {
             crate::rolling::RollingStream::with_decoder(cfg, SENSEVOICE, move |pcm, _, _, _, _| {
                 let loaded = recognizer.get_or_insert_with(|| Loaded::open(SENSEVOICE, &dir, lang));
                 match loaded {
-                    Ok(rec) => rec.decode_sense(&samples(pcm)).unwrap_or_else(|err| {
-                        eprintln!("smartvoice: SenseVoice draft failed: {err}");
-                        String::new()
-                    }),
+                    Ok(rec) => rec
+                        .decode_sense(&samples(pcm))
+                        .map(|r| r.text)
+                        .unwrap_or_else(|err| {
+                            eprintln!("smartvoice: SenseVoice draft failed: {err}");
+                            String::new()
+                        }),
                     Err(err) => {
                         eprintln!("smartvoice: SenseVoice draft unavailable: {err}");
                         String::new()
@@ -378,19 +392,22 @@ impl AsrBackend for Sherpa {
         let lang = language_for(&self.model, &req.language)?;
         let owner = self.load(lang)?;
         let pcm = samples(&req.pcm_i16);
-        let text = if self.model == NEMOTRON {
+        let result = if self.model == NEMOTRON {
             let mut stream = NemoStream::new(owner, lang)?;
             for frame in pcm.chunks(8960) {
                 stream.decode(frame, false)?;
             }
             stream.decode(&[0.0; 16000], true)?;
-            stream.last.clone()
+            Recognition {
+                text: stream.last.clone(),
+                lang: None,
+            }
         } else {
             let r = owner.lock().unwrap_or_else(|e| e.into_inner());
             r.decode_sense(&pcm)?
         };
         Ok(AsrResult {
-            text,
+            text: result.text,
             segments: Vec::new(),
             backend_id: self.id.0.clone(),
             used_fallback: false,
@@ -398,7 +415,7 @@ impl AsrBackend for Sherpa {
                 asr_ms: started.elapsed().as_millis() as u64,
                 ..Timings::default()
             },
-            detected_language: (lang != "auto").then(|| lang.to_owned()),
+            detected_language: (lang != "auto").then(|| lang.to_owned()).or(result.lang),
         })
     }
 }

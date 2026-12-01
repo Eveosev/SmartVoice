@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { api } from "../../../api";
-import type { HistoryRecord, RetrievalLogEntry } from "../../../api";
+import type { CorrectionEvent, HistoryRecord, RetrievalLogEntry } from "../../../api";
 import { displayText, formatDuration, formatError, formatTime } from "../../../format";
 import { hasReplacement, replacementMarks } from "../../../stats";
 import { Button } from "../../../ui/Button";
@@ -15,7 +15,7 @@ import { useApp } from "../state";
 type Filter = "all" | "replaced" | "edited";
 
 function replacementCount(logs: RetrievalLogEntry[]): number {
-  return logs.filter((row) => row.kept && (row.action === "rewrite" || row.action === "inject")).length;
+  return logs.filter((row) => row.kept && row.action === "rewrite").length;
 }
 
 export function History() {
@@ -27,6 +27,7 @@ export function History() {
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [edited, setEdited] = useState<Record<string, boolean>>({});
   const [debugId, setDebugId] = useState<string | null>(null);
+  const [suggestions, setSuggestions] = useState<Record<string, CorrectionEvent | null>>({});
   const cards = useMemo(() => new Map(app.cards.map((card) => [card.id, card])), [app.cards]);
 
   useEffect(() => {
@@ -49,18 +50,30 @@ export function History() {
     return haystack.includes(query.trim().toLowerCase());
   });
 
-  async function save(item: HistoryRecord) {
-    const text = drafts[item.id] ?? item.refined_text;
+  async function save(item: HistoryRecord, text = drafts[item.id] ?? item.refined_text) {
     try {
       const event = await api.updateHistoryText(item.id, text);
       setEdited((prev) => ({ ...prev, [item.id]: true }));
-      toast(event ? `已学习 ${displayText(event.wrong, "原文")} → ${displayText(event.right, "新文本")}` : "没有改动");
+      setSuggestions(prev => ({ ...prev, [item.id]: event?.status === "pending" && event.card_id ? event : null }));
+      toast(event?.status === "accepted" ? `已记住 ${event.wrong} → ${event.right}` : "修改已保存");
       setDrafts((prev) => {
         const next = { ...prev };
         delete next[item.id];
         return next;
       });
       await app.refreshHistory();
+    } catch (err) {
+      toast(formatError(err));
+    }
+  }
+
+  async function remember(item: HistoryRecord) {
+    const id = suggestions[item.id]?.id;
+    if (id == null) return;
+    try {
+      await api.confirmCorrection(id);
+      setSuggestions(prev => ({ ...prev, [item.id]: null }));
+      toast("已加入该词条的误听写法");
     } catch (err) {
       toast(formatError(err));
     }
@@ -112,7 +125,7 @@ export function History() {
     <>
       <header className="page-head">
         <h1>历史</h1>
-        <p className="sub">点击条目可编辑；同一纠正出现两次会自动学习为误识</p>
+        <p className="sub">修改词条后可直接记住这次误听。相同纠正出现两次也会自动学习。</p>
       </header>
       <div className="toolbar">
         <Input plain value={query} onChange={setQuery} placeholder="搜索历史…" />
@@ -138,6 +151,18 @@ export function History() {
             const open = openId === item.id;
             const count = replacementCount(logs);
             const marks = replacementMarks(item, logs, cards);
+            const draft = drafts[item.id] ?? item.refined_text;
+            const candidates = new Map<string, string>();
+            if (open && draft === item.refined_text) {
+              const raw = Array.from(item.transcript);
+              for (const row of logs.filter(row => row.kept && row.action === "inject")) {
+                const name = cards.get(row.card_id)?.name;
+                const heard = raw.slice(row.start, row.end).join("");
+                if (name && heard && name !== heard && draft.includes(heard) && draft.indexOf(heard) === draft.lastIndexOf(heard)) {
+                  candidates.set(heard, name);
+                }
+              }
+            }
             return (
               <article key={item.id} className={open ? "history-item is-open" : "history-item"}>
                 <button
@@ -178,10 +203,20 @@ export function History() {
                       value={drafts[item.id] ?? item.refined_text ?? ""}
                       onChange={(value) => setDrafts((prev) => ({ ...prev, [item.id]: value }))}
                     />
+                    {candidates.size > 0 && <div className="editor-actions">
+                      {Array.from(candidates, ([heard, name]) => (
+                        <Button key={heard} onClick={() => void save(item, draft.replace(heard, () => name))}>
+                          将「{heard}」改为「{name}」
+                        </Button>
+                      ))}
+                    </div>}
                     <div className="editor-actions">
                       <Button variant="primary" disabled={app.busy} onClick={() => void save(item)}>
                         保存修改
                       </Button>
+                      {suggestions[item.id] && <Button onClick={() => void remember(item)}>
+                        记住「{suggestions[item.id]?.wrong} → {suggestions[item.id]?.right}」
+                      </Button>}
                       <Button disabled={app.busy} onClick={() => void addTerm(item)}>
                         加入词典
                       </Button>

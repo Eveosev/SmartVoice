@@ -47,7 +47,7 @@ export function weekChars(history: HistoryRecord[], now = new Date()): DayCount[
 }
 
 function keptRewrites(logs: RetrievalLogEntry[]): RetrievalLogEntry[] {
-  return logs.filter((row) => row.kept && (row.action === "rewrite" || row.action === "inject"));
+  return logs.filter((row) => row.kept && row.action === "rewrite");
 }
 
 export function summarizeToday(

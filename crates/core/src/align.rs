@@ -99,6 +99,7 @@ pub struct StableAligner {
     native: Vec<NativeSeg>,
     use_native: bool,
     last_diff: Option<usize>,
+    window: Option<(u64, u64)>,
 }
 
 impl StableAligner {
@@ -118,6 +119,7 @@ impl StableAligner {
             native: Vec::new(),
             use_native: false,
             last_diff: None,
+            window: None,
         }
     }
 
@@ -239,9 +241,69 @@ impl StableAligner {
         self.layers()
     }
 
+    /// Rolling decoders repeatedly transcribe overlapping audio. Retire only the
+    /// part which has left that window, then revise the remaining tail in place.
+    pub fn update_window(&mut self, mut units: Vec<Unit>, start: u64, end: u64) {
+        if end <= start
+            || !has_content(&units)
+            || self.window.is_some_and(|(s, e)| start < s || end < e)
+        {
+            return;
+        }
+        let len = units.len() as u64;
+        for (i, unit) in units.iter_mut().enumerate() {
+            unit.t_ms
+                .get_or_insert(start + (end - start) * i as u64 / len);
+        }
+        let mut previous = std::mem::take(&mut self.tentative);
+        let tentative_len = previous.len();
+        previous.append(&mut self.partial);
+        let cut = match self.window {
+            Some((_, old_end)) if start >= old_end => previous.len(),
+            Some((s, _)) if start > s => window_cut(&previous, &units, start),
+            _ => 0,
+        };
+        self.locked.extend_from_slice(&previous[..cut]);
+        let old = &previous[cut..];
+        let stable = tentative_len.saturating_sub(cut);
+        let last = self
+            .last_hyp
+            .partition_point(|u| u.t_ms.unwrap_or(0) < start);
+        if cut == previous.len() && !previous.is_empty() {
+            self.pending.clear();
+        }
+        // Text from different windows has no separator supplied by the decoder.
+        if let (Some(left), Some(right)) = (self.locked.last(), units.first()) {
+            if left.text.ends_with(|c: char| c.is_ascii_alphanumeric())
+                && right.text.starts_with(|c: char| c.is_ascii_alphanumeric())
+            {
+                self.locked.push(Unit {
+                    text: " ".into(),
+                    t_ms: Some(start),
+                });
+            }
+        }
+        let (tentative, partial, revisions, pending) = realign(
+            &old[..stable],
+            &old[stable..],
+            &units,
+            &self.last_hyp[last..],
+            &self.pending,
+            self.confirm,
+            self.revision_enabled,
+            self.locked.iter().map(|u| u.text.chars().count()).sum(),
+        );
+        self.tentative = tentative;
+        self.partial = partial;
+        self.last_revisions = revisions;
+        self.pending = pending;
+        self.last_hyp = units;
+        self.window = Some((start, end));
+    }
+
     /// Lock tentative units older than the lookback window.
     pub fn tick(&mut self, now_ms: u64) {
-        if self.use_native {
+        if self.use_native || self.window.is_some() {
             return;
         }
         self.lock_by_age(now_ms);
@@ -251,7 +313,7 @@ impl StableAligner {
 
     /// Lock tentative units that started before a long pause.
     pub fn note_long_pause(&mut self, pause_start_ms: u64) {
-        if self.use_native {
+        if self.use_native || self.window.is_some() {
             return;
         }
         self.lock_prefix(|u| matches!(u.t_ms, Some(t) if t < pause_start_ms));
@@ -428,6 +490,40 @@ fn pieces_text(pieces: &[Piece]) -> String {
         }
     }
     text
+}
+
+/// Timestamps without word alignment are estimates. Snap the acoustic cut to
+/// nearby agreeing words when possible. Disjoint windows never use text overlap.
+fn window_cut(previous: &[Unit], incoming: &[Unit], start_ms: u64) -> usize {
+    let estimate = previous.partition_point(|u| u.t_ms.unwrap_or(0) < start_ms);
+    let old = pieces_from(previous, false);
+    let new = pieces_from(incoming, false);
+    let expected = old.partition_point(|p| p.unit_end <= estimate);
+    let radius = old.len().div_ceil(5).max(2);
+    let mut best = None;
+    for i in expected.saturating_sub(radius)..(expected + radius + 1).min(old.len()) {
+        // The first decoded syllable can be clipped at a moving window edge.
+        for skip in 0..=2.min(new.len()) {
+            let matched = lcp_len(&old[(i + skip).min(old.len())..], &new[skip..]);
+            if matched < 2 {
+                continue;
+            }
+            let quality = (
+                matched,
+                std::cmp::Reverse(i.abs_diff(expected)),
+                std::cmp::Reverse(skip),
+            );
+            if best.as_ref().is_none_or(|(score, _)| quality > *score) {
+                best = Some((quality, i));
+            }
+        }
+    }
+    let kept = best.map_or(expected, |(_, i)| i);
+    if kept == 0 {
+        0
+    } else {
+        old[kept - 1].unit_end
+    }
 }
 
 fn lcp_len(a: &[Piece], b: &[Piece]) -> usize {
@@ -922,6 +1018,20 @@ mod tests {
         assert_eq!(l.revisions[0].end, 4);
         assert!(l.tentative.starts_with("今天通富微电发布"));
         assert_eq!(l.partial, "三季");
+    }
+
+    #[test]
+    fn overlapping_audio_is_revised_but_separately_spoken_repetition_survives() {
+        let mut a = StableAligner::new(2, 8000);
+        a.update_window(hyp("先看目录再打开"), 0, 6000);
+        a.update_window(hyp("目录再打开文件"), 2000, 8000);
+        assert_eq!(a.stream_text(), "先看目录再打开文件");
+        a.update_window(hyp("目录再打开文件"), 2000, 8000);
+        assert_eq!(a.stream_text(), "先看目录再打开文件");
+        a.update_window(hyp("再打开文件"), 9000, 12000);
+        assert_eq!(a.stream_text(), "先看目录再打开文件再打开文件");
+        a.update_window(hyp("过时"), 1000, 4500);
+        assert_eq!(a.stream_text(), "先看目录再打开文件再打开文件");
     }
 
     #[test]

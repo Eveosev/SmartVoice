@@ -1194,6 +1194,12 @@ impl Engine {
         Ok(self.kb.export_csv()?)
     }
 
+    pub fn confirm_correction(&mut self, id: i64) -> Result<(), CoreError> {
+        self.kb.confirm_correction(id)?;
+        self.refresh_cards_snap();
+        Ok(())
+    }
+
     pub fn update_history_text(
         &mut self,
         history_id: &str,
@@ -1943,7 +1949,7 @@ impl Engine {
         let outcome = self.kb.retrieve(
             &smartvoice_kb::Transcript {
                 text: raw.clone(),
-                detected_language: transcript.detected_language.clone(),
+                detected_language: transcript.detected_language.clone().filter(|l| l != "auto").or_else(|| self.settings.language.clone()),
                 token_conf: Vec::new(),
             },
             ctx,
@@ -1967,7 +1973,7 @@ impl Engine {
         let applied: Vec<String> = outcome
             .log
             .iter()
-            .filter(|row| row.action == "rewrite" || row.action == "inject")
+            .filter(|row| row.action == "rewrite")
             .map(|row| row.card_id.clone())
             .collect();
         if !applied.is_empty() {

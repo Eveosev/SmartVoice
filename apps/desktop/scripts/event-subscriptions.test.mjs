@@ -101,6 +101,34 @@ try {
         });
         await page.waitForSelector(".hud-draft-text");
         assert.equal(await page.locator(".hud-draft-text").textContent(), "欢迎大家来");
+        await page.setViewportSize({ width: 452, height: 360 });
+        const body = page.locator(".hud-draft-viewport");
+        const sendDraft = text => page.evaluate(value => window.__eventTest.emit("dictation-partial",
+          { locked: "", tentative: "", partial: value }), text);
+        const prose = "识别中文、粵語同 English words。".repeat(40);
+        const height = () => body.evaluate(el => el.clientHeight);
+        const one = await height();
+        await sendDraft(prose);
+        const expand = page.getByRole("button", { name: "展开" });
+        await expand.waitFor();
+        const four = await height();
+        assert.ok(four > one * 3 && four < one * 5, "wrap to four lines");
+        await expand.click();
+        await page.waitForFunction(h => document.querySelector(".hud-draft-viewport").clientHeight > h * 2, four);
+        const ten = await height();
+        await body.evaluate(el => { el.dispatchEvent(new WheelEvent("wheel", { deltaY: -100, bubbles: true })); el.scrollTop = 10; });
+        const latest = page.getByRole("button", { name: "回到最新" });
+        await latest.waitFor();
+        await sendDraft(prose + "继续追加");
+        await latest.waitFor();
+        assert.ok(await body.evaluate(el => el.scrollTop < 20), "manual review preserves scroll");
+        await latest.click();
+        assert.ok(await body.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop < 3), "resume follow");
+        await sendDraft("修订后短一些");
+        await page.waitForFunction(() => document.querySelector(".hud-draft-text").textContent === "修订后短一些");
+        assert.equal(await height(), ten, "revision does not shrink expanded window");
+        await page.getByRole("button", { name: "收起" }).click();
+        assert.equal(await height(), four);
         await page.evaluate(() => window.__eventTest.emit("overlay-prefs", { show_partial_in_overlay: false }));
         await page.waitForSelector(".hud-draft-text", { state: "detached" });
         await page.evaluate(() => {

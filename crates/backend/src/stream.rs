@@ -158,6 +158,8 @@ pub struct HotwordDelta {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hypothesis {
     pub region_start_ms: u64,
+    /// Exclusive audio end for a rolling window. Native cumulative streams omit it.
+    pub region_end_ms: Option<u64>,
     pub text: String,
     pub is_final: bool,
     pub model: String,
@@ -421,6 +423,7 @@ mod tests {
         assert!(value.get("audio_start_ms").is_none());
         let hyp = Hypothesis {
             region_start_ms: 0,
+            region_end_ms: None,
             text: value["text"].as_str().unwrap().to_string(),
             is_final: value["is_final"].as_bool().unwrap(),
             model: "qwen3-asr".into(),
@@ -456,6 +459,7 @@ mod tests {
         let mut stream: Box<dyn AsrStream> = Box::new(ScriptedStream {
             next: Some(Hypothesis {
                 region_start_ms: 0,
+                region_end_ms: None,
                 text: "你好".into(),
                 is_final: false,
                 model: "script".into(),

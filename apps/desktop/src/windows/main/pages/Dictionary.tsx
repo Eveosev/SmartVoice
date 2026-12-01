@@ -266,7 +266,7 @@ export function Dictionary() {
         </Button>
       ) : null}
       <Input label="别名（| 分隔）" value={aliases} onChange={setAliases} />
-      <Input label="误识（| 分隔）" value={mis} onChange={setMis} />
+      <Input label="常被听成（多个写法用 | 分隔）" value={mis} onChange={setMis} />
       <Input
         label="一句话说明（≤40 字）"
         value={draft.description}
