@@ -2,11 +2,13 @@
 
 在 Mac 上用普通话或粤语写消息、记笔记、回邮件。把光标放在想写字的地方，**按住键盘右侧的 Option（⌥）说话，松开后，带标点的文字就会出现在光标处。**
 
-**[下载 SmartVoice 0.1.0（macOS）](https://github.com/Eveosev/SmartVoice/releases/download/v0.1.0/SmartVoice-0.1.0-macOS-arm64.dmg)** · [最新版本与安装说明](https://github.com/Eveosev/SmartVoice/releases/latest)
+**[下载 SmartVoice 0.1.0（macOS）](https://github.com/Eveosev/SmartVoice/releases/download/v0.1.0/SmartVoice-0.1.0-macOS-arm64.dmg)** · **[图文安装与使用指南](docs/USER_GUIDE.md)** · [最新版本与发布说明](https://github.com/Eveosev/SmartVoice/releases/latest)
 
 适用于 Apple Silicon（M 系列芯片），需要 macOS 13.3 或更高版本。安装包约 78 MB，听写模型在应用内另行下载。
 
 ## 第一次听写
+
+> 首次安装推荐配合 **[图文安装与使用指南](docs/USER_GUIDE.md)** 操作，内含下载 DMG、解除 macOS「隐私与安全 → 仍要打开」拦截、三项权限授权与听写演示完整截图。
 
 1. **安装。** 打开下载的 DMG，把 SmartVoice 拖到「应用程序」，再从「应用程序」启动。升级时请先退出正在运行的旧版。
 2. **选择模型。** 打开「模型选择」，下载 **SenseVoice-Small**，完成后点「使用」。说粤语时，在「通用 → 识别语言」选择「粤语（SenseVoice）」并保存。
@@ -27,4 +29,4 @@
 
 遇到识别或标点问题，欢迎附上使用的模型、识别语言，以及一组可以公开分享的「实际输出 / 期望输出」。[反馈问题](https://github.com/Eveosev/SmartVoice/issues)
 
-[功能现状与已知限制](docs/FEATURE_STATUS.md) · [所有模型](docs/MODEL_INDEX.md) · [开发与贡献](CONTRIBUTING.md) · [开源许可](LICENSE) · [第三方许可](THIRD_PARTY.md)
+[图文使用指南](docs/USER_GUIDE.md) · [功能现状与已知限制](docs/FEATURE_STATUS.md) · [所有模型](docs/MODEL_INDEX.md) · [开发与贡献](CONTRIBUTING.md) · [开源许可](LICENSE) · [第三方许可](THIRD_PARTY.md)
